@@ -52,9 +52,21 @@ import (
 
 const (
 	// applierWorkers is the number of concurrent goroutines applying WAL
-	// entries on the follower. More workers = better bbolt Batch() grouping.
-	// 8 workers with a 10ms batch window ≈ 8 entries per fsync.
-	applierWorkers = 8
+	// entries on the follower. This is intentionally 1: WAL entries MUST be
+	// applied in LSN order because operations have dependencies (e.g.
+	// UpdateNode requires a prior AddNode, AddLabel requires a prior
+	// AddNode). A concurrent pipeline reorders entries, causing "node not
+	// found" errors that abort the stream and force reconnect+re-apply
+	// cycles, which in turn caused count divergence and replication lag.
+	//
+	// Throughput is still reasonable because the follower's bbolt Batch()
+	// groups multiple writeUpdate calls into one commit when NoSync=true
+	// (the default for followers — they have no WAL of their own). A
+	// future optimization could shard by entity key (dispatch entry to
+	// worker = ID % N) to restore parallelism while preserving per-key
+	// ordering; that requires per-op key extraction and is left as future
+	// work.
+	applierWorkers = 1
 
 	// applierChBuffer is the size of the entry channel between the receiver
 	// goroutine and the apply workers. Larger buffers decouple network
