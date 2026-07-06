@@ -447,6 +447,12 @@ func (cm *ClusterManager) Close() error {
 		cm.replClient = nil
 	}
 
+	// Persist the replication watermark so a restart resumes from the last
+	// applied LSN instead of re-applying the entire WAL (which double-counts).
+	if cm.applier != nil {
+		cm.applier.PersistAppliedLSN()
+	}
+
 	// Stop gRPC server.
 	cm.stopGRPCServer()
 

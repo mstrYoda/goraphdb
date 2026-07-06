@@ -3,11 +3,18 @@ package graphdb
 import (
 	"context"
 	"fmt"
+	"sync"
 	"sync/atomic"
 
 	"github.com/vmihailenco/msgpack/v5"
 	bolt "go.etcd.io/bbolt"
 )
+
+// appliedLSNPersistInterval is the minimum number of LSNs the watermark must
+// advance before we spend a bbolt write transaction persisting it to disk.
+// This bounds the persistence overhead to one meta-bucket write per N entries
+// while still guaranteeing that at most N entries are re-applied on restart.
+const appliedLSNPersistInterval = 256
 
 // ---------------------------------------------------------------------------
 // WAL Applier — replays committed mutations on a follower replica.
@@ -47,14 +54,39 @@ import (
 
 // Applier replays WAL entries on a follower's local database.
 type Applier struct {
-	db         *DB
+	db *DB
 	appliedLSN atomic.Uint64 // last successfully applied LSN
+
+	// persistMu guards lastPersisted and serializes meta-bucket writes so
+	// concurrent worker goroutines don't issue redundant bbolt write txs.
+	persistMu     sync.Mutex
+	lastPersisted uint64 // highest LSN flushed to the meta bucket
 }
 
 // NewApplier creates an Applier for the given database.
 // The database should be opened in follower mode (Role: "follower").
+// It loads the persisted applied LSN from the meta bucket so a restarted
+// follower resumes replication instead of re-applying the entire WAL.
 func NewApplier(db *DB) *Applier {
-	return &Applier{db: db}
+	a := &Applier{db: db}
+	a.loadAppliedLSN()
+	return a
+}
+
+// loadAppliedLSN reads the persisted applied LSN from the primary shard's
+// meta bucket. Missing key (fresh follower) yields 0.
+func (a *Applier) loadAppliedLSN() {
+	var lsn uint64
+	_ = a.db.primaryShard().db.View(func(tx *bolt.Tx) error {
+		if v := tx.Bucket(bucketMeta).Get(metaAppliedLSN); v != nil {
+			lsn = decodeUint64(v)
+		}
+		return nil
+	})
+	a.appliedLSN.Store(lsn)
+	a.persistMu.Lock()
+	a.lastPersisted = lsn
+	a.persistMu.Unlock()
 }
 
 // AppliedLSN returns the last successfully applied LSN.
@@ -62,11 +94,14 @@ func (a *Applier) AppliedLSN() uint64 {
 	return a.appliedLSN.Load()
 }
 
-// ResetLSN resets the applied LSN back to zero.
+// ResetLSN resets the applied LSN back to zero and persists the reset.
 // This is called when the follower switches to a new leader whose WAL
 // starts from LSN 1 (different LSN space than the previous leader).
 func (a *Applier) ResetLSN() {
 	a.appliedLSN.Store(0)
+	a.persistMu.Lock()
+	defer a.persistMu.Unlock()
+	a.persistAppliedLSNLocked(0)
 }
 
 // Apply replays a single WAL entry on the follower's database (sequential).
@@ -100,9 +135,55 @@ func (a *Applier) ApplyOp(entry *WALEntry) error {
 }
 
 // SetAppliedLSN sets the contiguous applied LSN. Called by the client's
-// LSN tracker when all entries up to lsn have been applied.
+// LSN tracker when all entries up to lsn have been applied. The watermark is
+// monotonic: a smaller value is ignored (workers may report out-of-order
+// contiguous watermarks). The value is persisted to disk periodically
+// (every appliedLSNPersistInterval entries) so a restart re-applies at most
+// that many entries.
 func (a *Applier) SetAppliedLSN(lsn uint64) {
-	a.appliedLSN.Store(lsn)
+	// Monotonic CAS: never regress the in-memory watermark. The replication
+	// client calls this from multiple workers that may finish out of order.
+	for {
+		cur := a.appliedLSN.Load()
+		if lsn <= cur {
+			return
+		}
+		if a.appliedLSN.CompareAndSwap(cur, lsn) {
+			break
+		}
+	}
+	a.maybePersistAppliedLSN(lsn)
+}
+
+// PersistAppliedLSN flushes the current applied LSN to the meta bucket.
+// Call this on graceful shutdown so a restart resumes exactly where the
+// follower left off.
+func (a *Applier) PersistAppliedLSN() {
+	lsn := a.appliedLSN.Load()
+	a.persistMu.Lock()
+	defer a.persistMu.Unlock()
+	a.persistAppliedLSNLocked(lsn)
+}
+
+// maybePersistAppliedLSN persists the watermark to disk only when it has
+// advanced by at least appliedLSNPersistInterval since the last persist,
+// bounding meta-bucket write traffic under high throughput.
+func (a *Applier) maybePersistAppliedLSN(lsn uint64) {
+	a.persistMu.Lock()
+	defer a.persistMu.Unlock()
+	if lsn <= a.lastPersisted || lsn-a.lastPersisted < appliedLSNPersistInterval {
+		return
+	}
+	a.persistAppliedLSNLocked(lsn)
+}
+
+// persistAppliedLSNLocked writes lsn to the primary shard's meta bucket.
+// Caller must hold a.persistMu.
+func (a *Applier) persistAppliedLSNLocked(lsn uint64) {
+	_ = a.db.primaryShard().writeUpdateSingle(context.Background(), func(tx *bolt.Tx) error {
+		return tx.Bucket(bucketMeta).Put(metaAppliedLSN, encodeUint64(lsn))
+	})
+	a.lastPersisted = lsn
 }
 
 // applyOp dispatches a single WAL entry to the appropriate handler.
@@ -174,8 +255,16 @@ func (a *Applier) applyAddNode(payload []byte) error {
 		return err
 	}
 
+	// Track whether this insert is actually new (idempotency: re-applying
+	// the same entry on reconnect/restart must not double-increment the count).
+	var isNew bool
 	err = target.writeUpdate(context.Background(), func(tx *bolt.Tx) error {
-		if err := tx.Bucket(bucketNodes).Put(encodeNodeID(p.ID), data); err != nil {
+		b := tx.Bucket(bucketNodes)
+		key := encodeNodeID(p.ID)
+		if b.Get(key) == nil {
+			isNew = true
+		}
+		if err := b.Put(key, data); err != nil {
 			return err
 		}
 		if err := a.db.indexNodeProps(tx, p.ID, p.Props); err != nil {
@@ -183,7 +272,7 @@ func (a *Applier) applyAddNode(payload []byte) error {
 		}
 		return nil
 	})
-	if err == nil {
+	if err == nil && isNew {
 		target.nodeCount.Add(1)
 	}
 	return err
@@ -212,10 +301,15 @@ func (a *Applier) applyAddNodeBatch(payload []byte) error {
 
 	for shardIdx, entries := range groups {
 		target := a.db.shards[shardIdx]
+		var newCount int
 		err := target.writeUpdate(context.Background(), func(tx *bolt.Tx) error {
 			b := tx.Bucket(bucketNodes)
 			for _, e := range entries {
-				if err := b.Put(encodeNodeID(e.id), e.data); err != nil {
+				key := encodeNodeID(e.id)
+				if b.Get(key) == nil {
+					newCount++
+				}
+				if err := b.Put(key, e.data); err != nil {
 					return err
 				}
 			}
@@ -224,7 +318,9 @@ func (a *Applier) applyAddNodeBatch(payload []byte) error {
 		if err != nil {
 			return err
 		}
-		target.nodeCount.Add(uint64(len(entries)))
+		if newCount > 0 {
+			target.nodeCount.Add(uint64(newCount))
+		}
 	}
 	return nil
 }
@@ -303,6 +399,7 @@ func (a *Applier) applyDeleteNode(payload []byte) error {
 	}
 
 	s := a.db.shardFor(p.ID)
+	var deleted bool
 	err := s.writeUpdate(context.Background(), func(tx *bolt.Tx) error {
 		b := tx.Bucket(bucketNodes)
 		key := encodeNodeID(p.ID)
@@ -311,6 +408,7 @@ func (a *Applier) applyDeleteNode(payload []byte) error {
 		if existing == nil {
 			return nil // already deleted — idempotent
 		}
+		deleted = true
 
 		if props, err := decodeProps(existing); err == nil {
 			_ = a.db.unindexNodeProps(tx, p.ID, props)
@@ -330,7 +428,7 @@ func (a *Applier) applyDeleteNode(payload []byte) error {
 		}
 		return nil
 	})
-	if err == nil {
+	if err == nil && deleted {
 		s.nodeCount.Add(^uint64(0))
 	}
 	return err
@@ -347,12 +445,17 @@ func (a *Applier) applyAddEdge(payload []byte) error {
 	dstShard := a.db.shardFor(p.To)
 
 	if srcShard == dstShard {
+		var isNew bool
 		err := srcShard.writeUpdate(context.Background(), func(tx *bolt.Tx) error {
 			edgeData, err := encodeEdge(edge)
 			if err != nil {
 				return err
 			}
-			if err := tx.Bucket(bucketEdges).Put(encodeEdgeID(p.ID), edgeData); err != nil {
+			key := encodeEdgeID(p.ID)
+			if tx.Bucket(bucketEdges).Get(key) == nil {
+				isNew = true
+			}
+			if err := tx.Bucket(bucketEdges).Put(key, edgeData); err != nil {
 				return err
 			}
 			if err := tx.Bucket(bucketAdjOut).Put(
@@ -372,19 +475,24 @@ func (a *Applier) applyAddEdge(payload []byte) error {
 			}
 			return nil
 		})
-		if err == nil {
+		if err == nil && isNew {
 			srcShard.edgeCount.Add(1)
 		}
 		return err
 	}
 
 	// Cross-shard: two transactions.
+	var isNew bool
 	err := srcShard.writeUpdate(context.Background(), func(tx *bolt.Tx) error {
 		edgeData, err := encodeEdge(edge)
 		if err != nil {
 			return err
 		}
-		if err := tx.Bucket(bucketEdges).Put(encodeEdgeID(p.ID), edgeData); err != nil {
+		key := encodeEdgeID(p.ID)
+		if tx.Bucket(bucketEdges).Get(key) == nil {
+			isNew = true
+		}
+		if err := tx.Bucket(bucketEdges).Put(key, edgeData); err != nil {
 			return err
 		}
 		if err := tx.Bucket(bucketAdjOut).Put(
@@ -402,7 +510,9 @@ func (a *Applier) applyAddEdge(payload []byte) error {
 	if err != nil {
 		return err
 	}
-	srcShard.edgeCount.Add(1)
+	if isNew {
+		srcShard.edgeCount.Add(1)
+	}
 
 	return dstShard.writeUpdate(context.Background(), func(tx *bolt.Tx) error {
 		return tx.Bucket(bucketAdjIn).Put(
@@ -441,8 +551,13 @@ func (a *Applier) applyDeleteEdge(payload []byte) error {
 	srcShard := a.db.shardForEdge(p.From)
 	dstShard := a.db.shardFor(p.To)
 
+	var deleted bool
 	err := srcShard.writeUpdate(context.Background(), func(tx *bolt.Tx) error {
-		_ = tx.Bucket(bucketEdges).Delete(encodeEdgeID(p.ID))
+		key := encodeEdgeID(p.ID)
+		if tx.Bucket(bucketEdges).Get(key) != nil {
+			deleted = true
+		}
+		_ = tx.Bucket(bucketEdges).Delete(key)
 		_ = tx.Bucket(bucketAdjOut).Delete(encodeAdjKey(p.From, p.ID))
 		_ = tx.Bucket(bucketIdxEdgeTyp).Delete(encodeIndexKey(p.Label, uint64(p.ID)))
 		return nil
@@ -450,7 +565,9 @@ func (a *Applier) applyDeleteEdge(payload []byte) error {
 	if err != nil {
 		return err
 	}
-	srcShard.edgeCount.Add(^uint64(0))
+	if deleted {
+		srcShard.edgeCount.Add(^uint64(0))
+	}
 
 	return dstShard.writeUpdate(context.Background(), func(tx *bolt.Tx) error {
 		return tx.Bucket(bucketAdjIn).Delete(encodeAdjKey(p.To, p.ID))
@@ -509,8 +626,14 @@ func (a *Applier) applyAddNodeWithLabels(payload []byte) error {
 		}
 	}
 
+	var isNew bool
 	err = target.writeUpdate(context.Background(), func(tx *bolt.Tx) error {
-		if err := tx.Bucket(bucketNodes).Put(encodeNodeID(p.ID), data); err != nil {
+		b := tx.Bucket(bucketNodes)
+		key := encodeNodeID(p.ID)
+		if b.Get(key) == nil {
+			isNew = true
+		}
+		if err := b.Put(key, data); err != nil {
 			return err
 		}
 		if err := a.db.indexNodeProps(tx, p.ID, p.Props); err != nil {
@@ -529,7 +652,7 @@ func (a *Applier) applyAddNodeWithLabels(payload []byte) error {
 		}
 		return nil
 	})
-	if err == nil {
+	if err == nil && isNew {
 		target.nodeCount.Add(1)
 	}
 	return err

@@ -36,10 +36,11 @@ var (
 	bucketUniqueMeta   = []byte("unique_meta")    // unique constraint metadata
 
 	// Meta keys
-	metaNextNodeID = []byte("next_node_id")
-	metaNextEdgeID = []byte("next_edge_id")
-	metaNodeCount  = []byte("node_count")
-	metaEdgeCount  = []byte("edge_count")
+	metaNextNodeID  = []byte("next_node_id")
+	metaNextEdgeID  = []byte("next_edge_id")
+	metaNodeCount   = []byte("node_count")
+	metaEdgeCount   = []byte("edge_count")
+	metaAppliedLSN  = []byte("applied_lsn") // last applied WAL LSN (follower replication watermark)
 )
 
 // allBuckets is the list of all buckets to create on initialization.
