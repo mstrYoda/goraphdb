@@ -52,8 +52,7 @@ func (db *DB) CreateIndex(propName string) error {
 
 	// Register the index in memory for the query optimizer.
 	db.indexedProps.Store(propName, true)
-	db.walAppend(OpCreateIndex, WALCreateIndex{PropName: propName})
-	return nil
+	return db.walAppend(OpCreateIndex, WALCreateIndex{PropName: propName})
 }
 
 // FindByProperty finds nodes where the given property equals the given value.
@@ -160,8 +159,7 @@ func (db *DB) DropIndex(propName string) error {
 
 	// Remove from in-memory tracking.
 	db.indexedProps.Delete(propName)
-	db.walAppend(OpDropIndex, WALDropIndex{PropName: propName})
-	return nil
+	return db.walAppend(OpDropIndex, WALDropIndex{PropName: propName})
 }
 
 // ListIndexes returns the names of all properties that currently have a secondary index.

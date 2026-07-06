@@ -238,22 +238,30 @@ func (db *DB) writeGuard() error {
 }
 
 // walAppend is a convenience helper that appends a WAL entry if the WAL is
-// enabled. It encodes the payload, appends the entry, and logs any errors.
-// Called after a successful bbolt commit — the WAL contains only committed ops.
-// Returns nil if the WAL is disabled or the append succeeds.
-func (db *DB) walAppend(op OpType, payloadStruct any) {
+// enabled. It encodes the payload and appends the entry. Called after a
+// successful bbolt commit — the WAL contains only committed ops.
+//
+// Returns nil if the WAL is disabled or the append succeeds. On append
+// failure (disk full, closed WAL, encode error) it returns the error so the
+// caller can surface it to the client — a mutation that cannot be replicated
+// must not be reported as a successful write. The bbolt mutation is already
+// committed by the time this is called, so callers should document that an
+// error here means "committed locally but NOT replicated".
+func (db *DB) walAppend(op OpType, payloadStruct any) error {
 	if db.wal == nil {
-		return
+		return nil
 	}
 	payload, err := encodeWALPayload(payloadStruct)
 	if err != nil {
 		db.log.Error("WAL: failed to encode payload", "op", op, "error", err)
-		return
+		return fmt.Errorf("graphdb: WAL encode failed for op %s: %w", op, err)
 	}
 	if _, err := db.wal.Append(op, payload); err != nil {
-		db.log.Error("WAL: append failed — mutation committed but not logged",
+		db.log.Error("WAL: append failed — mutation committed but not replicated",
 			"op", op, "error", err)
+		return fmt.Errorf("graphdb: WAL append failed for op %s (mutation committed locally but not replicated): %w", op, err)
 	}
+	return nil
 }
 
 // SetRole dynamically changes the node's role at runtime.

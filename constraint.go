@@ -175,10 +175,12 @@ func (db *DB) CreateUniqueConstraint(label, property string) error {
 	db.uniqueConstraints.Store(uc.constraintKey(), uc)
 
 	// WAL: record for replication.
-	db.walAppend(OpCreateUniqueConstraint, WALCreateUniqueConstraint{
+	if err := db.walAppend(OpCreateUniqueConstraint, WALCreateUniqueConstraint{
 		Label:    label,
 		Property: property,
-	})
+	}); err != nil {
+		return err
+	}
 
 	db.log.Info("unique constraint created", "label", label, "property", property)
 	return nil
@@ -236,10 +238,12 @@ func (db *DB) DropUniqueConstraint(label, property string) error {
 	db.uniqueConstraints.Delete(uc.constraintKey())
 
 	// WAL
-	db.walAppend(OpDropUniqueConstraint, WALDropUniqueConstraint{
+	if err := db.walAppend(OpDropUniqueConstraint, WALDropUniqueConstraint{
 		Label:    label,
 		Property: property,
-	})
+	}); err != nil {
+		return err
+	}
 
 	db.log.Info("unique constraint dropped", "label", label, "property", property)
 	return nil

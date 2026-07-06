@@ -72,7 +72,9 @@ func (db *DB) AddNodeWithLabels(labels []string, props Props) (NodeID, error) {
 	}
 	target.nodeCount.Add(1)
 
-	db.walAppend(OpAddNodeWithLabels, WALAddNodeWithLabels{ID: id, Labels: labels, Props: props})
+	if err := db.walAppend(OpAddNodeWithLabels, WALAddNodeWithLabels{ID: id, Labels: labels, Props: props}); err != nil {
+		return 0, err
+	}
 	db.ncache.Put(&Node{ID: id, Labels: labels, Props: props})
 	db.log.Debug("node added", "id", id, "labels", labels)
 	return id, nil
@@ -157,12 +159,14 @@ func (db *DB) AddLabel(id NodeID, labels ...string) error {
 	})
 	if err != nil {
 		db.log.Error("failed to add labels", "id", id, "labels", labels, "error", err)
-	} else {
-		db.walAppend(OpAddLabel, WALAddLabel{ID: id, Labels: labels})
-		db.ncache.Invalidate(id)
-		db.log.Debug("labels added", "id", id, "labels", labels)
+		return err
 	}
-	return err
+	if err := db.walAppend(OpAddLabel, WALAddLabel{ID: id, Labels: labels}); err != nil {
+		return err
+	}
+	db.ncache.Invalidate(id)
+	db.log.Debug("labels added", "id", id, "labels", labels)
+	return nil
 }
 
 // RemoveLabel removes one or more labels from an existing node.
@@ -222,12 +226,14 @@ func (db *DB) RemoveLabel(id NodeID, labels ...string) error {
 	})
 	if err != nil {
 		db.log.Error("failed to remove labels", "id", id, "labels", labels, "error", err)
-	} else {
-		db.walAppend(OpRemoveLabel, WALRemoveLabel{ID: id, Labels: labels})
-		db.ncache.Invalidate(id)
-		db.log.Debug("labels removed", "id", id, "labels", labels)
+		return err
 	}
-	return err
+	if err := db.walAppend(OpRemoveLabel, WALRemoveLabel{ID: id, Labels: labels}); err != nil {
+		return err
+	}
+	db.ncache.Invalidate(id)
+	db.log.Debug("labels removed", "id", id, "labels", labels)
+	return nil
 }
 
 // GetLabels returns the labels for a node.

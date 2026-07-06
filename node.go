@@ -51,7 +51,9 @@ func (db *DB) AddNode(props Props) (NodeID, error) {
 	target.nodeCount.Add(1)
 
 	// WAL: log the committed mutation for replication.
-	db.walAppend(OpAddNode, WALAddNode{ID: id, Props: props})
+	if err := db.walAppend(OpAddNode, WALAddNode{ID: id, Props: props}); err != nil {
+		return 0, err
+	}
 
 	db.ncache.Put(&Node{ID: id, Props: props})
 	if db.metrics != nil {
@@ -112,7 +114,9 @@ func (db *DB) AddNodeBatch(propsList []Props) ([]NodeID, error) {
 		for i, p := range propsList {
 			nodes[i] = WALBatchNode{ID: ids[i], Props: p}
 		}
-		db.walAppend(OpAddNodeBatch, WALAddNodeBatch{Nodes: nodes})
+		if err := db.walAppend(OpAddNodeBatch, WALAddNodeBatch{Nodes: nodes}); err != nil {
+			return nil, err
+		}
 
 		db.log.Debug("batch nodes added", "count", len(propsList))
 		return ids, nil
@@ -165,7 +169,9 @@ func (db *DB) AddNodeBatch(propsList []Props) ([]NodeID, error) {
 	for i, p := range propsList {
 		nodes[i] = WALBatchNode{ID: ids[i], Props: p}
 	}
-	db.walAppend(OpAddNodeBatch, WALAddNodeBatch{Nodes: nodes})
+	if err := db.walAppend(OpAddNodeBatch, WALAddNodeBatch{Nodes: nodes}); err != nil {
+		return nil, err
+	}
 
 	return ids, nil
 }
@@ -282,12 +288,14 @@ func (db *DB) UpdateNode(id NodeID, props Props) error {
 	})
 	if err != nil {
 		db.log.Error("failed to update node", "id", id, "error", err)
-	} else {
-		db.walAppend(OpUpdateNode, WALUpdateNode{ID: id, Props: props})
-		db.ncache.Invalidate(id)
-		db.log.Debug("node updated", "id", id)
+		return err
 	}
-	return err
+	if err := db.walAppend(OpUpdateNode, WALUpdateNode{ID: id, Props: props}); err != nil {
+		return err
+	}
+	db.ncache.Invalidate(id)
+	db.log.Debug("node updated", "id", id)
+	return nil
 }
 
 // SetNodeProps replaces all properties of a node (full overwrite).
@@ -347,12 +355,14 @@ func (db *DB) SetNodeProps(id NodeID, props Props) error {
 	})
 	if err != nil {
 		db.log.Error("failed to set node props", "id", id, "error", err)
-	} else {
-		db.walAppend(OpSetNodeProps, WALSetNodeProps{ID: id, Props: props})
-		db.ncache.Invalidate(id)
-		db.log.Debug("node props set", "id", id)
+		return err
 	}
-	return err
+	if err := db.walAppend(OpSetNodeProps, WALSetNodeProps{ID: id, Props: props}); err != nil {
+		return err
+	}
+	db.ncache.Invalidate(id)
+	db.log.Debug("node props set", "id", id)
+	return nil
 }
 
 // DeleteNode removes a node and all its associated edges.
@@ -415,16 +425,18 @@ func (db *DB) DeleteNode(id NodeID) error {
 	})
 	if err != nil {
 		db.log.Error("failed to delete node", "id", id, "error", err)
-	} else {
-		s.nodeCount.Add(^uint64(0)) // decrement by 1
-		db.walAppend(OpDeleteNode, WALDeleteNode{ID: id})
-		db.ncache.Invalidate(id)
-		if db.metrics != nil {
-			db.metrics.NodesDeleted.Add(1)
-		}
-		db.log.Debug("node deleted", "id", id, "edges_removed", len(edges))
+		return err
 	}
-	return err
+	s.nodeCount.Add(^uint64(0)) // decrement by 1
+	if err := db.walAppend(OpDeleteNode, WALDeleteNode{ID: id}); err != nil {
+		return err
+	}
+	db.ncache.Invalidate(id)
+	if db.metrics != nil {
+		db.metrics.NodesDeleted.Add(1)
+	}
+	db.log.Debug("node deleted", "id", id, "edges_removed", len(edges))
+	return nil
 }
 
 // NodeExists checks if a node exists. Safe for concurrent use.

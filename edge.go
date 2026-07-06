@@ -88,7 +88,9 @@ func (db *DB) AddEdge(from, to NodeID, label string, props Props) (EdgeID, error
 			return 0, fmt.Errorf("graphdb: failed to add edge: %w", err)
 		}
 		srcShard.edgeCount.Add(1)
-		db.walAppend(OpAddEdge, WALAddEdge{ID: id, From: from, To: to, Label: label, Props: props})
+		if err := db.walAppend(OpAddEdge, WALAddEdge{ID: id, From: from, To: to, Label: label, Props: props}); err != nil {
+			return 0, err
+		}
 		if db.edgeBloom != nil {
 			db.edgeBloom.Add(from, to)
 		}
@@ -137,7 +139,9 @@ func (db *DB) AddEdge(from, to NodeID, label string, props Props) (EdgeID, error
 		return 0, fmt.Errorf("graphdb: failed to add edge (target shard adj_in): %w", err)
 	}
 
-	db.walAppend(OpAddEdge, WALAddEdge{ID: id, From: from, To: to, Label: label, Props: props})
+	if err := db.walAppend(OpAddEdge, WALAddEdge{ID: id, From: from, To: to, Label: label, Props: props}); err != nil {
+		return 0, err
+	}
 	if db.edgeBloom != nil {
 		db.edgeBloom.Add(from, to)
 	}
@@ -216,7 +220,9 @@ func (db *DB) AddEdgeBatch(edges []Edge) ([]EdgeID, error) {
 		for i, e := range edges {
 			walEdges[i] = WALBatchEdge{ID: e.ID, From: e.From, To: e.To, Label: e.Label, Props: e.Props}
 		}
-		db.walAppend(OpAddEdgeBatch, WALAddEdgeBatch{Edges: walEdges})
+		if err := db.walAppend(OpAddEdgeBatch, WALAddEdgeBatch{Edges: walEdges}); err != nil {
+			return nil, err
+		}
 		// Update bloom filter for all edges in the batch.
 		if db.edgeBloom != nil {
 			for _, e := range edges {
@@ -308,7 +314,9 @@ func (db *DB) AddEdgeBatch(edges []Edge) ([]EdgeID, error) {
 	for i, e := range edges {
 		walEdges[i] = WALBatchEdge{ID: e.ID, From: e.From, To: e.To, Label: e.Label, Props: e.Props}
 	}
-	db.walAppend(OpAddEdgeBatch, WALAddEdgeBatch{Edges: walEdges})
+	if err := db.walAppend(OpAddEdgeBatch, WALAddEdgeBatch{Edges: walEdges}); err != nil {
+		return nil, err
+	}
 
 	// Update bloom filter for all edges in the batch.
 	if db.edgeBloom != nil {
@@ -421,10 +429,9 @@ func (db *DB) deleteEdgeInternal(edge *Edge) error {
 	}
 
 	// WAL: log the edge deletion after all shards have committed.
-	db.walAppend(OpDeleteEdge, WALDeleteEdge{
+	return db.walAppend(OpDeleteEdge, WALDeleteEdge{
 		ID: edge.ID, From: edge.From, To: edge.To, Label: edge.Label,
 	})
-	return nil
 }
 
 // UpdateEdge updates the properties of an existing edge (merge).
@@ -459,11 +466,13 @@ func (db *DB) UpdateEdge(id EdgeID, props Props) error {
 	})
 	if err != nil {
 		db.log.Error("failed to update edge", "id", id, "error", err)
-	} else {
-		db.walAppend(OpUpdateEdge, WALUpdateEdge{ID: id, From: edge.From, Props: props})
-		db.log.Debug("edge updated", "id", id)
+		return err
 	}
-	return err
+	if err := db.walAppend(OpUpdateEdge, WALUpdateEdge{ID: id, From: edge.From, Props: props}); err != nil {
+		return err
+	}
+	db.log.Debug("edge updated", "id", id)
+	return nil
 }
 
 // OutEdges returns all outgoing edges from a node. Safe for concurrent use.
