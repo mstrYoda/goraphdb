@@ -103,6 +103,21 @@ func (db *DB) Cypher(ctx context.Context, query string) (*CypherResult, error) {
 			return result, err
 		}
 
+		// WITH query — two-stage rank-then-expand path.
+		if parsed.with != nil {
+			start := time.Now()
+			result, err := db.executeCypherWith(ctx, parsed.with)
+			elapsed := time.Since(start)
+			if db.metrics != nil {
+				db.metrics.QueriesTotal.Add(1)
+				db.metrics.recordQueryDuration(elapsed)
+				if err != nil {
+					db.metrics.QueryErrorTotal.Add(1)
+				}
+			}
+			return result, err
+		}
+
 		// MATCH ... SET / DELETE — write path that needs writeGuard.
 		if len(parsed.read.Set) > 0 || len(parsed.read.Delete) > 0 {
 			if err := db.writeGuard(); err != nil {
@@ -242,6 +257,9 @@ func (db *DB) CypherWithParams(ctx context.Context, query string, params map[str
 			}
 			if parsed.write != nil {
 				return nil, fmt.Errorf("cypher exec: parameterized CREATE queries are not supported")
+			}
+			if parsed.with != nil {
+				return nil, fmt.Errorf("cypher exec: parameterized WITH queries are not supported")
 			}
 			ast = parsed.read
 			db.cache.put(query, ast)
@@ -390,6 +408,12 @@ func (db *DB) executeCypher(ctx context.Context, q *CypherQuery) (*CypherResult,
 
 // executeCypherNormal is the actual execution engine (no EXPLAIN/PROFILE handling).
 func (db *DB) executeCypherNormal(ctx context.Context, q *CypherQuery) (*CypherResult, error) {
+	// COUNT(...) in RETURN: hand off to the aggregation layer (cypher_aggregate.go), which
+	// re-enters here with aggregates stripped to run the actual graph walk unchanged.
+	if hasAggregate(q.Return.Items) {
+		return db.executeAggregateQuery(ctx, q)
+	}
+
 	// If there is an OPTIONAL MATCH, handle it with the left-outer-join path.
 	if q.OptionalMatch != nil {
 		return db.execWithOptionalMatch(ctx, q)

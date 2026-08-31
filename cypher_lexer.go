@@ -51,6 +51,7 @@ const (
 	tokRemove   // REMOVE
 	tokOn       // ON
 	tokSkip     // SKIP
+	tokWith     // WITH
 
 	// Operators
 	tokEq  // =
@@ -156,6 +157,8 @@ func tokenKindName(k TokenKind) string {
 		return "ON"
 	case tokSkip:
 		return "SKIP"
+	case tokWith:
+		return "WITH"
 	case tokEq:
 		return "="
 	case tokNeq:
@@ -231,6 +234,7 @@ var keywords = map[string]TokenKind{
 	"REMOVE":   tokRemove,
 	"ON":       tokOn,
 	"SKIP":     tokSkip,
+	"WITH":     tokWith,
 }
 
 // lexer holds the state for tokenising a Cypher string.
