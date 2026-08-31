@@ -311,9 +311,10 @@ type graphData struct {
 }
 
 type graphNode struct {
-	ID    uint64         `json:"id"`
-	Props map[string]any `json:"props"`
-	Label string         `json:"label"` // display label derived from props
+	ID     uint64         `json:"id"`
+	Props  map[string]any `json:"props"`
+	Label  string         `json:"label"` // display label derived from props
+	Labels []string       `json:"labels"`
 }
 
 type graphEdge struct {
@@ -418,12 +419,13 @@ func extractNode(val any) *graphNode {
 	switch v := val.(type) {
 	case *graphdb.Node:
 		return &graphNode{
-			ID:    uint64(v.ID),
-			Props: v.Props,
-			Label: nodeLabel(v.Props),
+			ID:     uint64(v.ID),
+			Props:  v.Props,
+			Label:  nodeLabel(v.Props),
+			Labels: v.Labels,
 		}
 	case map[string]any:
-		// Serialized node: {"id": N, "props": {...}}
+		// Serialized node: {"id": N, "props": {...}, "labels": [...]}
 		idRaw, ok1 := v["id"]
 		propsRaw, ok2 := v["props"]
 		if !ok1 || !ok2 {
@@ -440,7 +442,15 @@ func extractNode(val any) *graphNode {
 			return nil
 		}
 		props, _ := propsRaw.(map[string]any)
-		return &graphNode{ID: id, Props: props, Label: nodeLabel(props)}
+		var labels []string
+		if raw, ok := v["labels"].([]any); ok {
+			for _, l := range raw {
+				if s, ok := l.(string); ok {
+					labels = append(labels, s)
+				}
+			}
+		}
+		return &graphNode{ID: id, Props: props, Label: nodeLabel(props), Labels: labels}
 	}
 	return nil
 }

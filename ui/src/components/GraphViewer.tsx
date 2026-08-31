@@ -1,4 +1,4 @@
-import { useRef, useEffect, useCallback } from 'react'
+import { useRef, useEffect, useCallback, useState } from 'react'
 import cytoscape from 'cytoscape'
 import type { GraphVizNode, GraphVizEdge } from '../types'
 
@@ -8,9 +8,17 @@ interface Props {
   onNodeClick?: (nodeId: number) => void
 }
 
+interface TooltipState {
+  x: number
+  y: number
+  labels: string[]
+  props: Record<string, any>
+}
+
 export default function GraphViewer({ nodes, edges, onNodeClick }: Props) {
   const containerRef = useRef<HTMLDivElement>(null)
   const cyRef = useRef<cytoscape.Core | null>(null)
+  const [tooltip, setTooltip] = useState<TooltipState | null>(null)
 
   const buildElements = useCallback((): cytoscape.ElementDefinition[] => {
     const els: cytoscape.ElementDefinition[] = []
@@ -19,6 +27,8 @@ export default function GraphViewer({ nodes, edges, onNodeClick }: Props) {
         data: {
           id: String(n.id),
           label: n.label || `#${n.id}`,
+          labels: n.labels || [],
+          props: n.props || {},
         },
       })
     }
@@ -112,6 +122,27 @@ export default function GraphViewer({ nodes, edges, onNodeClick }: Props) {
       if (onNodeClick && !isNaN(id)) onNodeClick(id)
     })
 
+    cy.on('mouseover', 'node', (evt) => {
+      const pos = evt.renderedPosition || evt.target.renderedPosition()
+      setTooltip({
+        x: pos.x,
+        y: pos.y,
+        labels: evt.target.data('labels') || [],
+        props: evt.target.data('props') || {},
+      })
+      containerRef.current!.style.cursor = 'pointer'
+    })
+
+    cy.on('mousemove', 'node', (evt) => {
+      const pos = evt.renderedPosition || evt.target.renderedPosition()
+      setTooltip((t) => (t ? { ...t, x: pos.x, y: pos.y } : t))
+    })
+
+    cy.on('mouseout', 'node', () => {
+      setTooltip(null)
+      containerRef.current!.style.cursor = 'default'
+    })
+
     cyRef.current = cy
 
     return () => {
@@ -129,9 +160,38 @@ export default function GraphViewer({ nodes, edges, onNodeClick }: Props) {
   }
 
   return (
-    <div
-      ref={containerRef}
-      className="w-full h-full min-h-[400px] bg-slate-950 rounded-lg border border-slate-800"
-    />
+    <div className="relative w-full h-full min-h-[400px]">
+      <div
+        ref={containerRef}
+        className="w-full h-full min-h-[400px] bg-slate-950 rounded-lg border border-slate-800"
+      />
+      {tooltip && (
+        <div
+          className="absolute z-10 pointer-events-none max-w-xs px-2.5 py-2 rounded-md border border-slate-700 bg-slate-900/95 text-[11px] text-slate-200 shadow-lg"
+          style={{ left: tooltip.x + 14, top: tooltip.y + 14 }}
+        >
+          {tooltip.labels.length > 0 && (
+            <div className="mb-1 flex gap-1">
+              {tooltip.labels.map((l) => (
+                <span
+                  key={l}
+                  className="px-1.5 py-0.5 rounded bg-blue-500/20 text-blue-300 font-mono text-[10px]"
+                >
+                  {l}
+                </span>
+              ))}
+            </div>
+          )}
+          {Object.entries(tooltip.props).map(([k, v]) => (
+            <div key={k} className="font-mono truncate">
+              <span className="text-slate-500">{k}:</span> {String(v)}
+            </div>
+          ))}
+          {tooltip.labels.length === 0 && Object.keys(tooltip.props).length === 0 && (
+            <div className="text-slate-500">no properties</div>
+          )}
+        </div>
+      )}
+    </div>
   )
 }

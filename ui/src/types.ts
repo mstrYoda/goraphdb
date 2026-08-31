@@ -37,6 +37,7 @@ export interface GraphVizNode {
   id: number
   props: Record<string, any>
   label: string
+  labels: string[]
 }
 
 export interface GraphVizEdge {
