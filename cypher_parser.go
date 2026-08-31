@@ -13,6 +13,10 @@ import (
 // Supported grammar (read-only subset):
 //
 //   Query       → MATCH Pattern [WHERE Expr] RETURN ReturnItems [ORDER BY OrderItems] [LIMIT int]
+//   WithQuery   → MATCH Pattern [WHERE Expr] WithClause MATCH Pattern [WHERE Expr]
+//                     RETURN ReturnItems [ORDER BY OrderItems] [SKIP int] [LIMIT int]
+//   WithClause  → WITH ident ',' COUNT '(' Expr ')' AS ident [ORDER BY OrderItems] [LIMIT int]
+//                 (stage-2 Pattern's first node must be the WITH's carried ident)
 //   Pattern     → NodePat ( RelPat NodePat )*
 //   NodePat     → '(' [ident] ['{' PropMap '}'] ')'
 //   RelPat      → '-[' [ident] [':' label] ['*' [int] ['..' [int]] ] ']->'
@@ -41,11 +45,12 @@ type parser struct {
 	pos    int
 }
 
-// parsedCypher holds the result of parsing — either a read, write, or merge query.
+// parsedCypher holds the result of parsing — either a read, write, merge, or with query.
 type parsedCypher struct {
-	read  *CypherQuery // non-nil for MATCH queries
-	write *CypherWrite // non-nil for CREATE queries
-	merge *CypherMerge // non-nil for MERGE queries
+	read  *CypherQuery     // non-nil for MATCH queries
+	write *CypherWrite     // non-nil for CREATE queries
+	merge *CypherMerge     // non-nil for MERGE queries
+	with  *CypherWithQuery // non-nil for MATCH ... WITH ... MATCH ... queries
 }
 
 // parseCypher is the entry point: tokenise + parse a Cypher query string.
@@ -73,11 +78,37 @@ func parseCypher(input string) (*parsedCypher, error) {
 		return &parsedCypher{merge: m}, nil
 	}
 
-	q, err := p.parseQuery()
+	// Optional EXPLAIN / PROFILE prefix — not supported for the narrow WITH shape.
+	q := &CypherQuery{}
+	if p.is(tokExplain) {
+		p.advance()
+		q.Explain = ExplainOnly
+	} else if p.is(tokProfile) {
+		p.advance()
+		q.Explain = ExplainProfile
+	}
+
+	pat1, where1, err := p.parseMatchWhere()
 	if err != nil {
 		return nil, err
 	}
-	return &parsedCypher{read: q}, nil
+
+	// MATCH ... WITH ... MATCH ... RETURN: the narrow two-stage shape.
+	if q.Explain == ExplainNone && p.is(tokWith) {
+		withQ, err := p.parseWithTail(pat1, where1)
+		if err != nil {
+			return nil, err
+		}
+		return &parsedCypher{with: withQ}, nil
+	}
+
+	q.Match = MatchClause{Pattern: pat1}
+	q.Where = where1
+	read, err := p.finishQuery(q)
+	if err != nil {
+		return nil, err
+	}
+	return &parsedCypher{read: read}, nil
 }
 
 // ---------------- helpers -------------------------------------------------
@@ -124,38 +155,33 @@ func (p *parser) match(kind TokenKind) bool {
 
 // ---------------- query ---------------------------------------------------
 
-func (p *parser) parseQuery() (*CypherQuery, error) {
-	q := &CypherQuery{}
-
-	// Optional EXPLAIN / PROFILE prefix.
-	if p.is(tokExplain) {
-		p.advance()
-		q.Explain = ExplainOnly
-	} else if p.is(tokProfile) {
-		p.advance()
-		q.Explain = ExplainProfile
-	}
-
-	// MATCH
+// parseMatchWhere parses "MATCH <pattern> [WHERE <expr>]" — the prefix shared
+// by both a normal CypherQuery and the narrow WITH shape (CypherWithQuery).
+func (p *parser) parseMatchWhere() (Pattern, *Expression, error) {
 	if _, err := p.expect(tokMatch); err != nil {
-		return nil, err
+		return Pattern{}, nil, err
 	}
 	pat, err := p.parsePattern()
 	if err != nil {
-		return nil, err
+		return pat, nil, err
 	}
-	q.Match = MatchClause{Pattern: pat}
 
-	// WHERE (optional)
+	var where *Expression
 	if p.is(tokWhere) {
 		p.advance()
 		expr, err := p.parseExpr()
 		if err != nil {
-			return nil, err
+			return pat, nil, err
 		}
-		q.Where = &expr
+		where = &expr
 	}
 
+	return pat, where, nil
+}
+
+// finishQuery parses the remainder of a normal query once q.Match/q.Where
+// have already been set: OPTIONAL MATCH, SET, DELETE, RETURN, ORDER BY, SKIP, LIMIT.
+func (p *parser) finishQuery(q *CypherQuery) (*CypherQuery, error) {
 	// OPTIONAL MATCH (optional)
 	if p.is(tokOptional) {
 		p.advance()
@@ -246,6 +272,144 @@ func (p *parser) parseQuery() (*CypherQuery, error) {
 	}
 
 	return q, nil
+}
+
+// ---------------- WITH (narrow two-stage shape) ---------------------------
+
+// parseWithTail parses the WITH clause and stage-2 MATCH/RETURN, given that
+// stage 1's MATCH pattern and optional WHERE have already been parsed and the
+// current token is WITH.
+func (p *parser) parseWithTail(pat1 Pattern, where1 *Expression) (*CypherWithQuery, error) {
+	wq := &CypherWithQuery{
+		Stage1Match: MatchClause{Pattern: pat1},
+		Stage1Where: where1,
+	}
+
+	with, err := p.parseWithClause()
+	if err != nil {
+		return nil, err
+	}
+	wq.With = with
+
+	pat2, where2, err := p.parseMatchWhere()
+	if err != nil {
+		return nil, err
+	}
+	if len(pat2.Nodes) != 2 || len(pat2.Rels) != 1 {
+		return nil, fmt.Errorf("cypher parser: WITH stage 2 must be a single-hop pattern")
+	}
+	if pat2.Nodes[0].Variable != with.CarryVar {
+		return nil, fmt.Errorf("cypher parser: WITH stage 2 pattern must anchor on carried variable %q", with.CarryVar)
+	}
+	wq.Stage2Match = MatchClause{Pattern: pat2}
+	wq.Stage2Where = where2
+
+	ret, err := p.parseReturnClause()
+	if err != nil {
+		return nil, err
+	}
+	wq.Return = ret
+
+	if p.is(tokOrder) {
+		p.advance()
+		if _, err := p.expect(tokBy); err != nil {
+			return nil, err
+		}
+		items, err := p.parseOrderItems()
+		if err != nil {
+			return nil, err
+		}
+		wq.OrderBy = items
+	}
+
+	if p.is(tokSkip) {
+		p.advance()
+		tok, err := p.expect(tokInt)
+		if err != nil {
+			return nil, fmt.Errorf("cypher parser: SKIP requires an integer")
+		}
+		n, _ := strconv.Atoi(tok.Text)
+		wq.Skip = n
+	}
+
+	if p.is(tokLimit) {
+		p.advance()
+		tok, err := p.expect(tokInt)
+		if err != nil {
+			return nil, fmt.Errorf("cypher parser: LIMIT requires an integer")
+		}
+		n, _ := strconv.Atoi(tok.Text)
+		wq.Limit = n
+	}
+
+	if !p.is(tokEOF) {
+		return nil, fmt.Errorf("cypher parser: unexpected token %s at position %d",
+			tokenKindName(p.cur().Kind), p.cur().Pos)
+	}
+
+	return wq, nil
+}
+
+// parseWithClause parses: WITH <var> ',' COUNT '(' <expr> ')' AS <alias> [ORDER BY <items>] [LIMIT <n>]
+func (p *parser) parseWithClause() (WithClause, error) {
+	wc := WithClause{}
+
+	if _, err := p.expect(tokWith); err != nil {
+		return wc, err
+	}
+
+	varTok, err := p.expect(tokIdent)
+	if err != nil {
+		return wc, fmt.Errorf("cypher parser: WITH expects a carried variable name, got %s at position %d",
+			tokenKindName(p.cur().Kind), p.cur().Pos)
+	}
+	wc.CarryVar = varTok.Text
+
+	if _, err := p.expect(tokComma); err != nil {
+		return wc, fmt.Errorf("cypher parser: WITH expects ',' after carried variable at position %d", p.cur().Pos)
+	}
+
+	countExpr, err := p.parseExpr()
+	if err != nil {
+		return wc, err
+	}
+	if !isCountCall(countExpr) {
+		return wc, fmt.Errorf("cypher parser: WITH expects COUNT(<expr>) as its second item at position %d", p.cur().Pos)
+	}
+	wc.CountArg = countExpr.Args[0]
+
+	if _, err := p.expect(tokAs); err != nil {
+		return wc, fmt.Errorf("cypher parser: WITH COUNT(...) requires an AS alias at position %d", p.cur().Pos)
+	}
+	aliasTok, err := p.expect(tokIdent)
+	if err != nil {
+		return wc, fmt.Errorf("cypher parser: expected alias after AS at position %d", p.cur().Pos)
+	}
+	wc.CountAlias = aliasTok.Text
+
+	if p.is(tokOrder) {
+		p.advance()
+		if _, err := p.expect(tokBy); err != nil {
+			return wc, err
+		}
+		items, err := p.parseOrderItems()
+		if err != nil {
+			return wc, err
+		}
+		wc.OrderBy = items
+	}
+
+	if p.is(tokLimit) {
+		p.advance()
+		tok, err := p.expect(tokInt)
+		if err != nil {
+			return wc, fmt.Errorf("cypher parser: LIMIT requires an integer")
+		}
+		n, _ := strconv.Atoi(tok.Text)
+		wc.Limit = n
+	}
+
+	return wc, nil
 }
 
 // ---------------- pattern -------------------------------------------------
