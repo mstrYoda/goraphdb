@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| Status | **Draft — for review** |
+| Status | **Accepted** (decisions recorded 2026-12-04, see §12) |
 | Date | 2026-12-03 |
 | Depends on | `fix/replication-stability` (steps 1–2 of the replication audit) |
 | Replaces | WAL + gRPC log shipping (`wal.go`, `replication/{client,server}.go`) in cluster mode |
@@ -133,14 +133,32 @@ The FSM must produce bit-for-bit equivalent state on every node. Rules:
   with index ≤ that shard's `lastAppliedIndex`. A crash between shard commits
   of one multi-shard command is completed on replay → multi-shard commands
   become crash-atomic (they are not today).
-* **Durability:** the Raft log (raft-boltdb, fsync per append batch) is the
-  source of truth. bbolt shards keep `NoSync` + periodic sync by default; after
-  an unclean shutdown, entries after `lastAppliedIndex` are re-applied from the
-  Raft log. A bbolt file corrupted by power loss (possible with `NoSync`) is
-  recovered by restoring a snapshot from the leader (§7). *(Open question Q4.)*
+* **Durability** has two independent knobs (§6.1). The Raft log (raft-boltdb,
+  fsync per append batch) is always durable; after an unclean shutdown, entries
+  after each shard's `lastAppliedIndex` are re-applied from it.
 * **Long-running ops** (index / constraint builds on large graphs) run inside
   the FSM and stall the apply pipeline while they run. Acceptable for v1;
   later: background build + catch-up of entries applied meanwhile.
+
+### 6.1 Durability options
+
+| Knob | Scope | Values | Default |
+|---|---|---|---|
+| **Storage sync** | cluster setting (`-storage-sync`) | `sync`: bbolt fsync per applied batch · `nosync`: OS page cache + periodic sync | **`sync`** |
+| **Write durability** | per request (HTTP header `X-Graphdb-Write-Durability`, SDK option) with a cluster default (`-write-durability`) | `majority`: ack after majority commit + local apply · `async`: ack once the leader accepted the command for replication | **`majority`** |
+
+* `nosync` trades crash safety for throughput: after a power loss the node's
+  bbolt file may be corrupt (bbolt can persist its meta page before the data
+  pages it points to) and the node must be rebuilt from a snapshot (§7). Data
+  is not lost cluster-wide as long as a majority stays healthy. Intended for
+  bulk loads and benchmarks.
+* `async` writes may be lost if the leader fails before replicating them, and
+  their result is not reported synchronously: FSM validation failures (unique
+  constraint, missing endpoint) only surface in logs/metrics. IDs are still
+  returned (they come from the leader's reserved block, §5).
+* Storage sync cannot be chosen per query: the FSM applies a whole committed
+  batch — writes from many clients — in one bbolt transaction, so one fsync
+  covers all of them.
 
 ## 7. Snapshots, log compaction, joining nodes
 
@@ -157,28 +175,48 @@ The FSM must produce bit-for-bit equivalent state on every node. Rules:
   sends `InstallSnapshot` and then the log tail. This also fixes "far-behind
   follower can never catch up".
 
-## 8. Reads
+## 8. Read consistency
 
-| Mode | Where | Guarantee | Cost |
+| Mode | Where it is served | Guarantee | Cost |
 |---|---|---|---|
-| `stale` (default, today's behaviour) | any node | may lag the leader by the replication delay | none |
-| `leader` | leader only | reads after `VerifyLeader()` + wait until applied index ≥ commit index (linearizable) | one round of heartbeats |
+| **`leader`** (default) | leader; followers forward the read via the `Router` | linearizable: `VerifyLeader()` + wait until applied index ≥ commit index | all such reads load the leader; +1 heartbeat round trip |
+| `read-your-writes` | any node | sees every write this client made: each write response carries its Raft index; reads send it back (`X-Graphdb-Min-Index`) and the serving node waits until it has applied that index (bounded wait, then error) | usually a few ms wait on followers; reads scale out |
+| `stale` (explicit opt-in) | any node | may lag the leader by the replication delay | none |
 
-Exposed as a per-request option (HTTP header / SDK option). Follower reads stay
-the default to keep read scaling. *(Open question Q1.)*
+Chosen per request (HTTP header `X-Graphdb-Read-Consistency`, SDK option) with
+a cluster default (`-read-consistency`, default `leader`). The SDK tracks the
+highest index returned by its writes and attaches it automatically in
+`read-your-writes` mode.
 
-## 9. Transactions and Cypher
+## 9. Atomic writes: transactions and Cypher
+
+**Requirement: every write request is atomic** — all of its mutations are
+applied, or none.
 
 * `Tx` becomes a **buffered command**: operations are recorded (IDs from the
   reserved block), reads see the Tx's own writes through an in-memory overlay,
   and `Commit` submits one multi-op `Command`. The FSM validates and applies it
-  atomically per shard (and crash-atomically across shards, §6).
-  This also removes today's limitation that an open write Tx blocks all other
-  writers in WAL mode. Isolation becomes optimistic: a conflicting concurrent
-  write makes the FSM validation fail and `Commit` returns an error.
-* Cypher write queries: phase 1 keeps today's semantics (each mutation is its
-  own command — not atomic across a query, same as now). Later: one command per
-  query. *(Open question Q2.)*
+  atomically per shard, and crash-atomically across shards (§6). This also
+  removes today's limitation that an open write Tx blocks all other writers in
+  WAL mode. Isolation is optimistic: if a concurrent write invalidates the Tx
+  (e.g. a unique-constraint clash or a deleted endpoint), FSM validation fails
+  and `Commit` returns an error without applying anything.
+* **Cypher write queries** run on the same machinery: the executor writes into
+  a query-scoped buffered Tx (so `MATCH` after `CREATE` in the same query sees
+  the new data) and submits one `Command` at the end. A failure anywhere in the
+  query applies nothing. Today a query like
+  `CREATE (a)-[:KNOWS]->(b)` is three independent writes and can leave `a`
+  behind on failure.
+* Single-call API writes (`AddNode`, …) are 1-op commands, atomic trivially.
+* FSM validation of a multi-op command is all-or-nothing and happens
+  **before any mutation**: ops are validated against the current state plus an
+  overlay of the command's earlier ops; if any op fails, the command applies
+  nothing on every node and its error is returned to the caller. Validating
+  first is required because one bbolt transaction carries a whole batch of
+  commands from many clients (§6) and bbolt has no savepoints — rolling back
+  would discard the other commands too. A failure *during* mutation after
+  successful validation (I/O error) is fatal for the node: it stops applying
+  and is rebuilt from a snapshot, since continuing would diverge it.
 
 ## 10. Migration and rollout
 
@@ -195,9 +233,10 @@ the default to keep read scaling. *(Open question Q1.)*
 
 | Phase | Scope | Done when |
 |---|---|---|
-| **P1** FSM + replicated writes (flagged) | Command format, FSM over the existing applier, deterministic validation, ID blocks, `ApplyBatch`, per-shard `lastAppliedIndex`, public write API → `raft.Apply` | Unit tests for determinism (same log → identical state checksum on 3 FSMs); cluster test passes in `raft` mode; **no acked write lost** in kill/partition tests; throughput at 16 writers ≥ step-2 numbers (target: ≥ original 5750 ops/s with `NoSync`) |
-| **P2** Snapshots & membership | `FileSnapshotStore`, Snapshot/Restore, log compaction, join empty node | New empty node joins a cluster with data; follower wiped mid-test recovers via InstallSnapshot |
-| **P3** Tx + reads + migration, remove old pipeline | Buffered `Tx`, `leader` read mode, migration command, delete WAL/gRPC shipping in cluster mode, default `raft` | Migration test from a `wal` cluster; full suite green; docs updated |
+| **P1** FSM + replicated writes (flagged `-replication=raft`) | Command format, FSM over the existing applier, deterministic validation, ID blocks, `ApplyBatch`, per-shard `lastAppliedIndex`, public single-op write API → `raft.Apply`, storage sync + write durability options (§6.1), state checksum endpoint | Determinism tests (same log → identical checksum on 3 FSMs); cluster test passes in `raft` mode; **no acked `majority` write lost** in kill/partition tests; throughput at 16 writers with `sync` ≥ step-2 numbers |
+| **P2** Atomic writes + read consistency | Buffered `Tx`, atomic Cypher write queries (§9), read modes `leader` / `read-your-writes` / `stale` (§8) with index tokens in HTTP + SDK | A query/Tx failing midway leaves no trace on any node; `leader` reads linearizable under failover tests; RYW verified against followers |
+| **P3** Snapshots & membership | `FileSnapshotStore`, Snapshot/Restore, log compaction, join empty node, rebuild after `nosync` corruption | New empty node joins a cluster with data; wiped follower recovers via InstallSnapshot |
+| **P4** Migration, remove old pipeline | `-migrate-to-raft`, delete WAL/gRPC shipping in cluster mode, default `raft`, docs | Migration test from a `wal` cluster; full suite green |
 | Separate small PRs | Auth on `/api/write` (shared secret / mTLS); Tx counter fix on rollback | — |
 
 ### Test plan additions (all phases)
@@ -210,14 +249,19 @@ the default to keep read scaling. *(Open question Q1.)*
   ledger (every acked write present on every node afterwards), rolling
   restarts, join-empty-node.
 
-## 12. Open questions for review
+## 12. Decisions
+
+| # | Question | Decision (2026-12-04) |
+|---|---|---|
+| Q1 | Read consistency | Options `leader`, `read-your-writes`, `stale`; **default `leader`** (§8) |
+| Q2 | Atomicity of multi-mutation requests | **Every write request is atomic**: Tx and Cypher write queries are one command each (§9, P2) |
+| Q3 | Change stream (CDC) for downstream consumers (search/vector indexes, caches, audit) | Generic, not AI-specific; served **from the Raft log** via an FSM "applied" hook. The WAL file is removed in cluster mode |
+| Q4 | Storage sync | **`sync` by default**; `nosync` available as a cluster setting. Per-request durability is the write-durability option (`majority` default, `async`) (§6.1) |
+
+Still open (decide during P1 with measurements):
 
 | # | Question | Proposal |
 |---|---|---|
-| Q1 | Do we need linearizable reads in v1? | Ship `stale` (default) + `leader` mode in P3 |
-| Q2 | Should a Cypher write query be atomic? | Not in P1 (same as today); one command per query later |
-| Q3 | Keep the WAL file as a change-data-capture stream (e.g. for embedding/vector indexing in the AI-memory phase)? | No — expose an FSM "applied" hook / change stream off the Raft log instead |
-| Q4 | bbolt sync mode under Raft | `NoSync` + periodic sync, recover via snapshot on corruption; revisit after P1 benchmarks |
 | Q5 | ID block size | 1024 per reservation, configurable |
-| Q6 | Write latency budget | Same-AZ target p99 < 10 ms at moderate load; measure in P1 |
-| Q7 | Voter count / non-voters | 3 or 5 voters; read replicas as Raft non-voters (`AddNonvoter`) later |
+| Q6 | Write latency budget | Same-AZ target p99 < 10 ms at moderate load |
+| Q7 | Voter count / read replicas | 3 or 5 voters; read replicas as Raft non-voters (`AddNonvoter`) later |
