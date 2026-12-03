@@ -120,19 +120,26 @@ The FSM must produce bit-for-bit equivalent state on every node. Rules:
 
 ## 6. Applying entries, durability and throughput
 
+* **Raft mode uses a single bbolt file (`ShardCount = 1`).** All writes go
+  through the one FSM goroutine, so shards would add no write concurrency —
+  but they would break atomicity: a batch touching two shard files is two
+  commits, and a crash between them leaves one file ahead. Replaying the entry
+  then re-validates it against state that already contains *later* entries and
+  can reach a different decision (silent divergence). Standalone mode keeps
+  multi-shard support. Multi-shard clusters, if ever needed, require a redo
+  journal (other shards' write-sets committed into shard 0 first).
 * Implement `raft.BatchingFSM.ApplyBatch`: a committed batch of entries is
-  applied with **one bbolt write transaction per touched shard**, then one
-  fsync per shard per batch. Concurrent `raft.Apply` calls are batched by Raft
-  (`MaxAppendEntries`, pipelined `AppendEntries`), so N concurrent writers cost
-  ~1 log fsync + 1 bbolt fsync per batch instead of N. This replaces the
-  global commit-order lock and is expected to recover the throughput lost in
-  step 2 (to be measured — acceptance criterion in §11).
-* **Idempotent replay:** each shard stores `lastAppliedIndex` in its meta
-  bucket *in the same transaction* as the applied data. On restart, Raft
-  replays entries after the last snapshot; the FSM skips, per shard, entries
-  with index ≤ that shard's `lastAppliedIndex`. A crash between shard commits
-  of one multi-shard command is completed on replay → multi-shard commands
-  become crash-atomic (they are not today).
+  applied in **one bbolt write transaction** (one fsync per batch).
+  Concurrent `raft.Apply` calls are batched by Raft (`MaxAppendEntries`,
+  pipelined `AppendEntries`), so N concurrent writers cost ~1 log fsync +
+  1 bbolt fsync per batch instead of N. This replaces the global
+  commit-order lock and is expected to recover the throughput lost in step 2
+  (to be measured — acceptance criterion in §11).
+* **Idempotent replay:** the applied Raft index is stored in the meta bucket
+  *in the same transaction* as the batch's data (and counters). On restart,
+  Raft re-delivers entries after its last snapshot; the FSM skips every entry
+  with index ≤ the stored applied index. Data and applied index can never
+  disagree, so replay is exact.
 * **Durability** has two independent knobs (§6.1). The Raft log (raft-boltdb,
   fsync per append batch) is always durable; after an unclean shutdown, entries
   after each shard's `lastAppliedIndex` are re-applied from it.
@@ -174,6 +181,10 @@ The FSM must produce bit-for-bit equivalent state on every node. Rules:
 * **Joining:** a new empty node is added with `AddVoter` (existing API); Raft
   sends `InstallSnapshot` and then the log tail. This also fixes "far-behind
   follower can never catch up".
+* Until P3, log compaction is disabled (huge `SnapshotThreshold` /
+  `TrailingLogs`): the FSM state is persistent in bbolt, so a restarting node
+  only needs the log after its stored applied index, and lagging nodes are
+  served from the full log.
 
 ## 8. Read consistency
 
@@ -257,6 +268,7 @@ applied, or none.
 | Q2 | Atomicity of multi-mutation requests | **Every write request is atomic**: Tx and Cypher write queries are one command each (§9, P2) |
 | Q3 | Change stream (CDC) for downstream consumers (search/vector indexes, caches, audit) | Generic, not AI-specific; served **from the Raft log** via an FSM "applied" hook. The WAL file is removed in cluster mode |
 | Q4 | Storage sync | **`sync` by default**; `nosync` available as a cluster setting. Per-request durability is the write-durability option (`majority` default, `async`) (§6.1) |
+| Q8 | Shards in Raft mode | **Single bbolt file** (`ShardCount = 1`) for exact, atomic apply + replay; standalone keeps multi-shard (§6) |
 
 Still open (decide during P1 with measurements):
 
