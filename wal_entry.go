@@ -38,6 +38,8 @@ const (
 	OpDropCompositeIndex                       // drop composite property index
 	OpCreateUniqueConstraint                   // create unique constraint on (label, property)
 	OpDropUniqueConstraint                     // drop unique constraint
+	OpReserveIDs                               // Raft mode: reserve a block of node/edge IDs for the leader
+	OpDetachDeleteNode                         // Raft mode: delete a node and all its edges (FSM-side cascade)
 )
 
 // String returns a human-readable name for the operation type.
@@ -79,6 +81,10 @@ func (op OpType) String() string {
 		return "CreateUniqueConstraint"
 	case OpDropUniqueConstraint:
 		return "DropUniqueConstraint"
+	case OpReserveIDs:
+		return "ReserveIDs"
+	case OpDetachDeleteNode:
+		return "DetachDeleteNode"
 	default:
 		return "Unknown"
 	}
@@ -223,6 +229,19 @@ type WALCreateUniqueConstraint struct {
 type WALDropUniqueConstraint struct {
 	Label    string `msgpack:"label"`
 	Property string `msgpack:"property"`
+}
+
+// WALReserveIDs is the payload for OpReserveIDs (Raft mode only).
+type WALReserveIDs struct {
+	Nodes uint32 `msgpack:"nodes"`
+	Edges uint32 `msgpack:"edges"`
+}
+
+// WALDetachDeleteNode is the payload for OpDetachDeleteNode (Raft mode only).
+// The FSM deletes every edge of the node in the same transaction, so edges
+// created concurrently with the delete cannot be left dangling.
+type WALDetachDeleteNode struct {
+	ID NodeID `msgpack:"id"`
 }
 
 // ---------------------------------------------------------------------------

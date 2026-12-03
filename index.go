@@ -52,6 +52,9 @@ func (db *DB) CreateIndex(propName string) error {
 	}
 
 	// Register the index in memory for the query optimizer.
+	if err := db.putSchema(schemaIndexPrefix+propName, true); err != nil {
+		return err
+	}
 	db.indexedProps.Store(propName, true)
 	return db.walAppend(OpCreateIndex, WALCreateIndex{PropName: propName})
 }
@@ -160,6 +163,9 @@ func (db *DB) DropIndex(propName string) error {
 	}
 
 	// Remove from in-memory tracking.
+	if err := db.putSchema(schemaIndexPrefix+propName, false); err != nil {
+		return err
+	}
 	db.indexedProps.Delete(propName)
 	return db.walAppend(OpDropIndex, WALDropIndex{PropName: propName})
 }

@@ -1,6 +1,7 @@
 package graphdb
 
 import (
+	"bytes"
 	"encoding/binary"
 	"encoding/json"
 	"fmt"
@@ -110,11 +111,25 @@ var crc32Table = crc32.MakeTable(crc32.Castagnoli)
 
 // encodeProps serializes properties to MessagePack with a CRC32 checksum.
 // Format: magic(1) + msgpack_data + crc32(4)
+// marshalSorted msgpack-encodes v with map keys in sorted order, so equal
+// values always produce identical bytes. Replicas in Raft mode must be
+// byte-identical (state checksums compare raw bucket contents); Go map
+// iteration order would otherwise make every node encode differently.
+func marshalSorted(v any) ([]byte, error) {
+	var buf bytes.Buffer
+	enc := msgpack.NewEncoder(&buf)
+	enc.SetSortMapKeys(true)
+	if err := enc.Encode(v); err != nil {
+		return nil, err
+	}
+	return buf.Bytes(), nil
+}
+
 func encodeProps(props Props) ([]byte, error) {
 	if props == nil {
 		props = make(Props)
 	}
-	raw, err := msgpack.Marshal(props)
+	raw, err := marshalSorted(props)
 	if err != nil {
 		return nil, err
 	}

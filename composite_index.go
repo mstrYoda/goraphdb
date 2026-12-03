@@ -73,6 +73,9 @@ func (db *DB) CreateCompositeIndex(propNames ...string) error {
 		}
 	}
 
+	if err := db.putSchema(schemaCompositePrefix+def.Key, true); err != nil {
+		return err
+	}
 	db.compositeIndexes.Store(def.Key, def)
 	if err := db.walAppend(OpCreateCompositeIndex, WALCreateCompositeIndex{PropNames: propNames}); err != nil {
 		return err
@@ -215,6 +218,9 @@ func (db *DB) DropCompositeIndex(propNames ...string) error {
 		}
 	}
 
+	if err := db.putSchema(schemaCompositePrefix+def.Key, false); err != nil {
+		return err
+	}
 	db.compositeIndexes.Delete(def.Key)
 	if err := db.walAppend(OpDropCompositeIndex, WALDropCompositeIndex{PropNames: propNames}); err != nil {
 		return err
@@ -408,7 +414,14 @@ func (db *DB) discoverCompositeIndexes() {
 						break
 					}
 				}
-				k, _ = c.Seek(next)
+				// extractCompositeDefKey is heuristic: if it misjudged the
+				// definition boundary, next can sort at or before k and
+				// seeking there would loop forever. Always make progress.
+				if bytes.Compare(next, k) <= 0 {
+					k, _ = c.Next()
+				} else {
+					k, _ = c.Seek(next)
+				}
 			}
 			return nil
 		})

@@ -58,6 +58,7 @@ var allBuckets = [][]byte{
 	bucketIdxNodeLabel,
 	bucketIdxComposite,
 	bucketIdxUnique,
+	bucketSchema,
 	bucketUniqueMeta,
 }
 

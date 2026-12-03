@@ -19,6 +19,7 @@ import (
 //   - Write operations (AddNode, AddEdge, etc.) are serialized per-shard by bbolt.
 //   - The closed flag is an atomic.Bool so reads never hold a mutex — no recursive lock issues.
 type DB struct {
+	raftFSM           raftFSMState // Raft mode: state machine bookkeeping
 	opts              Options
 	dir               string
 	shards            []*shard
@@ -98,9 +99,9 @@ func Open(dir string, opts Options) (*DB, error) {
 	db.pool = newWorkerPool(opts.WorkerPoolSize)
 
 	// Discover existing property indexes and constraints from disk (survives restart).
-	db.discoverIndexes()
-	db.discoverCompositeIndexes()
+	db.discoverSchema()
 	db.discoverUniqueConstraints()
+	db.loadRaftApplied()
 
 	// Initialize bloom filter for fast HasEdge() checks.
 	// Scans adj_out bucket to populate the filter with all existing edges.

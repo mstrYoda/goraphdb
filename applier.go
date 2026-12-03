@@ -895,6 +895,9 @@ func (a *Applier) applyCreateIndex(payload []byte) error {
 			return err
 		}
 	}
+	if err := a.db.putSchema(schemaIndexPrefix+p.PropName, true); err != nil {
+		return err
+	}
 	a.db.indexedProps.Store(p.PropName, true)
 	return nil
 }
@@ -927,6 +930,9 @@ func (a *Applier) applyDropIndex(payload []byte) error {
 			return err
 		}
 	}
+	if err := a.db.putSchema(schemaIndexPrefix+p.PropName, false); err != nil {
+		return err
+	}
 	a.db.indexedProps.Delete(p.PropName)
 	return nil
 }
@@ -957,6 +963,9 @@ func (a *Applier) applyCreateCompositeIndex(payload []byte) error {
 		if err != nil {
 			return err
 		}
+	}
+	if err := a.db.putSchema(schemaCompositePrefix+def.Key, true); err != nil {
+		return err
 	}
 	a.db.compositeIndexes.Store(def.Key, def)
 	return nil
@@ -1100,6 +1109,9 @@ func (a *Applier) applyDropCompositeIndex(payload []byte) error {
 		if err != nil {
 			return err
 		}
+	}
+	if err := a.db.putSchema(schemaCompositePrefix+def.Key, false); err != nil {
+		return err
 	}
 	a.db.compositeIndexes.Delete(def.Key)
 	return nil
