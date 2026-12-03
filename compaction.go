@@ -25,7 +25,9 @@ import (
 //  5. Reopen the bolt.DB from the compacted file.
 //  6. Reload in-memory counters from the freshly opened database.
 //
-// During step 3→5 the shard is unavailable for writes. This window is
+// Writes to the shard are blocked for the whole compaction (step 1→6) so
+// none can be lost by the file swap. During step 3→5 the shard is also
+// unavailable for reads. This window is
 // typically <100ms for databases under 1GB. Reads that were in-flight
 // before the close will see errors and should be retried.
 // ---------------------------------------------------------------------------
@@ -38,6 +40,12 @@ func (s *shard) compact() (int64, error) {
 	if err != nil {
 		return 0, fmt.Errorf("graphdb: compact: failed to stat %s: %w", s.path, err)
 	}
+
+	// Block all writers from the snapshot until the compacted file is live.
+	// Without this, a write committed to the old file after the snapshot
+	// is silently lost when the file is replaced.
+	s.swapMu.Lock()
+	defer s.swapMu.Unlock()
 
 	// Step 1: Write a consistent snapshot to a temp file.
 	// bolt.Tx.WriteTo() streams only live pages — free pages are excluded.
@@ -69,21 +77,32 @@ func (s *shard) compact() (int64, error) {
 	if renameErr := os.Rename(tmpPath, s.path); renameErr != nil {
 		// Critical: we closed the DB but can't swap the file.
 		// Try to reopen the original to avoid leaving the shard dead.
-		s.db, _ = bolt.Open(s.path, 0600, bolt.DefaultOptions)
+		if reopened, err := bolt.Open(s.path, 0600, s.boltOpts); err == nil {
+			tuneBolt(reopened, s.boltOpts.NoSync)
+			s.db = reopened
+		}
 		return 0, fmt.Errorf("graphdb: compact: failed to rename: %w", renameErr)
 	}
 
 	// Step 4: Reopen the compacted database.
-	newDB, openErr := bolt.Open(s.path, 0600, bolt.DefaultOptions)
+	newDB, openErr := bolt.Open(s.path, 0600, s.boltOpts)
 	if openErr != nil {
 		return 0, fmt.Errorf("graphdb: compact: failed to reopen: %w", openErr)
 	}
+	tuneBolt(newDB, s.boltOpts.NoSync)
 	s.db = newDB
 
 	// Step 5: Reload counters from the fresh database.
+	// The persisted meta counters are only refreshed on Close/Tx commit, so
+	// they may be older than the in-memory allocators. Never let an ID
+	// allocator move backwards, or previously issued IDs would be reused.
+	prevNextNode := s.nextNodeID.Load()
+	prevNextEdge := s.nextEdgeID.Load()
 	if loadErr := s.loadCounters(); loadErr != nil {
 		return 0, fmt.Errorf("graphdb: compact: failed to reload counters: %w", loadErr)
 	}
+	raiseToAtLeast(&s.nextNodeID, prevNextNode)
+	raiseToAtLeast(&s.nextEdgeID, prevNextEdge)
 
 	newSize, _ := s.fileSize()
 	saved := oldSize - newSize

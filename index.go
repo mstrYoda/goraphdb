@@ -19,6 +19,7 @@ func (db *DB) CreateIndex(propName string) error {
 	if err := db.writeGuard(); err != nil {
 		return err
 	}
+	defer db.lockWriteOrder()()
 
 	for _, s := range db.shards {
 		err := s.writeUpdate(context.Background(), func(tx *bolt.Tx) error {
@@ -130,6 +131,7 @@ func (db *DB) DropIndex(propName string) error {
 	if err := db.writeGuard(); err != nil {
 		return err
 	}
+	defer db.lockWriteOrder()()
 
 	prefix := []byte(propName + ":")
 

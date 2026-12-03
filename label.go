@@ -17,6 +17,7 @@ func (db *DB) AddNodeWithLabels(labels []string, props Props) (NodeID, error) {
 	if err := db.writeGuard(); err != nil {
 		return 0, err
 	}
+	defer db.lockWriteOrder()()
 
 	s := db.primaryShard()
 	id := s.allocNodeID()
@@ -88,6 +89,7 @@ func (db *DB) AddLabel(id NodeID, labels ...string) error {
 	if err := db.writeGuard(); err != nil {
 		return err
 	}
+	defer db.lockWriteOrder()()
 	if len(labels) == 0 {
 		return nil
 	}
@@ -177,6 +179,7 @@ func (db *DB) RemoveLabel(id NodeID, labels ...string) error {
 	if err := db.writeGuard(); err != nil {
 		return err
 	}
+	defer db.lockWriteOrder()()
 	if len(labels) == 0 {
 		return nil
 	}

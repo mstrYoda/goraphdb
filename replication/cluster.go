@@ -50,9 +50,11 @@ import (
 //	     └────────────────┘          └────────────────────┘
 //
 // Limitations (v1):
-//   - After leader failover, the new leader's WAL starts fresh. Followers
-//     reset their applied LSN and only receive new writes from the new leader.
-//     Historical data already on followers is preserved (idempotent applier).
+//   - Replication is asynchronous; writes not yet shipped when a leader dies
+//     are lost, and the election does not prefer the most caught-up node.
+//   - The applied watermark is tracked per leader WAL (see
+//     Applier.SwitchSource). A follower that starts following a node it has
+//     never followed replays that node's whole WAL.
 //   - Epoch-based LSN for seamless failover is planned for a future version.
 // ---------------------------------------------------------------------------
 
@@ -192,6 +194,10 @@ func StartCluster(db *graphdb.DB, cfg ClusterConfig) (*ClusterManager, error) {
 		advertiseAddr = cfg.RaftBindAddr
 	}
 
+	// Hold cm.mu until cm.election is assigned: the role-change callback
+	// runs on the election's goroutine (possibly before NewElection returns)
+	// and dereferences cm.election under cm.mu.
+	cm.mu.Lock()
 	election, err := NewElection(ElectionConfig{
 		NodeID:        cfg.NodeID,
 		BindAddr:      cfg.RaftBindAddr,
@@ -203,9 +209,11 @@ func StartCluster(db *graphdb.DB, cfg ClusterConfig) (*ClusterManager, error) {
 		Logger:        log,
 	})
 	if err != nil {
+		cm.mu.Unlock()
 		return nil, fmt.Errorf("cluster: start election: %w", err)
 	}
 	cm.election = election
+	cm.mu.Unlock()
 
 	log.Info("cluster started",
 		"node_id", cfg.NodeID,
@@ -297,8 +305,11 @@ func (cm *ClusterManager) becomeFollower() {
 		)
 	}
 
-	// Reset applier LSN — new leader has a fresh WAL LSN space.
-	cm.applier.ResetLSN()
+	// Each node's WAL is its own LSN space: resume from the watermark we
+	// reached on THIS leader's WAL (0 if we never followed it). Resetting
+	// to 0 unconditionally (old behaviour) replayed the leader's entire WAL
+	// over existing data on every follower restart.
+	cm.applier.SwitchSource(leaderID)
 
 	// Start replication client pointing to the new leader.
 	cm.replClient = NewClient(

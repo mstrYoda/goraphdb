@@ -261,14 +261,56 @@ func (e *Election) Close() error {
 	return nil
 }
 
+// leaderPollInterval bounds how long a missed leader observation can go
+// unnoticed (see watchLeadership).
+const leaderPollInterval = 500 * time.Millisecond
+
 // watchLeadership monitors Raft leader observations and triggers callbacks.
 // The callback fires when:
 //   - This node's own role changes (follower ↔ leader)
 //   - The cluster leader changes (important for followers to discover and
 //     connect to the new leader's gRPC replication endpoint)
+//
+// Observations alone are not reliable: the observer is registered after
+// raft.NewRaft has started (a leader contacted in that window is never
+// reported), and the observer channel is non-blocking (events are dropped
+// while a slow callback runs). Either way a follower could stay unaware of
+// the leader forever, since the leader does not change again. So the actual
+// leader is also polled periodically; observations just make it faster.
 func (e *Election) watchLeadership() {
 	var wasLeader bool
 	var lastLeaderID string
+	handle := func(currentLeaderID string) {
+		isLeader := currentLeaderID == e.config.NodeID
+
+		// Fire callback if our role changed OR if the leader changed.
+		// The leader-changed check is critical for followers: when a
+		// leader is elected for the first time (or after failover),
+		// the follower's role stays "follower" but it needs to start
+		// (or restart) its replication client pointing to the new leader.
+		roleChanged := isLeader != wasLeader
+		leaderChanged := currentLeaderID != lastLeaderID
+		if !roleChanged && !leaderChanged {
+			return
+		}
+		wasLeader = isLeader
+		lastLeaderID = currentLeaderID
+
+		if isLeader {
+			e.log.Info("this node is now the LEADER", "node_id", e.config.NodeID)
+		} else {
+			e.log.Info("this node is now a FOLLOWER",
+				"node_id", e.config.NodeID,
+				"leader_id", currentLeaderID,
+			)
+		}
+		if e.config.OnRoleChange != nil {
+			e.config.OnRoleChange(isLeader)
+		}
+	}
+
+	ticker := time.NewTicker(leaderPollInterval)
+	defer ticker.Stop()
 	for {
 		select {
 		case <-e.stopCh:
@@ -278,34 +320,10 @@ func (e *Election) watchLeadership() {
 			if !ok {
 				continue
 			}
-
-			currentLeaderID := string(leaderObs.LeaderID)
-			isLeader := currentLeaderID == e.config.NodeID
-
-			// Fire callback if our role changed OR if the leader changed.
-			// The leader-changed check is critical for followers: when a
-			// leader is elected for the first time (or after failover),
-			// the follower's role stays "follower" but it needs to start
-			// (or restart) its replication client pointing to the new leader.
-			roleChanged := isLeader != wasLeader
-			leaderChanged := currentLeaderID != lastLeaderID
-
-			if roleChanged || leaderChanged {
-				wasLeader = isLeader
-				lastLeaderID = currentLeaderID
-
-				if isLeader {
-					e.log.Info("this node is now the LEADER", "node_id", e.config.NodeID)
-				} else {
-					e.log.Info("this node is now a FOLLOWER",
-						"node_id", e.config.NodeID,
-						"leader_id", currentLeaderID,
-					)
-				}
-				if e.config.OnRoleChange != nil {
-					e.config.OnRoleChange(isLeader)
-				}
-			}
+			handle(string(leaderObs.LeaderID))
+		case <-ticker.C:
+			_, id := e.raft.LeaderWithID()
+			handle(string(id))
 		}
 	}
 }

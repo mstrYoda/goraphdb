@@ -16,6 +16,7 @@ func (db *DB) AddNode(props Props) (NodeID, error) {
 	if err := db.writeGuard(); err != nil {
 		return 0, err
 	}
+	defer db.lockWriteOrder()()
 
 	// For sharded mode, allocate ID from primary shard to ensure global uniqueness.
 	s := db.primaryShard()
@@ -80,6 +81,7 @@ func (db *DB) AddNodeBatch(propsList []Props) ([]NodeID, error) {
 	if err := db.writeGuard(); err != nil {
 		return nil, err
 	}
+	defer db.lockWriteOrder()()
 
 	ids := make([]NodeID, len(propsList))
 
@@ -231,6 +233,7 @@ func (db *DB) UpdateNode(id NodeID, props Props) error {
 	if err := db.writeGuard(); err != nil {
 		return err
 	}
+	defer db.lockWriteOrder()()
 
 	s := db.shardFor(id)
 	err := s.writeUpdate(context.Background(), func(tx *bolt.Tx) error {
@@ -307,6 +310,7 @@ func (db *DB) SetNodeProps(id NodeID, props Props) error {
 	if err := db.writeGuard(); err != nil {
 		return err
 	}
+	defer db.lockWriteOrder()()
 
 	s := db.shardFor(id)
 	err := s.writeUpdate(context.Background(), func(tx *bolt.Tx) error {
@@ -373,6 +377,7 @@ func (db *DB) DeleteNode(id NodeID) error {
 	if err := db.writeGuard(); err != nil {
 		return err
 	}
+	defer db.lockWriteOrder()()
 
 	// First, collect all edges connected to this node.
 	edges, err := db.getEdgesForNode(id, Both)

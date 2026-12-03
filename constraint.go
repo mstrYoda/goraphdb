@@ -96,6 +96,7 @@ func (db *DB) CreateUniqueConstraint(label, property string) error {
 	if err := db.writeGuard(); err != nil {
 		return err
 	}
+	defer db.lockWriteOrder()()
 
 	uc := UniqueConstraint{Label: label, Property: property}
 
@@ -195,6 +196,7 @@ func (db *DB) DropUniqueConstraint(label, property string) error {
 	if err := db.writeGuard(); err != nil {
 		return err
 	}
+	defer db.lockWriteOrder()()
 
 	uc := UniqueConstraint{Label: label, Property: property}
 

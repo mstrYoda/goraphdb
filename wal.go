@@ -94,6 +94,7 @@ type WAL struct {
 	noSync      bool          // skip fsync for testing (unsafe for production)
 	log         *slog.Logger
 	closed      bool
+	stopOnce    sync.Once
 
 	// Group commit: background fsync goroutine.
 	dirty  atomic.Bool   // true when there are unflushed writes
@@ -123,17 +124,33 @@ func OpenWAL(dir string, noSync bool, logger *slog.Logger) (*WAL, error) {
 	}
 
 	if len(segments) > 0 {
-		// Read the last segment to find the highest LSN.
 		lastSeg := segments[len(segments)-1]
 		w.currentSegN = lastSeg
 
-		lastLSN, err := w.scanSegmentForLastLSN(lastSeg)
-		if err != nil {
-			// Segment may be corrupted at the tail (partial write before crash).
-			// We log and continue — the next append will write after the last
-			// valid entry.
-			logger.Warn("WAL: error scanning last segment, may have partial entries",
-				"segment", lastSeg, "error", err)
+		// Recover the highest LSN. Walk backwards: the newest segment may be
+		// empty (crash right after rotation), and restarting at LSN 1 would
+		// re-issue LSNs that followers have already applied.
+		var lastLSN uint64
+		for i := len(segments) - 1; i >= 0 && lastLSN == 0; i-- {
+			info, err := w.scanSegment(segments[i])
+			if err != nil {
+				return nil, fmt.Errorf("graphdb: WAL: failed to scan segment %d: %w", segments[i], err)
+			}
+			lastLSN = info.lastLSN
+
+			if i == len(segments)-1 && info.validEnd < info.size {
+				// Torn tail (crash mid-write). Appending after the garbage
+				// would make every later entry in this segment unreadable.
+				// Rather than truncating (destructive if the damage is not
+				// really at the tail), seal this segment and start a new
+				// one; readers skip a bad tail when a newer segment exists.
+				logger.Warn("WAL: torn tail detected, starting a new segment",
+					"segment", lastSeg,
+					"valid_bytes", info.validEnd,
+					"file_bytes", info.size,
+				)
+				w.currentSegN = lastSeg + 1
+			}
 		}
 		w.nextLSN.Store(lastLSN + 1)
 	} else {
@@ -188,8 +205,16 @@ func (w *WAL) Append(op OpType, payload []byte) (uint64, error) {
 		return 0, fmt.Errorf("graphdb: WAL is closed")
 	}
 
-	// Assign LSN.
+	// Assign LSN. On any failure below the LSN is handed back (we hold w.mu,
+	// so nobody else can have taken the next one): a consumed-but-unwritten
+	// LSN would be a permanent hole that followers detect as a gap.
 	lsn := w.nextLSN.Add(1) - 1
+	committed := false
+	defer func() {
+		if !committed {
+			w.nextLSN.Store(lsn)
+		}
+	}()
 
 	entry := WALEntry{
 		LSN:       lsn,
@@ -216,8 +241,17 @@ func (w *WAL) Append(op OpType, payload []byte) (uint64, error) {
 	// Write the frame to the OS page cache (no fsync here).
 	// The background syncLoop will fsync periodically (group commit).
 	if _, err := w.currentSeg.Write(frame); err != nil {
+		// A short write leaves a partial frame; anything appended after it
+		// would be unreadable. Cut it off, or seal the segment if we can't.
+		if terr := w.currentSeg.Truncate(w.currentSize); terr != nil {
+			w.log.Error("WAL: failed to truncate partial frame, rotating segment", "error", terr)
+			if rerr := w.rotateSegment(); rerr != nil {
+				w.log.Error("WAL: segment rotation failed", "error", rerr)
+			}
+		}
 		return 0, fmt.Errorf("graphdb: WAL: failed to write frame: %w", err)
 	}
+	committed = true
 	w.dirty.Store(true) // signal the sync goroutine
 
 	w.currentSize += int64(len(frame))
@@ -244,10 +278,13 @@ func (w *WAL) LastLSN() uint64 {
 
 // Close flushes and closes the WAL.
 func (w *WAL) Close() error {
-	// Stop the background sync goroutine first.
+	// Stop the background sync goroutine first (idempotent: a second
+	// Close must not panic on a closed channel).
 	if w.stopCh != nil {
-		close(w.stopCh)
-		<-w.doneCh // wait for it to finish
+		w.stopOnce.Do(func() {
+			close(w.stopCh)
+			<-w.doneCh // wait for it to finish
+		})
 	}
 
 	w.mu.Lock()
@@ -331,6 +368,9 @@ type WALReader struct {
 	segIdx   int      // current segment index
 	file     *os.File // current segment file handle
 	fromLSN  uint64   // minimum LSN to return
+
+	badFrameRetries int  // consecutive corrupt-frame reads in the active segment
+	retriedAtSeal   bool // already re-read a bad frame after seeing a newer segment
 }
 
 // NewReader creates a WALReader that returns entries with LSN >= fromLSN.
@@ -352,6 +392,11 @@ func (w *WAL) NewReader(fromLSN uint64) (*WALReader, error) {
 // currently available. The reader supports tailing: after receiving io.EOF,
 // callers can call Next() again later — new entries appended to the active
 // segment (or to new segments after rotation) will be returned.
+//
+// Partial frames: the leader may be in the middle of writing a frame when we
+// read it. On a short read we seek back to the start of the frame so the next
+// call re-reads it whole, instead of resuming mid-frame and misinterpreting
+// payload bytes as a frame header.
 func (r *WALReader) Next() (*WALEntry, error) {
 	for {
 		// Open the next segment file if needed.
@@ -375,67 +420,65 @@ func (r *WALReader) Next() (*WALEntry, error) {
 			r.file = f
 		}
 
-		// Read frame header (4 bytes).
-		var frameLenBuf [4]byte
-		if _, err := io.ReadFull(r.file, frameLenBuf[:]); err != nil {
-			if err == io.EOF || err == io.ErrUnexpectedEOF {
-				// Check if there are newer segments available.
-				segs, _ := r.wal.listSegments()
-				if len(segs) > len(r.segments) {
-					// New segment exists — this one is complete.
-					r.file.Close()
-					r.file = nil
-					r.segments = segs
-					r.segIdx++
-					continue
-				}
-				// No newer segment — we're at the tail of the active segment.
-				// Return EOF but keep file open for tailing.
-				return nil, io.EOF
-			}
-			return nil, err
-		}
-		frameLen := binary.BigEndian.Uint32(frameLenBuf[:])
-
-		// Read entry data + CRC32.
-		buf := make([]byte, frameLen+4)
-		if _, err := io.ReadFull(r.file, buf); err != nil {
-			if err == io.EOF || err == io.ErrUnexpectedEOF {
-				// Partial entry at end of segment (crash during write).
-				// Check for newer segments.
-				segs, _ := r.wal.listSegments()
-				if len(segs) > len(r.segments) {
-					r.file.Close()
-					r.file = nil
-					r.segments = segs
-					r.segIdx++
-					continue
-				}
-				return nil, io.EOF
-			}
+		frameStart, err := r.file.Seek(0, io.SeekCurrent)
+		if err != nil {
 			return nil, err
 		}
 
-		entryData := buf[:frameLen]
-		storedCRC := binary.BigEndian.Uint32(buf[frameLen:])
-		actualCRC := crc32.Checksum(entryData, crc32Table)
+		entryData, status, err := r.readFrame()
+		if err != nil {
+			return nil, err
+		}
 
-		if storedCRC != actualCRC {
-			// Corrupted entry — skip to next segment.
-			r.wal.log.Warn("WAL reader: CRC mismatch, skipping rest of segment",
-				"segment", r.segments[r.segIdx])
-			r.file.Close()
-			r.file = nil
-			r.segIdx++
+		switch status {
+		case frameOK:
+			r.badFrameRetries = 0
+		case framePartial, frameCorrupt:
+			// Rewind so this frame is re-read from its start next time.
+			if _, err := r.file.Seek(frameStart, io.SeekStart); err != nil {
+				return nil, err
+			}
+			if !r.hasNewerSegment() {
+				// Active segment: most likely the writer hasn't finished
+				// this frame yet. Wait for more data.
+				if status == frameCorrupt {
+					r.badFrameRetries++
+					if r.badFrameRetries > walReaderMaxBadFrameRetries {
+						return nil, fmt.Errorf("graphdb: WAL reader: persistent corrupt frame in active segment %d at offset %d",
+							r.segments[r.segIdx], frameStart)
+					}
+				}
+				return nil, io.EOF
+			}
+			// A newer segment exists, so this segment is sealed. The writer
+			// always finishes a frame before rotating, so re-read once to
+			// rule out a frame that completed after our short read.
+			if !r.retriedAtSeal {
+				r.retriedAtSeal = true
+				continue
+			}
+			r.retriedAtSeal = false
+			r.wal.log.Warn("WAL reader: torn/corrupt tail in sealed segment, moving to next segment",
+				"segment", r.segments[r.segIdx], "offset", frameStart)
+			r.advanceSegment()
 			continue
+		case frameEOF:
+			if r.hasNewerSegment() {
+				r.advanceSegment()
+				continue
+			}
+			// At the tail of the active segment. Keep the file open for tailing.
+			return nil, io.EOF
 		}
+		r.retriedAtSeal = false
 
-		// Deserialize the entry.
+		// Deserialize the entry. A CRC-valid frame that fails to decode is a
+		// format/version problem; skipping it would silently diverge the
+		// follower, so surface it.
 		var entry WALEntry
 		if err := msgpack.Unmarshal(entryData, &entry); err != nil {
-			r.wal.log.Warn("WAL reader: failed to unmarshal entry, skipping",
-				"error", err)
-			continue
+			return nil, fmt.Errorf("graphdb: WAL reader: failed to decode entry in segment %d at offset %d: %w",
+				r.segments[r.segIdx], frameStart, err)
 		}
 
 		// Skip entries below the requested LSN.
@@ -445,6 +488,96 @@ func (r *WALReader) Next() (*WALEntry, error) {
 
 		return &entry, nil
 	}
+}
+
+// frameStatus classifies the result of reading one WAL frame.
+type frameStatus int
+
+const (
+	frameOK      frameStatus = iota
+	frameEOF                 // clean end of file at a frame boundary
+	framePartial             // file ends inside a frame
+	frameCorrupt             // frame fully present but CRC/length invalid
+)
+
+// walReaderMaxBadFrameRetries bounds how long a reader waits on a corrupt
+// frame in the active segment before reporting an error (~5s at 50ms polls).
+const walReaderMaxBadFrameRetries = 100
+
+// readFrame reads one frame at the current file offset.
+func (r *WALReader) readFrame() ([]byte, frameStatus, error) {
+	var hdr [4]byte
+	n, err := io.ReadFull(r.file, hdr[:])
+	if err == io.EOF && n == 0 {
+		return nil, frameEOF, nil
+	}
+	if err == io.ErrUnexpectedEOF {
+		return nil, framePartial, nil
+	}
+	if err != nil {
+		return nil, 0, err
+	}
+	frameLen := int64(binary.BigEndian.Uint32(hdr[:]))
+
+	// Never trust the length blindly: a torn header could claim up to 4GB.
+	// Compare against the bytes actually present before allocating.
+	if frameLen > 64*1024 {
+		pos, err := r.file.Seek(0, io.SeekCurrent)
+		if err != nil {
+			return nil, 0, err
+		}
+		info, err := r.file.Stat()
+		if err != nil {
+			return nil, 0, err
+		}
+		if remaining := info.Size() - pos; frameLen+4 > remaining {
+			return nil, framePartial, nil
+		}
+	}
+
+	buf := make([]byte, frameLen+4)
+	if _, err := io.ReadFull(r.file, buf); err != nil {
+		if err == io.EOF || err == io.ErrUnexpectedEOF {
+			return nil, framePartial, nil
+		}
+		return nil, 0, err
+	}
+	entryData := buf[:frameLen]
+	if binary.BigEndian.Uint32(buf[frameLen:]) != crc32.Checksum(entryData, crc32Table) {
+		return nil, frameCorrupt, nil
+	}
+	return entryData, frameOK, nil
+}
+
+// hasNewerSegment reports whether a segment newer than the current one exists.
+func (r *WALReader) hasNewerSegment() bool {
+	segs, err := r.wal.listSegments()
+	if err != nil {
+		return false
+	}
+	cur := r.segments[r.segIdx]
+	for _, s := range segs {
+		if s > cur {
+			r.segments = segs
+			// Re-locate the current segment in the refreshed list.
+			for i, x := range segs {
+				if x == cur {
+					r.segIdx = i
+				}
+			}
+			return true
+		}
+	}
+	return false
+}
+
+// advanceSegment closes the current file and moves to the next segment.
+func (r *WALReader) advanceSegment() {
+	if r.file != nil {
+		r.file.Close()
+		r.file = nil
+	}
+	r.segIdx++
 }
 
 // Close closes the reader's file handle.
@@ -514,35 +647,49 @@ func (w *WAL) rotateSegment() error {
 	return nil
 }
 
-// scanSegmentForLastLSN reads a segment file and returns the highest LSN found.
-// Used during startup to recover the next LSN after a crash.
-func (w *WAL) scanSegmentForLastLSN(segN uint64) (uint64, error) {
+// segmentScan describes the valid prefix of a segment file.
+type segmentScan struct {
+	lastLSN  uint64 // highest LSN in the valid prefix (0 if none)
+	validEnd int64  // byte offset where the valid prefix ends
+	size     int64  // total file size
+}
+
+// scanSegment reads a segment and returns its highest LSN and the length of
+// its valid prefix. validEnd < size means the segment has a torn or corrupt
+// tail. Used at startup for crash recovery and by pruning.
+func (w *WAL) scanSegment(segN uint64) (segmentScan, error) {
+	var res segmentScan
 	path := w.segmentPath(segN)
 	f, err := os.Open(path)
 	if err != nil {
-		return 0, err
+		return res, err
 	}
 	defer f.Close()
 
-	var lastLSN uint64
+	info, err := f.Stat()
+	if err != nil {
+		return res, err
+	}
+	res.size = info.Size()
+
+	var off int64
 	for {
-		// Read frame header.
 		var frameLenBuf [4]byte
 		if _, err := io.ReadFull(f, frameLenBuf[:]); err != nil {
-			break // EOF or partial read
+			break // EOF or partial header
 		}
-		frameLen := binary.BigEndian.Uint32(frameLenBuf[:])
+		frameLen := int64(binary.BigEndian.Uint32(frameLenBuf[:]))
+		if off+4+frameLen+4 > res.size {
+			break // frame extends past EOF: torn
+		}
 
-		// Read entry data + CRC.
 		buf := make([]byte, frameLen+4)
 		if _, err := io.ReadFull(f, buf); err != nil {
 			break // partial entry
 		}
 
 		entryData := buf[:frameLen]
-		storedCRC := binary.BigEndian.Uint32(buf[frameLen:])
-		actualCRC := crc32.Checksum(entryData, crc32Table)
-		if storedCRC != actualCRC {
+		if binary.BigEndian.Uint32(buf[frameLen:]) != crc32.Checksum(entryData, crc32Table) {
 			break // corrupted entry — stop scanning
 		}
 
@@ -550,12 +697,19 @@ func (w *WAL) scanSegmentForLastLSN(segN uint64) (uint64, error) {
 		if err := msgpack.Unmarshal(entryData, &entry); err != nil {
 			break
 		}
-		if entry.LSN > lastLSN {
-			lastLSN = entry.LSN
+		if entry.LSN > res.lastLSN {
+			res.lastLSN = entry.LSN
 		}
+		off += 4 + frameLen + 4
 	}
+	res.validEnd = off
+	return res, nil
+}
 
-	return lastLSN, nil
+// scanSegmentForLastLSN returns the highest valid LSN in a segment.
+func (w *WAL) scanSegmentForLastLSN(segN uint64) (uint64, error) {
+	res, err := w.scanSegment(segN)
+	return res.lastLSN, err
 }
 
 // PruneSegmentsBefore removes segment files that contain only entries with

@@ -2,6 +2,7 @@ package replication
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -73,6 +74,9 @@ const (
 	// latency from apply latency.
 	applierChBuffer = 64
 )
+
+// ErrReplicationGap is returned when the leader's WAL stream skips LSNs.
+var ErrReplicationGap = errors.New("replication: WAL gap")
 
 // Client connects to a leader and replicates WAL entries to the local database.
 type Client struct {
@@ -279,8 +283,14 @@ func (c *Client) streamOnce(ctx context.Context) error {
 	}
 
 	// Receiver: read from gRPC stream and push to workers.
+	//
+	// Gap detection: entries must arrive with strictly consecutive LSNs
+	// starting at fromLSN. A gap means the leader no longer has (pruned,
+	// corrupt segment) or never had (different LSN space) the entries we
+	// need; applying past it would silently diverge this replica.
 	var recvErr error
 	var applied uint64
+	expectedLSN := fromLSN
 	for {
 		protoEntry, err := stream.Recv()
 		if err == io.EOF {
@@ -300,9 +310,16 @@ func (c *Client) streamOnce(ctx context.Context) error {
 		}
 
 		// Skip already-applied entries.
-		if entry.LSN <= c.applier.AppliedLSN() {
+		if entry.LSN < expectedLSN {
 			continue
 		}
+		if entry.LSN != expectedLSN {
+			recvErr = fmt.Errorf("%w: expected LSN %d, leader sent %d (entries missing; replica needs a resync)",
+				ErrReplicationGap, expectedLSN, entry.LSN)
+			c.log.Error("replication gap detected", "expected_lsn", expectedLSN, "got_lsn", entry.LSN)
+			break
+		}
+		expectedLSN++
 
 		select {
 		case entryCh <- entry:

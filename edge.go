@@ -26,6 +26,7 @@ func (db *DB) AddEdge(from, to NodeID, label string, props Props) (EdgeID, error
 	if err := db.writeGuard(); err != nil {
 		return 0, err
 	}
+	defer db.lockWriteOrder()()
 
 	// Verify both nodes exist.
 	if err := db.verifyNodeExists(from); err != nil {
@@ -161,6 +162,7 @@ func (db *DB) AddEdgeBatch(edges []Edge) ([]EdgeID, error) {
 	if err := db.writeGuard(); err != nil {
 		return nil, err
 	}
+	defer db.lockWriteOrder()()
 
 	ids := make([]EdgeID, len(edges))
 
@@ -369,6 +371,7 @@ func (db *DB) DeleteEdge(id EdgeID) error {
 	if err := db.writeGuard(); err != nil {
 		return err
 	}
+	defer db.lockWriteOrder()()
 
 	// Find the edge first.
 	edge, err := db.getEdge(id)
@@ -442,6 +445,7 @@ func (db *DB) UpdateEdge(id EdgeID, props Props) error {
 	if err := db.writeGuard(); err != nil {
 		return err
 	}
+	defer db.lockWriteOrder()()
 
 	edge, err := db.getEdge(id)
 	if err != nil {

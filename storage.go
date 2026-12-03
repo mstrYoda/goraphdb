@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -86,6 +87,22 @@ type shard struct {
 	writeSem     chan struct{}
 	writeTimeout time.Duration // max wait time for a write slot; 0 = block forever
 
+	// swapMu guards the bbolt handle against compaction's close/rename/reopen.
+	// Every write path holds it for reading; compaction holds it for writing
+	// from snapshot to reopen, so no write can land in the old file after the
+	// snapshot was taken (it would be silently discarded by the swap).
+	swapMu sync.RWMutex
+
+	// serialWrites is set when the DB orders commits with the WAL (see
+	// DB.lockWriteOrder). Writers are then already serialized, so bbolt
+	// Batch() cannot group anything and would only add MaxBatchDelay
+	// (10ms when NoSync=false) to every write; Update() is used instead.
+	serialWrites bool
+
+	// boltOpts are the options the shard was opened with; compaction must
+	// reopen with the same settings (NoSync, mmap size, batch delay).
+	boltOpts *bolt.Options
+
 	// Background sync for NoSync mode. When per-tx fdatasync is disabled,
 	// a goroutine periodically calls db.Sync() to flush dirty pages to disk.
 	stopSync chan struct{} // closed to signal background sync to stop (nil if NoSync=false)
@@ -99,7 +116,10 @@ func openShard(path string, opts Options) (*shard, error) {
 		return nil, fmt.Errorf("graphdb: failed to create directory %s: %w", dir, err)
 	}
 
-	boltOpts := bolt.DefaultOptions
+	// bolt.DefaultOptions is a shared package-level pointer: copy it, or
+	// every DB in the process would mutate (and share) the same options.
+	optsCopy := *bolt.DefaultOptions
+	boltOpts := &optsCopy
 	boltOpts.NoSync = opts.NoSync
 	boltOpts.ReadOnly = opts.ReadOnly
 	if opts.MmapSize > 0 {
@@ -110,16 +130,7 @@ func openShard(path string, opts Options) (*shard, error) {
 	if err != nil {
 		return nil, fmt.Errorf("graphdb: failed to open bolt db at %s: %w", path, err)
 	}
-
-	// When NoSync is enabled, per-transaction fdatasync is disabled.
-	// Set MaxBatchDelay=0 so Batch() fires immediately instead of waiting
-	// the default 10ms to collect concurrent callers. Natural batching
-	// still occurs for truly concurrent writers arriving in the same ~µs
-	// window. Without this, each write pays a 10ms artificial delay even
-	// though there's no fsync to amortize.
-	if opts.NoSync {
-		db.MaxBatchDelay = 0
-	}
+	tuneBolt(db, opts.NoSync)
 
 	// Default write queue: 64 slots. This allows up to 64 goroutines to
 	// queue for bbolt's single-writer lock. Beyond that, callers block on
@@ -134,6 +145,7 @@ func openShard(path string, opts Options) (*shard, error) {
 		path:         path,
 		writeSem:     make(chan struct{}, queueSize),
 		writeTimeout: opts.WriteTimeout,
+		boltOpts:     boltOpts,
 	}
 
 	// Initialize buckets and load counters.
@@ -309,6 +321,11 @@ func (s *shard) writeUpdate(ctx context.Context, fn func(tx *bolt.Tx) error) err
 		return err
 	}
 	defer s.releaseWrite()
+	s.swapMu.RLock()
+	defer s.swapMu.RUnlock()
+	if s.serialWrites {
+		return s.db.Update(fn)
+	}
 	return s.db.Batch(fn)
 }
 
@@ -320,7 +337,49 @@ func (s *shard) writeUpdateSingle(ctx context.Context, fn func(tx *bolt.Tx) erro
 		return err
 	}
 	defer s.releaseWrite()
+	s.swapMu.RLock()
+	defer s.swapMu.RUnlock()
 	return s.db.Update(fn)
+}
+
+// raiseToAtLeast monotonically raises a to v (never lowers it).
+func raiseToAtLeast(a *atomic.Uint64, v uint64) {
+	for {
+		cur := a.Load()
+		if cur >= v {
+			return
+		}
+		if a.CompareAndSwap(cur, v) {
+			return
+		}
+	}
+}
+
+// observeNodeID guarantees the allocator will never hand out an ID <= id.
+// Used by the WAL applier (followers write leader-assigned IDs directly) and
+// by crash recovery, so a promoted follower or restarted leader cannot
+// re-allocate an ID that already exists.
+func (s *shard) observeNodeID(id NodeID) {
+	raiseToAtLeast(&s.nextNodeID, uint64(id))
+}
+
+// observeEdgeID is the edge counterpart of observeNodeID.
+func (s *shard) observeEdgeID(id EdgeID) {
+	raiseToAtLeast(&s.nextEdgeID, uint64(id))
+}
+
+// tuneBolt applies per-handle settings that are not part of bolt.Options.
+//
+// When NoSync is enabled, per-transaction fdatasync is disabled. Set
+// MaxBatchDelay=0 so Batch() fires immediately instead of waiting the
+// default 10ms to collect concurrent callers. Natural batching still occurs
+// for truly concurrent writers arriving in the same ~µs window. Without
+// this, each write pays a 10ms artificial delay even though there's no
+// fsync to amortize.
+func tuneBolt(db *bolt.DB, noSync bool) {
+	if noSync {
+		db.MaxBatchDelay = 0
+	}
 }
 
 // allocNodeID atomically allocates a new node ID.

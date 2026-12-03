@@ -43,6 +43,7 @@ func (db *DB) CreateCompositeIndex(propNames ...string) error {
 	if err := db.writeGuard(); err != nil {
 		return err
 	}
+	defer db.lockWriteOrder()()
 	if len(propNames) < 2 {
 		return fmt.Errorf("graphdb: composite index requires at least 2 properties")
 	}
@@ -186,6 +187,7 @@ func (db *DB) DropCompositeIndex(propNames ...string) error {
 	if err := db.writeGuard(); err != nil {
 		return err
 	}
+	defer db.lockWriteOrder()()
 
 	def := newCompositeIndexDef(propNames)
 	prefix := compositeDefPrefix(def)

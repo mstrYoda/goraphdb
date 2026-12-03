@@ -2,6 +2,7 @@ package graphdb
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sync"
 	"sync/atomic"
@@ -61,7 +62,26 @@ type Applier struct {
 	// concurrent worker goroutines don't issue redundant bbolt write txs.
 	persistMu     sync.Mutex
 	lastPersisted uint64 // highest LSN flushed to the meta bucket
+
+	// replayCeiling is the highest LSN that may already have been applied
+	// even though the persisted watermark is lower. The watermark is only
+	// flushed every appliedLSNPersistInterval entries, so after a crash up
+	// to that many entries are re-applied. Re-applying an op whose target a
+	// later (already applied) op deleted fails with errMissingTarget; within
+	// this window that is expected and safely treated as a no-op. Beyond it
+	// a missing target means real divergence and stays an error.
+	replayCeiling atomic.Uint64
+
+	// source identifies whose WAL the watermark refers to (the leader's node
+	// ID in cluster mode, "" for the legacy single watermark). Every node's
+	// WAL is its own LSN space, so a watermark is only meaningful together
+	// with its source. Guarded by persistMu.
+	source string
 }
+
+// errMissingTarget marks an apply failure caused by the target node/edge not
+// existing. See Applier.replayCeiling.
+var errMissingTarget = errors.New("target does not exist")
 
 // NewApplier creates an Applier for the given database.
 // The database should be opened in follower mode (Role: "follower").
@@ -73,20 +93,61 @@ func NewApplier(db *DB) *Applier {
 	return a
 }
 
-// loadAppliedLSN reads the persisted applied LSN from the primary shard's
-// meta bucket. Missing key (fresh follower) yields 0.
+// appliedLSNKey returns the meta key holding the watermark for a source.
+func appliedLSNKey(source string) []byte {
+	if source == "" {
+		return metaAppliedLSN
+	}
+	return append(append([]byte{}, metaAppliedLSN...), ":"+source...)
+}
+
+// loadAppliedLSN reads the persisted applied LSN of the current source from
+// the primary shard's meta bucket. Missing key (fresh follower) yields 0.
 func (a *Applier) loadAppliedLSN() {
+	a.persistMu.Lock()
+	defer a.persistMu.Unlock()
+	a.loadAppliedLSNLocked()
+}
+
+func (a *Applier) loadAppliedLSNLocked() {
 	var lsn uint64
+	key := appliedLSNKey(a.source)
 	_ = a.db.primaryShard().db.View(func(tx *bolt.Tx) error {
-		if v := tx.Bucket(bucketMeta).Get(metaAppliedLSN); v != nil {
+		if v := tx.Bucket(bucketMeta).Get(key); v != nil {
 			lsn = decodeUint64(v)
 		}
 		return nil
 	})
 	a.appliedLSN.Store(lsn)
-	a.persistMu.Lock()
+	a.replayCeiling.Store(lsn + appliedLSNPersistInterval)
 	a.lastPersisted = lsn
-	a.persistMu.Unlock()
+}
+
+// SwitchSource points the applier at a different leader's WAL. The current
+// watermark is persisted under the old source, and the watermark previously
+// reached for the new source (0 if never followed) is restored, so that:
+//   - a restarted follower resumes where it stopped instead of replaying the
+//     leader's whole WAL from LSN 1 over its existing data, and
+//   - when leadership returns to a node we followed before, we do not replay
+//     its old history over newer writes made under other leaders.
+//
+// Must not be called while entries are being applied.
+func (a *Applier) SwitchSource(source string) {
+	a.persistMu.Lock()
+	defer a.persistMu.Unlock()
+	if source == a.source {
+		return
+	}
+	a.persistAppliedLSNLocked(a.appliedLSN.Load())
+	a.source = source
+	a.loadAppliedLSNLocked()
+}
+
+// Source returns the identifier of the WAL the watermark refers to.
+func (a *Applier) Source() string {
+	a.persistMu.Lock()
+	defer a.persistMu.Unlock()
+	return a.source
 }
 
 // AppliedLSN returns the last successfully applied LSN.
@@ -99,6 +160,8 @@ func (a *Applier) AppliedLSN() uint64 {
 // starts from LSN 1 (different LSN space than the previous leader).
 func (a *Applier) ResetLSN() {
 	a.appliedLSN.Store(0)
+	// A new LSN space: nothing in it can have been applied before.
+	a.replayCeiling.Store(0)
 	a.persistMu.Lock()
 	defer a.persistMu.Unlock()
 	a.persistAppliedLSNLocked(0)
@@ -180,10 +243,36 @@ func (a *Applier) maybePersistAppliedLSN(lsn uint64) {
 // persistAppliedLSNLocked writes lsn to the primary shard's meta bucket.
 // Caller must hold a.persistMu.
 func (a *Applier) persistAppliedLSNLocked(lsn uint64) {
-	_ = a.db.primaryShard().writeUpdateSingle(context.Background(), func(tx *bolt.Tx) error {
-		return tx.Bucket(bucketMeta).Put(metaAppliedLSN, encodeUint64(lsn))
+	key := appliedLSNKey(a.source)
+	err := a.db.primaryShard().writeUpdateSingle(context.Background(), func(tx *bolt.Tx) error {
+		return tx.Bucket(bucketMeta).Put(key, encodeUint64(lsn))
 	})
+	if err != nil {
+		// Leave lastPersisted unchanged so the next call retries; the
+		// replay window (replayCeiling) assumes it reflects what is on disk.
+		a.db.log.Warn("applier: failed to persist applied LSN", "lsn", lsn, "error", err)
+		return
+	}
 	a.lastPersisted = lsn
+}
+
+// nodeWritten must be called after a replicated mutation of node id
+// commits. It keeps the follower's derived in-memory state consistent with
+// disk: the ID allocator (so a promoted follower never re-issues an ID) and
+// the hot-node cache (so reads don't serve stale or deleted nodes).
+func (a *Applier) nodeWritten(id NodeID) {
+	a.db.primaryShard().observeNodeID(id)
+	a.db.ncache.Invalidate(id)
+}
+
+// edgeAdded must be called after a replicated edge insert commits. It raises
+// the edge ID allocator and records the edge in the bloom filter, otherwise
+// HasEdge returns false negatives on followers.
+func (a *Applier) edgeAdded(id EdgeID, from, to NodeID) {
+	a.db.primaryShard().observeEdgeID(id)
+	if a.db.edgeBloom != nil {
+		a.db.edgeBloom.Add(from, to)
+	}
 }
 
 // applyOp dispatches a single WAL entry to the appropriate handler.
@@ -231,6 +320,12 @@ func (a *Applier) applyOp(entry *WALEntry) error {
 	}
 
 	if err != nil {
+		if errors.Is(err, errMissingTarget) && entry.LSN <= a.replayCeiling.Load() {
+			// Crash-recovery replay of an op superseded by a later delete.
+			a.db.log.Debug("applier: skipping replayed op on missing target",
+				"lsn", entry.LSN, "op", entry.Op, "error", err)
+			return nil
+		}
 		return fmt.Errorf("applier: failed to apply LSN %d (%s): %w", entry.LSN, entry.Op, err)
 	}
 	return nil
@@ -272,8 +367,11 @@ func (a *Applier) applyAddNode(payload []byte) error {
 		}
 		return nil
 	})
-	if err == nil && isNew {
-		target.nodeCount.Add(1)
+	if err == nil {
+		if isNew {
+			target.nodeCount.Add(1)
+		}
+		a.nodeWritten(p.ID)
 	}
 	return err
 }
@@ -321,6 +419,9 @@ func (a *Applier) applyAddNodeBatch(payload []byte) error {
 		if newCount > 0 {
 			target.nodeCount.Add(uint64(newCount))
 		}
+		for _, e := range entries {
+			a.nodeWritten(e.id)
+		}
 	}
 	return nil
 }
@@ -332,12 +433,13 @@ func (a *Applier) applyUpdateNode(payload []byte) error {
 	}
 
 	s := a.db.shardFor(p.ID)
+	defer a.nodeWritten(p.ID)
 	return s.writeUpdate(context.Background(), func(tx *bolt.Tx) error {
 		b := tx.Bucket(bucketNodes)
 		key := encodeNodeID(p.ID)
 		existing := b.Get(key)
 		if existing == nil {
-			return fmt.Errorf("applier: node %d not found", p.ID)
+			return fmt.Errorf("applier: node %d: %w", p.ID, errMissingTarget)
 		}
 
 		oldProps, err := decodeProps(existing)
@@ -370,6 +472,7 @@ func (a *Applier) applySetNodeProps(payload []byte) error {
 	}
 
 	s := a.db.shardFor(p.ID)
+	defer a.nodeWritten(p.ID)
 	return s.writeUpdate(context.Background(), func(tx *bolt.Tx) error {
 		b := tx.Bucket(bucketNodes)
 		key := encodeNodeID(p.ID)
@@ -431,6 +534,7 @@ func (a *Applier) applyDeleteNode(payload []byte) error {
 	if err == nil && deleted {
 		s.nodeCount.Add(^uint64(0))
 	}
+	a.db.ncache.Invalidate(p.ID)
 	return err
 }
 
@@ -475,8 +579,11 @@ func (a *Applier) applyAddEdge(payload []byte) error {
 			}
 			return nil
 		})
-		if err == nil && isNew {
-			srcShard.edgeCount.Add(1)
+		if err == nil {
+			if isNew {
+				srcShard.edgeCount.Add(1)
+			}
+			a.edgeAdded(p.ID, p.From, p.To)
 		}
 		return err
 	}
@@ -514,11 +621,15 @@ func (a *Applier) applyAddEdge(payload []byte) error {
 		srcShard.edgeCount.Add(1)
 	}
 
-	return dstShard.writeUpdate(context.Background(), func(tx *bolt.Tx) error {
+	err = dstShard.writeUpdate(context.Background(), func(tx *bolt.Tx) error {
 		return tx.Bucket(bucketAdjIn).Put(
 			encodeAdjKey(p.To, p.ID), encodeAdjValue(p.From, p.Label),
 		)
 	})
+	if err == nil {
+		a.edgeAdded(p.ID, p.From, p.To)
+	}
+	return err
 }
 
 func (a *Applier) applyAddEdgeBatch(payload []byte) error {
@@ -584,7 +695,7 @@ func (a *Applier) applyUpdateEdge(payload []byte) error {
 	return s.writeUpdate(context.Background(), func(tx *bolt.Tx) error {
 		data := tx.Bucket(bucketEdges).Get(encodeEdgeID(p.ID))
 		if data == nil {
-			return fmt.Errorf("applier: edge %d not found", p.ID)
+			return fmt.Errorf("applier: edge %d: %w", p.ID, errMissingTarget)
 		}
 
 		edge, err := decodeEdge(data)
@@ -652,8 +763,11 @@ func (a *Applier) applyAddNodeWithLabels(payload []byte) error {
 		}
 		return nil
 	})
-	if err == nil && isNew {
-		target.nodeCount.Add(1)
+	if err == nil {
+		if isNew {
+			target.nodeCount.Add(1)
+		}
+		a.nodeWritten(p.ID)
 	}
 	return err
 }
@@ -665,9 +779,10 @@ func (a *Applier) applyAddLabel(payload []byte) error {
 	}
 
 	s := a.db.shardFor(p.ID)
+	defer a.db.ncache.Invalidate(p.ID)
 	return s.writeUpdate(context.Background(), func(tx *bolt.Tx) error {
 		if tx.Bucket(bucketNodes).Get(encodeNodeID(p.ID)) == nil {
-			return fmt.Errorf("applier: node %d not found", p.ID)
+			return fmt.Errorf("applier: node %d: %w", p.ID, errMissingTarget)
 		}
 
 		existing := loadLabels(tx, p.ID)
@@ -711,6 +826,7 @@ func (a *Applier) applyRemoveLabel(payload []byte) error {
 	}
 
 	s := a.db.shardFor(p.ID)
+	defer a.db.ncache.Invalidate(p.ID)
 	return s.writeUpdate(context.Background(), func(tx *bolt.Tx) error {
 		if tx.Bucket(bucketNodes).Get(encodeNodeID(p.ID)) == nil {
 			return nil // node already gone — idempotent

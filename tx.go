@@ -27,6 +27,50 @@ type Tx struct {
 	mu       sync.Mutex
 	shardTxs map[int]*bolt.Tx // lazily opened per-shard bbolt write txs
 	done     bool             // true after Commit or Rollback
+
+	// walOps records every successful mutation in execution order. They are
+	// appended to the WAL only after all shard transactions commit, so a
+	// rolled-back transaction is never replicated.
+	walOps []txWALOp
+	// touchedNodes / addedEdges drive post-commit cache invalidation and
+	// bloom filter maintenance (same as the non-transactional API).
+	touchedNodes []NodeID
+	addedEdges   [][2]NodeID
+
+	// Locks held while the Tx has open bbolt write transactions.
+	// holdsOrder: the DB commit-ordering lock (WAL enabled only). It is
+	// taken at the first write, not at Commit, because the Tx holds bbolt
+	// writer locks until Commit: a plain writer holding writeOrder and
+	// waiting on such a bbolt lock would deadlock with a Tx waiting on
+	// writeOrder. Consequence: in WAL mode, an open write Tx blocks all
+	// other writes until it commits or rolls back, and calling the DB's
+	// non-transactional write API from inside an open Tx deadlocks.
+	holdsOrder bool
+	// swapLocked: shards whose compaction swap lock is read-held.
+	swapLocked []int
+}
+
+// releaseLocks drops every lock acquired by shardTx. Caller holds t.mu.
+func (t *Tx) releaseLocks() {
+	for _, idx := range t.swapLocked {
+		t.db.shards[idx].swapMu.RUnlock()
+	}
+	t.swapLocked = nil
+	if t.holdsOrder {
+		t.holdsOrder = false
+		t.db.writeOrder.Unlock()
+	}
+}
+
+// txWALOp is a mutation recorded inside a Tx, replicated on Commit.
+type txWALOp struct {
+	op      OpType
+	payload any
+}
+
+func (t *Tx) record(op OpType, payload any, nodes ...NodeID) {
+	t.walOps = append(t.walOps, txWALOp{op: op, payload: payload})
+	t.touchedNodes = append(t.touchedNodes, nodes...)
 }
 
 // Begin starts a new read-write transaction.
@@ -35,6 +79,9 @@ type Tx struct {
 func (db *DB) Begin() (*Tx, error) {
 	if db.isClosed() {
 		return nil, fmt.Errorf("graphdb: database is closed")
+	}
+	if err := db.writeGuard(); err != nil {
+		return nil, err
 	}
 
 	tx := &Tx{
@@ -52,11 +99,19 @@ func (t *Tx) shardTx(shardIdx int) (*bolt.Tx, error) {
 		return tx, nil
 	}
 
+	if t.db.wal != nil && !t.holdsOrder {
+		t.db.writeOrder.Lock()
+		t.holdsOrder = true
+	}
+
 	s := t.db.shards[shardIdx]
+	s.swapMu.RLock() // compaction must not swap the file under an open write tx
 	btx, err := s.db.Begin(true) // writable
 	if err != nil {
+		s.swapMu.RUnlock()
 		return nil, fmt.Errorf("graphdb: failed to begin shard tx %d: %w", shardIdx, err)
 	}
+	t.swapLocked = append(t.swapLocked, shardIdx)
 	t.shardTxs[shardIdx] = btx
 	return btx, nil
 }
@@ -78,27 +133,65 @@ func (t *Tx) Commit() error {
 	if t.done {
 		return fmt.Errorf("graphdb: transaction already finished")
 	}
+
+	// The node may have been demoted to follower since Begin(). Committing
+	// now would create local-only writes that diverge from the new leader.
+	if err := t.db.writeGuard(); err != nil {
+		_ = t.rollbackLocked()
+		return err
+	}
 	t.done = true
+	// Held through the WAL append below so WAL order == commit order.
+	defer t.releaseLocks()
 
 	// Persist counters and commit each shard tx.
 	var firstErr error
+	committed := 0
 	for idx, btx := range t.shardTxs {
 		s := t.db.shards[idx]
 		if err := s.persistCounters(btx); err != nil && firstErr == nil {
 			firstErr = err
 		}
-		if err := btx.Commit(); err != nil && firstErr == nil {
-			firstErr = err
+		if err := btx.Commit(); err != nil {
+			if firstErr == nil {
+				firstErr = err
+			}
+		} else {
+			committed++
 		}
 	}
 	t.shardTxs = nil
 
-	if firstErr != nil {
-		t.db.log.Error("transaction commit failed", "error", firstErr)
-	} else {
-		t.db.log.Debug("transaction committed")
+	// Keep derived in-memory state in sync with whatever reached disk.
+	for _, id := range t.touchedNodes {
+		t.db.ncache.Invalidate(id)
 	}
-	return firstErr
+	if t.db.edgeBloom != nil {
+		for _, e := range t.addedEdges {
+			t.db.edgeBloom.Add(e[0], e[1])
+		}
+	}
+
+	if firstErr != nil {
+		// Multi-shard commits are not atomic: some shards may have committed.
+		// We cannot know which recorded ops are durable, so nothing is
+		// replicated and the caller is told explicitly.
+		t.db.log.Error("transaction commit failed",
+			"error", firstErr, "shards_committed", committed)
+		if committed > 0 && t.db.wal != nil {
+			return fmt.Errorf("graphdb: transaction partially committed (%d shard(s)) and NOT replicated: %w", committed, firstErr)
+		}
+		return firstErr
+	}
+
+	// WAL: replicate the transaction's mutations in execution order.
+	for _, op := range t.walOps {
+		if err := t.db.walAppend(op.op, op.payload); err != nil {
+			return err
+		}
+	}
+	t.db.log.Debug("transaction committed", "ops", len(t.walOps))
+	return nil
 }
 
 // Rollback aborts all shard transactions. Safe to call multiple times
@@ -107,6 +200,11 @@ func (t *Tx) Rollback() error {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 
+	return t.rollbackLocked()
+}
+
+// rollbackLocked aborts all shard transactions. Caller must hold t.mu.
+func (t *Tx) rollbackLocked() error {
 	if t.done {
 		return nil
 	}
@@ -119,6 +217,7 @@ func (t *Tx) Rollback() error {
 		}
 	}
 	t.shardTxs = nil
+	t.releaseLocks()
 
 	t.db.log.Debug("transaction rolled back")
 	return firstErr
@@ -166,6 +265,7 @@ func (t *Tx) AddNode(props Props) (NodeID, error) {
 		return 0, err
 	}
 	t.db.shards[shardIdx].nodeCount.Add(1)
+	t.record(OpAddNode, WALAddNode{ID: id, Props: props}, id)
 	return id, nil
 }
 
@@ -217,6 +317,7 @@ func (t *Tx) AddNodeWithLabels(labels []string, props Props) (NodeID, error) {
 	}
 
 	t.db.shards[shardIdx].nodeCount.Add(1)
+	t.record(OpAddNodeWithLabels, WALAddNodeWithLabels{ID: id, Labels: labels, Props: props}, id)
 	return id, nil
 }
 
@@ -293,7 +394,11 @@ func (t *Tx) UpdateNode(id NodeID, props Props) error {
 		return err
 	}
 
-	return t.db.indexNodeProps(btx, id, oldProps)
+	if err := t.db.indexNodeProps(btx, id, oldProps); err != nil {
+		return err
+	}
+	t.record(OpUpdateNode, WALUpdateNode{ID: id, Props: props}, id)
+	return nil
 }
 
 // DeleteNode removes a node and its label/index data within the transaction.
@@ -338,6 +443,7 @@ func (t *Tx) DeleteNode(id NodeID) error {
 		return err
 	}
 	t.db.shards[shardIdx].nodeCount.Add(^uint64(0))
+	t.record(OpDeleteNode, WALDeleteNode{ID: id}, id)
 	return nil
 }
 
@@ -406,6 +512,8 @@ func (t *Tx) AddEdge(from, to NodeID, label string, props Props) (EdgeID, error)
 		return 0, err
 	}
 
+	t.record(OpAddEdge, WALAddEdge{ID: id, From: from, To: to, Label: label, Props: props})
+	t.addedEdges = append(t.addedEdges, [2]NodeID{from, to})
 	return id, nil
 }
 
@@ -460,5 +568,6 @@ func (t *Tx) AddLabel(id NodeID, labels ...string) error {
 			return err
 		}
 	}
+	t.record(OpAddLabel, WALAddLabel{ID: id, Labels: added}, id)
 	return nil
 }

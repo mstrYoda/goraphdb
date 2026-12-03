@@ -37,6 +37,14 @@ type DB struct {
 	governor          *queryGovernor // enforces per-query resource limits (row cap, default timeout)
 	compactQuit       chan struct{}  // closed in Close() to stop background compaction goroutine
 	wal               *WAL           // write-ahead log for replication (nil if disabled)
+
+	// writeOrder serializes "commit to bbolt + append to WAL" for every
+	// replicated mutation, so WAL order == commit order. Without it two
+	// concurrent writes to the same entity can commit in one order and be
+	// logged in the other, and followers converge to a different state (or
+	// see an update before the insert it depends on). Only used when the
+	// WAL is enabled; standalone DBs keep fully concurrent writes.
+	writeOrder sync.Mutex
 }
 
 // Open creates or opens a graph database at the given directory path.
@@ -80,6 +88,12 @@ func Open(dir string, opts Options) (*DB, error) {
 		db.shards[i] = s
 	}
 
+	// IDs are allocated from the primary shard's counters but stored in
+	// whichever shard owns them. Per-shard self-healing in loadCounters only
+	// sees that shard's keys, so after an unclean shutdown the primary's
+	// counters may lag the true global max. Raise them across all shards.
+	db.recoverIDCounters()
+
 	// Start the worker pool for concurrent queries.
 	db.pool = newWorkerPool(opts.WorkerPoolSize)
 
@@ -112,6 +126,11 @@ func Open(dir string, opts Options) (*DB, error) {
 			return nil, fmt.Errorf("graphdb: failed to open WAL: %w", err)
 		}
 		db.wal = wal
+		// Writers are serialized by writeOrder; bbolt batching can no
+		// longer group them and would only add latency.
+		for _, s := range db.shards {
+			s.serialWrites = true
+		}
 		db.log.Info("WAL enabled", "next_lsn", wal.nextLSN.Load())
 	}
 
@@ -157,6 +176,27 @@ func (db *DB) discoverIndexes() {
 					k, _ = c.Seek(nextPrefix)
 				} else {
 					k, _ = c.Next()
+				}
+			}
+			return nil
+		})
+	}
+}
+
+// recoverIDCounters raises the primary shard's ID allocators above the
+// highest node/edge ID stored in ANY shard.
+func (db *DB) recoverIDCounters() {
+	primary := db.primaryShard()
+	for _, s := range db.shards {
+		_ = s.db.View(func(tx *bolt.Tx) error {
+			if b := tx.Bucket(bucketNodes); b != nil {
+				if k, _ := b.Cursor().Last(); k != nil {
+					primary.observeNodeID(decodeNodeID(k))
+				}
+			}
+			if b := tx.Bucket(bucketEdges); b != nil {
+				if k, _ := b.Cursor().Last(); k != nil {
+					primary.observeEdgeID(EdgeID(decodeUint64(k)))
 				}
 			}
 			return nil
@@ -251,6 +291,9 @@ func (db *DB) walAppend(op OpType, payloadStruct any) error {
 	if db.wal == nil {
 		return nil
 	}
+	if testHookBeforeWALAppend != nil {
+		testHookBeforeWALAppend(op)
+	}
 	payload, err := encodeWALPayload(payloadStruct)
 	if err != nil {
 		db.log.Error("WAL: failed to encode payload", "op", op, "error", err)
@@ -263,6 +306,24 @@ func (db *DB) walAppend(op OpType, payloadStruct any) error {
 	}
 	return nil
 }
+
+// lockWriteOrder acquires the commit-ordering lock (see DB.writeOrder) and
+// returns its release function. It must be held from before the bbolt write
+// until after the WAL append. It is not reentrant: public write methods must
+// not call each other while holding it. No-op when the WAL is disabled.
+//
+//	defer db.lockWriteOrder()()
+func (db *DB) lockWriteOrder() func() {
+	if db.wal == nil {
+		return func() {}
+	}
+	db.writeOrder.Lock()
+	return db.writeOrder.Unlock
+}
+
+// testHookBeforeWALAppend, when set (tests only), runs after a mutation has
+// committed to bbolt and before it is appended to the WAL.
+var testHookBeforeWALAppend func(op OpType)
 
 // SetRole dynamically changes the node's role at runtime.
 // This is called by the Raft election callback when leadership changes.
