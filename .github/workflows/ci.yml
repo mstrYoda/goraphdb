@@ -1,0 +1,63 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+  schedule:
+    - cron: "0 3 * * *" # nightly: also runs the docker cluster test
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: vet
+        run: go vet ./...
+      - name: test (race)
+        run: go test -race -count=1 -timeout 15m ./...
+      - name: sdk client tests
+        working-directory: sdk/goraphdb
+        run: go test -count=1 ./...
+      - name: sdk integration tests
+        working-directory: sdk/integration
+        run: go test -count=1 ./...
+
+  cluster:
+    # 3-node docker cluster: replication, failover, follower restart.
+    # Runs nightly, on demand, and on PRs that touch replication code.
+    if: >-
+      github.event_name == 'schedule' ||
+      github.event_name == 'workflow_dispatch' ||
+      github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # needed to diff against the PR base branch
+      - name: detect replication changes
+        id: changes
+        if: github.event_name == 'pull_request'
+        run: |
+          git fetch --no-tags --depth=1 origin "${{ github.base_ref }}"
+          if git diff --name-only "origin/${{ github.base_ref }}"...HEAD | grep -qE '^(replication/|wal|applier|tx\.go|storage\.go|graphdb\.go|compaction\.go|test/cluster/|cmd/graphdb-ui/)'; then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+          fi
+      - name: cluster test
+        if: github.event_name != 'pull_request' || steps.changes.outputs.run == 'true'
+        run: RUNS=2 test/cluster/run.sh
+      - name: upload logs on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: cluster-logs
+          path: test/cluster/last-failure/
