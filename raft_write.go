@@ -1,11 +1,14 @@
 package graphdb
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
 	"sync"
 	"sync/atomic"
+
+	bolt "go.etcd.io/bbolt"
 )
 
 // ---------------------------------------------------------------------------
@@ -62,7 +65,6 @@ func (d WriteDurability) String() string {
 // ErrWriteOutcomeUnknown is returned when leadership was lost while a write
 // was in flight: it may or may not have been committed.
 var ErrWriteOutcomeUnknown = errors.New("graphdb: leadership lost while write was in flight; outcome unknown")
-
 
 // RaftProposer replicates commands through Raft. Implemented by the
 // replication package.
@@ -412,3 +414,26 @@ var _ WriteAPI = Writer{}
 
 // ShardCount returns the number of bbolt shards.
 func (db *DB) ShardCount() int { return len(db.shards) }
+
+// SetRaftPeer replicates a cluster member's HTTP API address (empty addr
+// removes it). Leader only.
+func (db *DB) SetRaftPeer(ctx context.Context, id, httpAddr string) error {
+	if !db.RaftMode() {
+		return fmt.Errorf("graphdb: not in Raft mode")
+	}
+	return db.raftOp(WithWriteDurability(ctx, DurabilityMajority), OpSetClusterPeer, WALSetClusterPeer{ID: id, HTTPAddr: httpAddr})
+}
+
+// RaftPeers returns the member HTTP addresses recorded with SetRaftPeer.
+func (db *DB) RaftPeers() map[string]string {
+	out := map[string]string{}
+	_ = db.shards[0].db.View(func(tx *bolt.Tx) error {
+		c := tx.Bucket(bucketMeta).Cursor()
+		p := []byte(metaRaftPeerPrefix)
+		for k, v := c.Seek(p); k != nil && bytes.HasPrefix(k, p); k, v = c.Next() {
+			out[string(k[len(p):])] = string(v)
+		}
+		return nil
+	})
+	return out
+}

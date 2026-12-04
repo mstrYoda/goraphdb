@@ -40,6 +40,7 @@ const (
 	OpDropUniqueConstraint                     // drop unique constraint
 	OpReserveIDs                               // Raft mode: reserve a block of node/edge IDs for the leader
 	OpDetachDeleteNode                         // Raft mode: delete a node and all its edges (FSM-side cascade)
+	OpSetClusterPeer                           // Raft mode: record (or remove) a member's HTTP address
 )
 
 // String returns a human-readable name for the operation type.
@@ -85,6 +86,8 @@ func (op OpType) String() string {
 		return "ReserveIDs"
 	case OpDetachDeleteNode:
 		return "DetachDeleteNode"
+	case OpSetClusterPeer:
+		return "SetClusterPeer"
 	default:
 		return "Unknown"
 	}
@@ -242,6 +245,13 @@ type WALReserveIDs struct {
 // created concurrently with the delete cannot be left dangling.
 type WALDetachDeleteNode struct {
 	ID NodeID `msgpack:"id"`
+}
+
+// WALSetClusterPeer records a cluster member's HTTP API address in the
+// replicated state (empty HTTPAddr removes it).
+type WALSetClusterPeer struct {
+	ID       string `msgpack:"id"`
+	HTTPAddr string `msgpack:"http"`
 }
 
 // ---------------------------------------------------------------------------

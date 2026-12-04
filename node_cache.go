@@ -137,6 +137,18 @@ func (nc *nodeCache) Invalidate(id NodeID) {
 	delete(s.items, id)
 }
 
+// Purge removes every entry.
+func (nc *nodeCache) Purge() {
+	for i := range nc.shards {
+		s := &nc.shards[i]
+		s.mu.Lock()
+		s.items = make(map[NodeID]*lruEntry)
+		s.head, s.tail = nil, nil
+		s.totalBytes = 0
+		s.mu.Unlock()
+	}
+}
+
 // Len returns the total number of cached entries.
 func (nc *nodeCache) Len() int {
 	if nc.budget <= 0 {

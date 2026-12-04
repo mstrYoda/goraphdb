@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| Status | **Accepted** (decisions recorded 2026-12-04, see §12) |
+| Status | **Implemented** P1–P4 (decisions recorded 2026-12-04, see §12; implementation notes in §13) |
 | Date | 2026-12-03 |
 | Depends on | `fix/replication-stability` (steps 1–2 of the replication audit) |
 | Replaces | WAL + gRPC log shipping (`wal.go`, `replication/{client,server}.go`) in cluster mode |
@@ -277,3 +277,32 @@ Still open (decide during P1 with measurements):
 | Q5 | ID block size | 1024 per reservation, configurable |
 | Q6 | Write latency budget | Same-AZ target p99 < 10 ms at moderate load |
 | Q7 | Voter count / read replicas | 3 or 5 voters; read replicas as Raft non-voters (`AddNonvoter`) later |
+
+## 13. Implementation notes (P2–P4)
+
+* **P2 atomic writes.** A Tx / Cypher write query is a `raftBatch`: ops are
+  recorded with IDs from the reserved block and proposed as one multi-op
+  command. Instead of validate-then-mutate (§9), the FSM relies on bbolt
+  rollback: a batch whose transaction fails is re-applied one command per
+  transaction, so only the failing command is dropped — same outcome, less
+  code. Commit errors from a rejected multi-op command wrap `ErrTxConflict`.
+* **P2 reads.** Read index = commit index once a barrier of the current term
+  has been applied (`leaderBarrier`), else the last log index; then
+  `VerifyLeader` and a term re-check. The FSM records the last index it was
+  handed (`raft.AppliedIndex` only means "dispatched"); entries the FSM never
+  sees (no-op, barrier) are resolved to the last command/configuration entry
+  at or below the target, or to the snapshot.
+* **P3.** Snapshot = header (magic, applied index) + `bbolt.Tx.WriteTo`.
+  Start-up skips restoring the latest snapshot when the local file's applied
+  index already covers it (`NoSnapshotRestoreOnStart`), and restores it when
+  the file is older (nosync crash). An unreadable file is moved aside and
+  rebuilt; `-raft-rebuild` forces it. Member HTTP addresses are replicated
+  (`OpSetClusterPeer`) so forwarding works for nodes added at runtime.
+* **P4.** `MigrateToRaft` copies schema, nodes and edges (original IDs) into
+  one file and marks it migrated; `FinishMigration` bootstraps a one-member
+  cluster and snapshots with `TrailingLogs = 0`, so later members can only be
+  served the data as a snapshot. A cluster refuses to start on data written
+  outside Raft. `raft` is the default; `wal` remains as a deprecated mode for
+  one release so existing clusters can run and be migrated — deleting the WAL
+  shipping code is a follow-up once users have migrated (the k8s operator
+  still pins `-replication wal` until it supports `-join`).

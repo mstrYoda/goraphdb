@@ -29,19 +29,20 @@ if [ -z "${SKIP_BUILD:-}" ]; then
 fi
 
 compose() { docker compose -p "$project" -f "$compose_file" "$@"; }
+export COMPOSE_FILE_PATH="$compose_file"
 
 failed=0
 i=1
 while [ "$i" -le "$RUNS" ]; do
   echo "=== run $i/$RUNS (mode=$MODE)"
-  compose down -v >/dev/null 2>&1
+  compose --profile join down -v >/dev/null 2>&1
   compose up -d >/dev/null 2>&1 || { echo "compose up failed"; exit 1; }
   if ! python3 "$here/cluster_it.py"; then
     failed=$((failed + 1))
     rm -rf "$here/last-failure"; mkdir -p "$here/last-failure"
-    for n in node1 node2 node3; do docker logs "$project-$n-1" > "$here/last-failure/$n.log" 2>&1; done
+    for n in node1 node2 node3 node4; do docker logs "$project-$n-1" > "$here/last-failure/$n.log" 2>&1; done
   fi
-  compose down -v >/dev/null 2>&1
+  compose --profile join down -v >/dev/null 2>&1
   i=$((i + 1))
 done
 

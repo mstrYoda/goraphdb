@@ -62,6 +62,18 @@ def docker(*args):
     subprocess.run(["docker", *args], check=True, capture_output=True)
 
 
+def compose(*args):
+    subprocess.run(["docker", "compose", "-p", PROJECT, "-f", os.environ["COMPOSE_FILE_PATH"], *args],
+                   check=True, capture_output=True)
+
+
+def converged(nodes):
+    sums = [req(NODES[n], "GET", "/api/cluster/checksum") for n in nodes]
+    if any(st != 200 for st, _ in sums):
+        return False
+    return len({(b["applied_index"], b["checksum"]) for _, b in sums}) == 1
+
+
 alive = list(NODES)
 L = leader(alive)
 followers = [n for n in alive if n != L]
@@ -202,16 +214,44 @@ if MODE == "raft":
     print(f"[7] restart {killed}; replicas converge (same applied index => same checksum)")
     docker("start", f"{PROJECT}-{killed}-1")
 
-    def converged():
-        sums = [req(NODES[n], "GET", "/api/cluster/checksum") for n in NODES]
-        if any(st != 200 for st, _ in sums):
-            return False
-        return len({(b["applied_index"], b["checksum"]) for _, b in sums}) == 1
-
-    check(wait_until(converged, 60), "all 3 nodes report identical applied index and checksum")
+    check(wait_until(lambda: converged(NODES), 60), "all 3 nodes report identical applied index and checksum")
     for n in NODES:
         st, b = req(NODES[n], "GET", "/api/cluster/checksum")
         print(f"  {n}: {b}")
+
+    # --- 8. an empty node joins and receives a snapshot --------------------
+    print("[8] node4 joins empty (log compacted: must receive a snapshot)")
+    st, m = req(NODES["node1"], "GET", "/api/cluster/members")
+    check(st == 200 and len(m["members"]) == 3, f"3 members before join: {m}")
+    compose("--profile", "join", "up", "-d", "node4")
+    NODES["node4"] = 17477
+    check(wait_until(lambda: req(NODES["node1"], "GET", "/api/cluster/members")[1].get("members") is not None
+                     and len(req(NODES["node1"], "GET", "/api/cluster/members")[1]["members"]) == 4, 60),
+          "node4 is a member")
+    check(wait_until(lambda: converged(NODES), 60), "node4 has identical applied index and checksum")
+    st, b = req(NODES["node4"], "GET", "/api/cluster/checksum")
+    print(f"  node4: {b}")
+    # Write through the new node (forwarded to the leader using the
+    # replicated member addresses) and read it back read-your-writes.
+    r = urllib.request.Request("http://localhost:17477/api/nodes", data=json.dumps({"props": {"via": "node4"}}).encode(),
+                               method="POST", headers={"Content-Type": "application/json"})
+    with urllib.request.urlopen(r, timeout=10) as resp:
+        idx = resp.headers.get("X-Graphdb-Index")
+        nid = json.loads(resp.read())["id"]
+    check(idx is not None and int(idx) > 0, f"write via node4 returned X-Graphdb-Index={idx}")
+    r = urllib.request.Request(f"http://localhost:17477/api/nodes/{nid}",
+                               headers={"X-Graphdb-Read-Consistency": "read-your-writes", "X-Graphdb-Min-Index": idx})
+    with urllib.request.urlopen(r, timeout=10) as resp:
+        check(resp.status == 200, "read-your-writes read on node4")
+
+    # --- 9. a wiped follower recovers ---------------------------------------
+    L = leader(list(NODES))
+    victim = next(n for n in ["node1", "node2", "node3"] if n != L)
+    print(f"[9] wipe follower {victim} (container recreated with empty data)")
+    compose("rm", "-sf", victim)
+    req(NODES[L], "POST", "/api/nodes", {"props": {"after": "wipe"}})
+    compose("up", "-d", victim)
+    check(wait_until(lambda: converged(NODES), 90), f"wiped {victim} rebuilt: identical checksum on all 4 nodes")
 
 print()
 if failures:

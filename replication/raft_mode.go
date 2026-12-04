@@ -94,13 +94,80 @@ func (f *dataFSM) ApplyBatch(logs []*raft.Log) []interface{} {
 	return out
 }
 
-var errSnapshotsUnsupported = errors.New("replication: Raft snapshots are not implemented yet (design 0001, P3)")
+// Snapshot captures the database at the current applied index. Raft calls
+// it on the FSM goroutine; Persist then streams it concurrently with new
+// applies (bbolt MVCC).
+func (f *dataFSM) Snapshot() (raft.FSMSnapshot, error) {
+	sn, err := f.db.RaftSnapshot()
+	if err != nil {
+		return nil, err
+	}
+	return &dbSnapshot{sn: sn, log: f.log}, nil
+}
 
-func (f *dataFSM) Snapshot() (raft.FSMSnapshot, error) { return nil, errSnapshotsUnsupported }
-
+// Restore replaces the database with a snapshot (a new or lagging node
+// receiving InstallSnapshot, or start-up when the local file is older than
+// the latest snapshot).
 func (f *dataFSM) Restore(rc io.ReadCloser) error {
-	rc.Close()
-	return errSnapshotsUnsupported
+	defer rc.Close()
+	if err := f.db.RestoreRaftSnapshot(rc); err != nil {
+		f.log.Error("raft: snapshot restore failed", "error", err)
+		return err
+	}
+	return nil
+}
+
+type dbSnapshot struct {
+	sn  *graphdb.RaftSnapshot
+	log *slog.Logger
+}
+
+func (s *dbSnapshot) Persist(sink raft.SnapshotSink) error {
+	start := time.Now()
+	n, err := s.sn.WriteTo(sink)
+	if err != nil {
+		sink.Cancel()
+		return err
+	}
+	if err := sink.Close(); err != nil {
+		return err
+	}
+	s.log.Info("raft: snapshot persisted", "id", sink.ID(), "applied_index", s.sn.AppliedIndex(),
+		"bytes", n, "took", time.Since(start).Round(time.Millisecond))
+	return nil
+}
+
+func (s *dbSnapshot) Release() { s.sn.Release() }
+
+// localStateCoversSnapshot reports whether the database file already
+// includes the latest snapshot's state, so Raft need not restore it at
+// start-up (restoring rewrites the whole file). False if the file is older,
+// e.g. after a crash with -storage-sync nosync lost recent commits.
+func localStateCoversSnapshot(db *graphdb.DB, log *slog.Logger) func(raft.SnapshotStore) bool {
+	return func(store raft.SnapshotStore) bool {
+		snaps, err := store.List()
+		if err != nil || len(snaps) == 0 {
+			return true
+		}
+		_, rc, err := store.Open(snaps[0].ID)
+		if err != nil {
+			log.Warn("raft: cannot open latest snapshot; restoring it", "error", err)
+			return false
+		}
+		defer rc.Close()
+		snapApplied, err := graphdb.ReadRaftSnapshotHeader(rc)
+		if err != nil {
+			log.Warn("raft: unreadable snapshot header; restoring it", "error", err)
+			return false
+		}
+		local := db.RaftAppliedIndex()
+		if local >= snapApplied {
+			return true
+		}
+		log.Warn("raft: local database is older than the latest snapshot; restoring the snapshot",
+			"local_applied", local, "snapshot_applied", snapApplied)
+		return false
+	}
 }
 
 // raftProposer implements graphdb.RaftProposer on top of raft.Apply.

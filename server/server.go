@@ -173,6 +173,10 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("GET /api/cluster", s.handleClusterStatus)
 	s.mux.HandleFunc("GET /api/cluster/nodes", s.handleClusterNodes)
 	s.mux.HandleFunc("GET /api/cluster/checksum", s.handleClusterChecksum)
+	s.mux.HandleFunc("GET /api/cluster/members", s.handleClusterMembers)
+	s.mux.HandleFunc("POST /api/cluster/join", s.handleClusterJoin)
+	s.mux.HandleFunc("DELETE /api/cluster/members/{id}", s.handleClusterLeave)
+	s.mux.HandleFunc("POST /api/cluster/snapshot", s.handleClusterSnapshot)
 	s.mux.HandleFunc("GET /api/health", s.handleHealth)
 
 	// Metrics & Observability

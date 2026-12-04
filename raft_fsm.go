@@ -106,7 +106,7 @@ func decodeRaftCommand(data []byte) (RaftCommand, error) {
 	}
 	if len(cmd.Ops) > 1 {
 		for _, op := range cmd.Ops {
-			if isSchemaOp(op.Type) || op.Type == OpReserveIDs {
+			if isSchemaOp(op.Type) || op.Type == OpReserveIDs || op.Type == OpSetClusterPeer {
 				return cmd, fmt.Errorf("graphdb: %s must be the only op in its command", op.Type)
 			}
 		}
@@ -129,6 +129,8 @@ var (
 	metaRaftApplied = []byte("raft_applied_index")
 	metaRaftNodeHi  = []byte("raft_node_id_hi") // next node ID not yet reserved
 	metaRaftEdgeHi  = []byte("raft_edge_id_hi") // next edge ID not yet reserved
+
+	metaRaftPeerPrefix = "raft_peer:" // + member ID → HTTP address
 
 	schemaIndexPrefix     = "idx\x00"
 	schemaCompositePrefix = "cidx\x00"
@@ -352,6 +354,15 @@ func (f *fsmApply) applyOp(op RaftOp, res *RaftResult) error {
 	case OpReserveIDs:
 		var p WALReserveIDs
 		return decodeThen(op.Payload, &p, func() error { return f.reserveIDs(p, res) })
+	case OpSetClusterPeer:
+		var p WALSetClusterPeer
+		return decodeThen(op.Payload, &p, func() error {
+			key := append([]byte(metaRaftPeerPrefix), p.ID...)
+			if p.HTTPAddr == "" {
+				return f.tx.Bucket(bucketMeta).Delete(key)
+			}
+			return f.tx.Bucket(bucketMeta).Put(key, []byte(p.HTTPAddr))
+		})
 	case OpAddNode:
 		var p WALAddNode
 		return decodeThen(op.Payload, &p, func() error { return f.addNode(p.ID, nil, p.Props) })

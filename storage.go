@@ -424,12 +424,20 @@ func (s *shard) backgroundSync() {
 		select {
 		case <-s.stopSync:
 			// Final sync before exit — ensures all committed data reaches disk.
-			_ = s.db.Sync()
+			s.syncFile()
 			return
 		case <-ticker.C:
-			_ = s.db.Sync()
+			s.syncFile()
 		}
 	}
+}
+
+// syncFile fsyncs the shard file. The swap lock keeps compaction and
+// snapshot restore from replacing s.db meanwhile.
+func (s *shard) syncFile() {
+	s.swapMu.RLock()
+	defer s.swapMu.RUnlock()
+	_ = s.db.Sync()
 }
 
 // close closes the bbolt database.

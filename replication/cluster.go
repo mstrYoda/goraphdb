@@ -95,6 +95,8 @@ type ClusterConfig struct {
 	// WriteDurability is the cluster default for Raft mode writes
 	// (majority unless set). Requests can override it.
 	WriteDurability graphdb.WriteDurability
+	// Snapshots tunes Raft snapshots and log compaction (Raft mode).
+	Snapshots SnapshotConfig
 }
 
 // ClusterPeer represents another node in the cluster.
@@ -169,6 +171,9 @@ func StartCluster(db *graphdb.DB, cfg ClusterConfig) (*ClusterManager, error) {
 		return nil, fmt.Errorf("cluster: RaftDataDir is required")
 	}
 	if raftMode {
+		if err := checkRaftStartable(db); err != nil {
+			return nil, err
+		}
 		if db.WAL() != nil {
 			return nil, fmt.Errorf("cluster: Raft replication replaces the WAL; open the DB with EnableWAL = false")
 		}
@@ -238,8 +243,14 @@ func StartCluster(db *graphdb.DB, cfg ClusterConfig) (*ClusterManager, error) {
 		fsm = cm.fsm
 	}
 	cm.mu.Lock()
+	var skipRestore func(raft.SnapshotStore) bool
+	if raftMode {
+		skipRestore = localStateCoversSnapshot(db, log)
+	}
 	election, err := NewElection(ElectionConfig{
 		FSM:           fsm,
+		Snapshots:     cfg.Snapshots,
+		SkipRestore:   skipRestore,
 		NodeID:        cfg.NodeID,
 		BindAddr:      cfg.RaftBindAddr,
 		AdvertiseAddr: advertiseAddr,
@@ -267,6 +278,13 @@ func StartCluster(db *graphdb.DB, cfg ClusterConfig) (*ClusterManager, error) {
 			election.Close()
 			return nil, fmt.Errorf("cluster: %w", err)
 		}
+		router.setLeaderResolver(func() string {
+			id := election.LeaderID()
+			if id == "" || id == cfg.NodeID {
+				return ""
+			}
+			return cm.peerHTTP(id)
+		})
 	}
 
 	log.Info("cluster started",
@@ -351,7 +369,7 @@ func (cm *ClusterManager) becomeFollower() {
 	if cm.raftMode() {
 		// Data arrives through the Raft log; only write forwarding needs
 		// the leader's address.
-		cm.router.SetLeaderHTTPAddr(cm.peerHTTPAddrs[leaderID])
+		cm.router.SetLeaderHTTPAddr(cm.peerHTTP(leaderID))
 		cm.log.Info("cluster: now FOLLOWER (raft replication)", "leader_id", leaderID)
 		return
 	}
@@ -504,10 +522,43 @@ func (cm *ClusterManager) RaftAddr() string {
 func (cm *ClusterManager) PeerHTTPAddrs() map[string]string {
 	// Return a copy to avoid concurrent map access.
 	m := make(map[string]string, len(cm.peerHTTPAddrs))
+	if cm.raftMode() {
+		// Members added at runtime; only current members are listed.
+		for id, addr := range cm.db.RaftPeers() {
+			m[id] = addr
+		}
+	}
 	for k, v := range cm.peerHTTPAddrs {
-		m[k] = v
+		if v != "" || m[k] == "" {
+			m[k] = v
+		}
+	}
+	if cm.raftMode() {
+		if members, err := cm.Members(); err == nil {
+			keep := map[string]bool{}
+			for _, mem := range members {
+				keep[mem.ID] = true
+			}
+			for id := range m {
+				if !keep[id] {
+					delete(m, id)
+				}
+			}
+		}
 	}
 	return m
+}
+
+// peerHTTP returns a member's HTTP address: from the start-up peer list,
+// else from the replicated member addresses (Raft mode).
+func (cm *ClusterManager) peerHTTP(id string) string {
+	if a := cm.peerHTTPAddrs[id]; a != "" {
+		return a
+	}
+	if cm.raftMode() {
+		return cm.db.RaftPeers()[id]
+	}
+	return ""
 }
 
 // WALLastLSN returns the last WAL LSN on this node.

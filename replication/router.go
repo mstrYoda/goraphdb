@@ -70,6 +70,9 @@ type Router struct {
 	mu             sync.RWMutex
 	leaderHTTPAddr string // HTTP address of the leader for write forwarding
 	httpClient     *http.Client
+	// resolveLeader, if set, looks the leader's HTTP address up on demand
+	// (Raft mode: members and their addresses can change at runtime).
+	resolveLeader func() string
 
 	// Round-robin counter for follower read distribution (future use).
 	readCounter atomic.Uint64
@@ -120,8 +123,19 @@ func (r *Router) SetLeaderHTTPAddr(addr string) {
 // LeaderHTTPAddr returns the current leader's HTTP address.
 func (r *Router) LeaderHTTPAddr() string {
 	r.mu.RLock()
-	defer r.mu.RUnlock()
-	return r.leaderHTTPAddr
+	addr, resolve := r.leaderHTTPAddr, r.resolveLeader
+	r.mu.RUnlock()
+	if resolve != nil {
+		return resolve()
+	}
+	return addr
+}
+
+// setLeaderResolver makes the router look the leader up on every use.
+func (r *Router) setLeaderResolver(fn func() string) {
+	r.mu.Lock()
+	r.resolveLeader = fn
+	r.mu.Unlock()
 }
 
 // IsLocalLeader returns true if the local DB is the current leader.
@@ -395,9 +409,7 @@ func (r *Router) InEdges(id graphdb.NodeID) ([]*graphdb.Edge, error) {
 // ---------------------------------------------------------------------------
 
 func (r *Router) leaderAddr() (string, error) {
-	r.mu.RLock()
-	addr := r.leaderHTTPAddr
-	r.mu.RUnlock()
+	addr := r.LeaderHTTPAddr()
 	if addr != "" {
 		return addr, nil
 	}

@@ -4,7 +4,6 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
-	"math"
 	"net"
 	"os"
 	"path/filepath"
@@ -78,6 +77,43 @@ type ElectionConfig struct {
 	// FSM, if set, is the replicated state machine (Raft replication mode).
 	// nil keeps the election-only no-op FSM (WAL replication mode).
 	FSM raft.FSM
+	// Snapshots configures snapshotting and log compaction for FSM mode.
+	Snapshots SnapshotConfig
+	// SkipRestore, if set, is asked at start-up whether the FSM's own
+	// persistent state already includes the latest snapshot (then Raft does
+	// not restore it and only replays the log after it).
+	SkipRestore func(raft.SnapshotStore) bool
+}
+
+// SnapshotConfig tunes Raft snapshots and log compaction (FSM mode).
+type SnapshotConfig struct {
+	// Threshold: take a snapshot after this many new log entries
+	// (default 8192).
+	Threshold uint64
+	// Interval between snapshot checks (default 2 minutes).
+	Interval time.Duration
+	// TrailingLogs: log entries kept after a snapshot so that slightly
+	// lagging followers catch up from the log instead of a full snapshot
+	// (default 10240).
+	TrailingLogs uint64
+	// Retain: snapshots kept on disk (default 2).
+	Retain int
+}
+
+func (c SnapshotConfig) withDefaults() SnapshotConfig {
+	if c.Threshold == 0 {
+		c.Threshold = 8192
+	}
+	if c.Interval == 0 {
+		c.Interval = 2 * time.Minute
+	}
+	if c.TrailingLogs == 0 {
+		c.TrailingLogs = 10240
+	}
+	if c.Retain == 0 {
+		c.Retain = 2
+	}
+	return c
 }
 
 // PeerConfig represents a node in the Raft cluster.
@@ -127,12 +163,13 @@ func NewElection(cfg ElectionConfig) (*Election, error) {
 		raftConfig.BatchApplyCh = true
 		raftConfig.MaxAppendEntries = 512
 		raftConfig.CommitTimeout = 5 * time.Millisecond
-		// No snapshots until P3: the FSM state is persistent (bbolt), so a
-		// restarting node only replays entries after its stored applied
-		// index; lagging nodes are served from the full log.
-		raftConfig.SnapshotThreshold = math.MaxUint64
-		raftConfig.SnapshotInterval = 24 * 365 * time.Hour
-		raftConfig.TrailingLogs = math.MaxUint64
+		// Snapshots let Raft delete old log entries; nodes missing them
+		// receive the snapshot instead (InstallSnapshot).
+		sc := cfg.Snapshots.withDefaults()
+		raftConfig.SnapshotThreshold = sc.Threshold
+		raftConfig.SnapshotInterval = sc.Interval
+		raftConfig.TrailingLogs = sc.TrailingLogs
+		cfg.Snapshots = sc
 	}
 
 	// Transport.
@@ -159,8 +196,21 @@ func NewElection(cfg ElectionConfig) (*Election, error) {
 		return nil, fmt.Errorf("election: create stable store: %w", err)
 	}
 
-	// Snapshot store (in-memory — we don't snapshot real state).
-	snapshotStore := raft.NewDiscardSnapshotStore()
+	// Snapshot store: files in FSM mode; discarded in election-only mode
+	// (there is no state to snapshot).
+	var snapshotStore raft.SnapshotStore = raft.NewDiscardSnapshotStore()
+	if cfg.FSM != nil {
+		fss, err := raft.NewFileSnapshotStore(cfg.DataDir, cfg.Snapshots.Retain, os.Stderr)
+		if err != nil {
+			logStore.Close()
+			stableStore.Close()
+			return nil, fmt.Errorf("election: create snapshot store: %w", err)
+		}
+		snapshotStore = fss
+		if cfg.SkipRestore != nil && cfg.SkipRestore(fss) {
+			raftConfig.NoSnapshotRestoreOnStart = true
+		}
+	}
 
 	// Create the Raft node.
 	var fsm raft.FSM = &electionFSM{}
@@ -229,6 +279,16 @@ func NewElection(cfg ElectionConfig) (*Election, error) {
 
 // Raft returns the underlying Raft node.
 func (e *Election) Raft() *raft.Raft { return e.raft }
+
+// LatestSnapshotIndex returns the Raft index of the newest local snapshot
+// (0 if none).
+func (e *Election) LatestSnapshotIndex() uint64 {
+	snaps, err := e.snapshotStore.List()
+	if err != nil || len(snaps) == 0 {
+		return 0
+	}
+	return snaps[0].Index
+}
 
 // IsLeader returns true if this node is currently the Raft leader.
 func (e *Election) IsLeader() bool {

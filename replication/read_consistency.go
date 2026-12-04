@@ -110,6 +110,9 @@ func (cm *ClusterManager) WaitApplied(ctx context.Context, index uint64) error {
 // the FSM (command or configuration), or 0 if the entries are compacted into
 // a snapshot (which the FSM state already includes).
 func (cm *ClusterManager) lastFSMEntry(index uint64) uint64 {
+	if index <= cm.election.LatestSnapshotIndex() {
+		return 0 // the database state includes the snapshot
+	}
 	store := cm.election.logStore
 	for i := index; i > 0; i-- {
 		var l raft.Log

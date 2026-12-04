@@ -31,6 +31,30 @@ type raftTestCluster struct {
 	// Optional HTTP API per node (newRaftTestClusterHTTP).
 	httpAddrs []string
 	srvs      []*http.Server
+
+	snaps  SnapshotConfig // Raft snapshot tuning for every node
+	joiner []bool         // started without bootstrap (added with Join)
+	base   string
+}
+
+// addNode adds a node that starts without bootstrapping (it must be added
+// with Join). dir "" means a new empty directory. Returns its index.
+func (c *raftTestCluster) addNode(dir string) int {
+	i := len(c.dirs)
+	if dir == "" {
+		dir = filepath.Join(c.base, fmt.Sprintf("node%d", i+1))
+	}
+	c.dirs = append(c.dirs, dir)
+	c.addrs = append(c.addrs, freeAddr(c.t))
+	if c.httpAddrs != nil {
+		c.httpAddrs = append(c.httpAddrs, freeAddr(c.t))
+		c.srvs = append(c.srvs, nil)
+	}
+	c.joiner = append(c.joiner, true)
+	c.dbs = append(c.dbs, nil)
+	c.cms = append(c.cms, nil)
+	c.start(i)
+	return i
 }
 
 func freeAddr(t *testing.T) string {
@@ -57,8 +81,14 @@ func newRaftTestClusterHTTP(t *testing.T, n int) *raftTestCluster {
 }
 
 func newRaftCluster(t *testing.T, n int, fsync, withHTTP bool) *raftTestCluster {
-	c := &raftTestCluster{t: t, dbs: make([]*graphdb.DB, n), cms: make([]*ClusterManager, n), fsync: fsync}
+	return newRaftClusterWith(t, n, fsync, withHTTP, SnapshotConfig{})
+}
+
+func newRaftClusterWith(t *testing.T, n int, fsync, withHTTP bool, snaps SnapshotConfig) *raftTestCluster {
+	c := &raftTestCluster{t: t, dbs: make([]*graphdb.DB, n), cms: make([]*ClusterManager, n), fsync: fsync,
+		snaps: snaps, joiner: make([]bool, n)}
 	base := t.TempDir()
+	c.base = base
 	for i := 0; i < n; i++ {
 		c.dirs = append(c.dirs, filepath.Join(base, fmt.Sprintf("node%d", i+1)))
 		c.addrs = append(c.addrs, freeAddr(t))
@@ -88,16 +118,17 @@ func (c *raftTestCluster) start(i int) {
 	}
 	var peers []ClusterPeer
 	for j := range c.addrs {
-		if j != i {
+		if j != i && !c.joiner[j] && !c.joiner[i] {
 			peers = append(peers, ClusterPeer{ID: fmt.Sprintf("node%d", j+1), RaftAddr: c.addrs[j], HTTPAddr: c.httpURL(j)})
 		}
 	}
 	cm, err := StartCluster(db, ClusterConfig{
+		Snapshots:    c.snaps,
 		HTTPAddr:     c.httpURL(i),
 		NodeID:       fmt.Sprintf("node%d", i+1),
 		RaftBindAddr: c.addrs[i],
 		RaftDataDir:  filepath.Join(c.dirs[i], "raft"),
-		Bootstrap:    true,
+		Bootstrap:    !c.joiner[i],
 		Peers:        peers,
 		Replication:  ReplicationRaft,
 		Logger:       slog.New(slog.NewTextHandler(io.Discard, nil)),
@@ -159,8 +190,8 @@ func (c *raftTestCluster) leader() int {
 	return -1
 }
 
-// converge waits until every running node applied the same index and then
-// requires identical state checksums.
+// converge waits until every running node applied everything committed so
+// far and then requires identical applied indexes and state checksums.
 func (c *raftTestCluster) converge() string {
 	c.t.Helper()
 	deadline := time.Now().Add(20 * time.Second)
@@ -173,24 +204,33 @@ func (c *raftTestCluster) converge() string {
 				}
 			}
 		}
+		ok := true
+		for _, cm := range c.cms {
+			if cm == nil {
+				continue
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+			if err := cm.WaitApplied(ctx, target); err != nil {
+				ok = false
+			}
+			cancel()
+		}
 		sums := map[string]bool{}
-		done := true
+		applied := map[uint64]bool{}
 		var detail []string
 		for i, db := range c.dbs {
 			if db == nil {
 				continue
 			}
-			applied, sum, err := db.StateChecksum()
+			a, sum, err := db.StateChecksum()
 			if err != nil {
 				c.t.Fatal(err)
 			}
-			if applied < target {
-				done = false
-			}
 			sums[sum] = true
-			detail = append(detail, fmt.Sprintf("node%d applied=%d nodes=%d", i+1, applied, db.NodeCount()))
+			applied[a] = true
+			detail = append(detail, fmt.Sprintf("node%d applied=%d nodes=%d", i+1, a, db.NodeCount()))
 		}
-		if done {
+		if ok && len(applied) == 1 {
 			if len(sums) != 1 {
 				c.t.Fatalf("replicas diverged at the same applied index: %v", detail)
 			}
@@ -373,6 +413,8 @@ func TestRaftCluster_AsyncDurability(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	// Async writes are acknowledged before they are applied anywhere.
+	waitFor(t, func() bool { return c.dbs[li].NodeCount() == 50 })
 	c.converge()
 	for i, d := range c.dbs {
 		if d.NodeCount() != 50 {

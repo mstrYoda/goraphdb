@@ -729,28 +729,30 @@ When a follower's Router receives a write request:
 4. The leader executes it locally and returns the result
 5. The mutation flows back to followers via the WAL → gRPC pipeline
 
-### Running a Cluster
+### Running a Cluster (deprecated WAL mode)
 
-Start a 3-node cluster using the `graphdb-ui` binary:
+The commands below run the deprecated `-replication wal` mode; for the
+default Raft mode see [Raft Replication Mode](#raft-replication-mode-default).
+Start a 3-node WAL cluster using the `graphdb-ui` binary:
 
 ```bash
 # Node 1 — will bootstrap as leader
 go run ./cmd/graphdb-ui/ -db ./data1 \
-  -node-id node1 -raft-addr 127.0.0.1:9001 -grpc-addr 127.0.0.1:9101 -http-addr 127.0.0.1:7474 \
+  -node-id node1 -raft-addr 127.0.0.1:9001 -grpc-addr 127.0.0.1:9101 -replication wal \
   -bootstrap \
   -peers "node1@127.0.0.1:9001@127.0.0.1:9101@127.0.0.1:7474,node2@127.0.0.1:9002@127.0.0.1:9102@127.0.0.1:7475,node3@127.0.0.1:9003@127.0.0.1:9103@127.0.0.1:7476" \
   -addr 127.0.0.1:7474
 
 # Node 2 — follower
 go run ./cmd/graphdb-ui/ -db ./data2 \
-  -node-id node2 -raft-addr 127.0.0.1:9002 -grpc-addr 127.0.0.1:9102 -http-addr 127.0.0.1:7475 \
+  -node-id node2 -raft-addr 127.0.0.1:9002 -grpc-addr 127.0.0.1:9102 -replication wal \
   -bootstrap \
   -peers "node1@127.0.0.1:9001@127.0.0.1:9101@127.0.0.1:7474,node2@127.0.0.1:9002@127.0.0.1:9102@127.0.0.1:7475,node3@127.0.0.1:9003@127.0.0.1:9103@127.0.0.1:7476" \
   -addr 127.0.0.1:7475
 
 # Node 3 — follower
 go run ./cmd/graphdb-ui/ -db ./data3 \
-  -node-id node3 -raft-addr 127.0.0.1:9003 -grpc-addr 127.0.0.1:9103 -http-addr 127.0.0.1:7476 \
+  -node-id node3 -raft-addr 127.0.0.1:9003 -grpc-addr 127.0.0.1:9103 -replication wal \
   -bootstrap \
   -peers "node1@127.0.0.1:9001@127.0.0.1:9101@127.0.0.1:7474,node2@127.0.0.1:9002@127.0.0.1:9102@127.0.0.1:7475,node3@127.0.0.1:9003@127.0.0.1:9103@127.0.0.1:7476" \
   -addr 127.0.0.1:7476
@@ -760,43 +762,84 @@ Peer format: `id@raft_addr@grpc_addr@http_addr` (comma-separated).
 
 Clients can connect to **any node** — reads are served locally, writes are transparently forwarded to the leader.
 
-### Raft Replication Mode (`-replication raft`)
+### Raft Replication Mode (default)
 
-The default mode above (`-replication wal`) ships the WAL asynchronously:
-writes acknowledged by the leader but not yet shipped are lost if the leader
-dies. In **Raft mode** every write is a Raft log entry and is acknowledged
-only after a majority of nodes stored it, so **acknowledged writes survive the
-loss of any minority of nodes, including the leader** (design:
+Every write is a Raft log entry and is acknowledged only after a majority of
+nodes stored it, so **acknowledged writes survive the loss of any minority of
+nodes, including the leader** (design:
 [`docs/design/0001-raft-replicated-writes.md`](docs/design/0001-raft-replicated-writes.md)).
+The older `-replication wal` mode (asynchronous WAL shipping, sections above)
+is deprecated: writes acknowledged but not yet shipped are lost on failover.
 
 ```bash
-go run ./cmd/graphdb-ui/ -db ./data1 -addr 127.0.0.1:7474 -shards 1 \
-  -replication raft -node-id node1 -raft-addr 127.0.0.1:9001 -bootstrap \
-  -peers "node1@127.0.0.1:9001@-@http://127.0.0.1:7474,node2@127.0.0.1:9002@-@http://127.0.0.1:7475,node3@127.0.0.1:9003@-@http://127.0.0.1:7476"
-# ... node2 / node3 likewise (gRPC addresses are unused in this mode)
+# Three nodes, formed together (each lists the others; peer format
+# id@raft_addr@grpc_addr@http_addr, the gRPC field is unused in Raft mode):
+P="node1@127.0.0.1:9001@-@http://127.0.0.1:7474,node2@127.0.0.1:9002@-@http://127.0.0.1:7475,node3@127.0.0.1:9003@-@http://127.0.0.1:7476"
+go run ./cmd/graphdb-ui/ -db ./data1 -addr 127.0.0.1:7474 -node-id node1 -raft-addr 127.0.0.1:9001 -bootstrap -peers "$P"
+go run ./cmd/graphdb-ui/ -db ./data2 -addr 127.0.0.1:7475 -node-id node2 -raft-addr 127.0.0.1:9002 -bootstrap -peers "$P"
+go run ./cmd/graphdb-ui/ -db ./data3 -addr 127.0.0.1:7476 -node-id node3 -raft-addr 127.0.0.1:9003 -bootstrap -peers "$P"
+
+# Add a node later: start it EMPTY, without -bootstrap, and point it at any member.
+go run ./cmd/graphdb-ui/ -db ./data4 -addr 127.0.0.1:7477 -node-id node4 -raft-addr 127.0.0.1:9004 \
+  -http-advertise http://127.0.0.1:7477 -join http://127.0.0.1:7474
 ```
 
 | Flag | Values | Default | Meaning |
 |---|---|---|---|
-| `-replication` | `wal`, `raft` | `wal` | Replication mode. `raft` requires `-shards 1`. |
+| `-replication` | `raft`, `wal` | `raft` | Replication mode. `raft` requires `-shards 1` (convert sharded data with `-migrate-to-raft`). |
 | `-write-durability` | `majority`, `async` | `majority` | When writes are acknowledged. `async` returns once the leader accepted the write (may be lost on leader failure; state-machine rejections such as unique violations are only logged). Per request: header `X-Graphdb-Write-Durability`. |
-| `-storage-sync` | `sync`, `nosync` | `sync` | bbolt fsync per commit. `nosync` is faster, but a power loss can corrupt that node's file (rebuild it from the cluster). |
+| `-read-consistency` | `leader`, `read-your-writes`, `stale` | `leader` | Default read mode (below). Per request: header `X-Graphdb-Read-Consistency`. |
+| `-storage-sync` | `sync`, `nosync` | `sync` | bbolt fsync per commit. `nosync` is faster; after a crash the node restores its file from its latest snapshot and the log, or use `-raft-rebuild`. |
+| `-join` | member HTTP URLs | — | Join a running cluster (start empty, no `-bootstrap`). The node receives a snapshot and then the log. |
+| `-http-advertise` | URL | from `-addr` | HTTP address other nodes use for this node (needed with `-join` when `-addr` is `:port`). |
+| `-raft-snapshot-threshold` / `-raft-snapshot-interval` / `-raft-trailing-logs` | | 8192 / 2m / 10240 | Snapshot after N new entries (checked every interval); entries kept after a snapshot for slightly lagging followers. |
+| `-raft-rebuild` | | off | Discard this node's database file and rebuild it from the cluster. Done automatically if the file is unreadable. |
+| `-migrate-to-raft DIR` | | — | Convert an existing database (see below) and exit. |
 
-How it works: the leader turns each API call into a command (IDs come from
+**Writes.** The leader turns each request into one command (IDs come from
 blocks reserved through the log), Raft replicates it, and every node's state
-machine applies committed entries in order, a whole batch per bbolt
-transaction, with the applied log index stored in the same transaction.
-Validation (missing nodes, unique constraints) happens inside the state
-machine, so every node reaches the same decision; `DeleteNode` removes the
-node's edges in the same step. `GET /api/cluster/checksum` returns a hash of
-the replicated state — nodes at the same applied index return the same hash.
+machine applies committed entries in order, with the applied log index
+stored in the same bbolt transaction. Validation (missing nodes, unique
+constraints) happens inside the state machine, so every node reaches the
+same decision. **Every request is atomic**: a transaction (`db.Begin()`) or
+a Cypher write query (`CREATE`, `MERGE`, `MATCH … SET/DELETE`) is buffered
+and proposed as one command, so if any part fails nothing is applied on any
+node. Transactions read their own writes; if a concurrent write invalidated
+one (deleted endpoint, unique value taken), `Commit` returns an error
+wrapping `ErrTxConflict` and applies nothing. `DeleteNode` removes the node's
+edges in the same step. Write responses carry `X-Graphdb-Index`, the log
+index of the write.
 
-Current limits (later phases of the design): explicit transactions
-(`db.Begin`) return `ErrTxUnsupportedInRaftMode`, and a multi-statement
-Cypher write is not yet one atomic command (P2); reads on followers may lag
-the leader (read-consistency modes are P2); no Raft snapshots yet, so a new
-node replays the whole log (P3); there is no migration from a `wal` cluster
-yet (P4).
+**Reads.**
+
+| Mode | Served by | Guarantee |
+|---|---|---|
+| `leader` (default) | leader (followers proxy the request) | Linearizable: the leader confirms its leadership with a heartbeat round and waits until it applied everything committed before the read. |
+| `read-your-writes` | any node | The node first waits until it applied `X-Graphdb-Min-Index` (send the highest `X-Graphdb-Index` you received). The Go SDK does this automatically with `goraphdb.WithReadConsistency(goraphdb.ReadYourWrites)`. |
+| `stale` | any node | No wait; may lag the leader by the replication delay. |
+
+**Snapshots and membership.** Each node snapshots its database periodically
+and Raft deletes the log entries the snapshot covers. A node that is new,
+wiped, or too far behind receives the snapshot and then the log tail. Members:
+`GET /api/cluster/members`, `POST /api/cluster/join`
+(`{"node_id","raft_addr","http_addr"}`), `DELETE /api/cluster/members/{id}`;
+`POST /api/cluster/snapshot` snapshots now.
+
+**Migrating from `-replication wal` or a standalone database.** Raft mode
+needs every byte of data in the log or a snapshot, so a cluster will not start
+on a database that holds data written outside Raft. Convert it once:
+
+```bash
+# 1. Stop the old cluster. On the node with the most recent data:
+graphdb-ui -migrate-to-raft ./old-data -db ./data1 -node-id node1 -raft-addr 10.0.0.1:9001
+#    copies schema, nodes and edges (original IDs) into a single file,
+#    bootstraps a one-member Raft cluster and snapshots it.
+# 2. Start it:   graphdb-ui -db ./data1 -node-id node1 -raft-addr 10.0.0.1:9001 -addr 10.0.0.1:7474
+# 3. Start the other nodes EMPTY with -join http://10.0.0.1:7474
+```
+
+`GET /api/cluster/checksum` returns a hash of the replicated state — nodes at
+the same applied index return the same hash.
 
 ### Observability Endpoints
 
@@ -806,6 +849,10 @@ yet (P4).
 | `/api/cluster` | GET | Cluster topology: node ID, role (leader/follower), current leader ID, DB role, addresses, LSN. |
 | `/api/cluster/nodes` | GET | Aggregated view of all cluster nodes — proxies to each peer's health, stats, metrics, and cluster endpoints. |
 | `/api/cluster/checksum` | GET | Raft mode: hash of this node's replicated state and the log index it reflects (compare across nodes). |
+| `/api/cluster/members` | GET | Raft mode: members of the Raft configuration. |
+| `/api/cluster/join` | POST | Raft mode: add a node (`{"node_id","raft_addr","http_addr"}`); forwarded to the leader. |
+| `/api/cluster/members/{id}` | DELETE | Raft mode: remove a node; forwarded to the leader. |
+| `/api/cluster/snapshot` | POST | Raft mode: take a snapshot on this node now. |
 | `/api/constraints` | GET | List all unique constraints. |
 | `/api/constraints` | POST | Create a unique constraint (`{"label": "...", "property": "..."}`). |
 | `/api/constraints` | DELETE | Drop a unique constraint (`{"label": "...", "property": "..."}`). |

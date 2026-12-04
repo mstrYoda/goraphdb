@@ -5,39 +5,48 @@
 //	go run ./cmd/graphdb-ui -db ./mydata.db
 //	go run ./cmd/graphdb-ui -db ./mydata.db -addr :7474 -ui ./ui/dist
 //
+// Cluster mode uses Raft replication by default (-replication raft, see the
+// README); the example below is the deprecated WAL mode (-replication wal).
+//
 // Cluster mode (3-node example):
 //
 //	# Node 1 (bootstrap):
 //	go run ./cmd/graphdb-ui -db ./data1 -addr :7474 \
-//	  -node-id node1 -raft-addr 127.0.0.1:7000 -grpc-addr 127.0.0.1:7001 \
+//	  -node-id node1 -raft-addr 127.0.0.1:7000 -grpc-addr 127.0.0.1:7001 -replication wal \
 //	  -bootstrap -peers "node2@127.0.0.1:7100@127.0.0.1:7101,node3@127.0.0.1:7200@127.0.0.1:7201"
 //
 //	# Node 2:
 //	go run ./cmd/graphdb-ui -db ./data2 -addr :7475 \
-//	  -node-id node2 -raft-addr 127.0.0.1:7100 -grpc-addr 127.0.0.1:7101 \
+//	  -node-id node2 -raft-addr 127.0.0.1:7100 -grpc-addr 127.0.0.1:7101 -replication wal \
 //	  -bootstrap -peers "node1@127.0.0.1:7000@127.0.0.1:7001,node3@127.0.0.1:7200@127.0.0.1:7201"
 //
 //	# Node 3:
 //	go run ./cmd/graphdb-ui -db ./data3 -addr :7476 \
-//	  -node-id node3 -raft-addr 127.0.0.1:7200 -grpc-addr 127.0.0.1:7201 \
+//	  -node-id node3 -raft-addr 127.0.0.1:7200 -grpc-addr 127.0.0.1:7201 -replication wal \
 //	  -bootstrap -peers "node1@127.0.0.1:7000@127.0.0.1:7001,node2@127.0.0.1:7100@127.0.0.1:7101"
 package main
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"log"
 	"net/http"
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"time"
 
 	graphdb "github.com/mstrYoda/goraphdb"
 	"github.com/mstrYoda/goraphdb/replication"
 	"github.com/mstrYoda/goraphdb/server"
+	bolt "go.etcd.io/bbolt"
 )
 
 func main() {
@@ -53,7 +62,14 @@ func main() {
 	grpcAddr := flag.String("grpc-addr", "", "gRPC replication listen address (e.g. 127.0.0.1:7001)")
 	bootstrap := flag.Bool("bootstrap", false, "Bootstrap a new Raft cluster")
 	peers := flag.String("peers", "", `Comma-separated peer list: "id@raft_addr@grpc_addr[@http_addr],..."`)
-	replMode := flag.String("replication", "wal", `Cluster replication mode: "wal" (async WAL shipping) or "raft" (every write committed by a majority; requires -shards 1)`)
+	replMode := flag.String("replication", "raft", `Cluster replication mode: "raft" (every write committed by a majority; requires -shards 1) or "wal" (deprecated: async WAL shipping, acknowledged writes can be lost on failover)`)
+	httpAdvertise := flag.String("http-advertise", "", `HTTP address other nodes use to reach this node (e.g. http://10.0.1.4:7474); default derived from -addr`)
+	join := flag.String("join", "", `Raft mode: join an existing cluster through any member's HTTP address(es), comma-separated (e.g. http://node1:7474). Start the node empty and without -bootstrap`)
+	migrateFrom := flag.String("migrate-to-raft", "", `Convert the database directory given here (any shard count, WAL mode or standalone) into a new Raft-mode database at -db, make it the first member of a new cluster (-node-id, -raft-addr), and exit`)
+	rebuild := flag.Bool("raft-rebuild", false, `Raft mode: discard this node's database file and rebuild it from the cluster (snapshot + log), e.g. after a crash with -storage-sync nosync`)
+	snapThreshold := flag.Uint64("raft-snapshot-threshold", 8192, "Raft mode: take a snapshot after this many new log entries")
+	snapInterval := flag.Duration("raft-snapshot-interval", 2*time.Minute, "Raft mode: how often to check whether a snapshot is due")
+	trailingLogs := flag.Uint64("raft-trailing-logs", 10240, "Raft mode: log entries kept after a snapshot (lagging followers catch up from the log instead of a snapshot)")
 	storageSync := flag.String("storage-sync", "sync", `bbolt fsync policy: "sync" (fsync every commit) or "nosync" (faster; a power loss can corrupt this node's file, which must then be rebuilt)`)
 	readConsistency := flag.String("read-consistency", "leader", `Raft mode default read consistency: "leader" (linearizable; followers proxy reads to the leader), "read-your-writes" (any node, waits for the client's X-Graphdb-Min-Index) or "stale" (any node, no wait). Overridable per request with the X-Graphdb-Read-Consistency header`)
 	writeDurability := flag.String("write-durability", "majority", `Raft mode default write acknowledgement: "majority" or "async" (overridable per request with the X-Graphdb-Write-Durability header)`)
@@ -78,21 +94,49 @@ func main() {
 		log.Fatalf("invalid -write-durability: %v", err)
 	}
 
+	snapshots := replication.SnapshotConfig{Threshold: *snapThreshold, Interval: *snapInterval, TrailingLogs: *trailingLogs}
+	httpBase := *httpAdvertise
+	if httpBase == "" {
+		// The addr flag is the HTTP listen address (e.g. ":7474").
+		httpBase = "http://127.0.0.1" + *addr
+		if (*addr)[0] != ':' {
+			httpBase = "http://" + *addr
+		}
+	}
+
+	if *migrateFrom != "" {
+		runMigration(*migrateFrom, *dbPath, *nodeID, *raftAddr, httpBase, snapshots)
+		return
+	}
+
 	raftMode := clusterMode && *replMode == replication.ReplicationRaft
 	switch {
 	case !clusterMode:
 	case raftMode:
 		// The Raft log replaces the WAL.
 		if *shards != 1 {
-			log.Fatal("-replication raft requires -shards 1")
+			log.Fatal("-replication raft requires -shards 1 (convert a sharded database with -migrate-to-raft)")
+		}
+		if *join != "" && *bootstrap {
+			log.Fatal("-join and -bootstrap are mutually exclusive: a joining node must not create its own cluster")
 		}
 	case *replMode == replication.ReplicationWAL:
+		log.Println("WARNING: -replication wal is deprecated: acknowledged writes can be lost on failover. Migrate with -migrate-to-raft.")
 		opts.EnableWAL = true
 	default:
-		log.Fatalf("invalid -replication %q (want wal or raft)", *replMode)
+		log.Fatalf("invalid -replication %q (want raft or wal)", *replMode)
 	}
 
+	if raftMode && *rebuild {
+		moveAside(*dbPath, "raft-rebuild")
+	}
 	db, err := graphdb.Open(*dbPath, opts)
+	if err != nil && raftMode && corruptFile(err) {
+		// The cluster holds the data: rebuild this node's file from it.
+		log.Printf("ERROR: cannot open database at %s: %v — moving it aside and rebuilding from the cluster", *dbPath, err)
+		moveAside(*dbPath, "unreadable")
+		db, err = graphdb.Open(*dbPath, opts)
+	}
 	if err != nil {
 		log.Fatalf("failed to open database at %s: %v", *dbPath, err)
 	}
@@ -112,14 +156,8 @@ func main() {
 			log.Fatalf("invalid -peers: %v", err)
 		}
 
-		// Construct this node's HTTP address for the cluster.
-		// The addr flag is the HTTP listen address (e.g. ":7474").
-		httpBase := "http://127.0.0.1" + *addr
-		if (*addr)[0] != ':' {
-			httpBase = "http://" + *addr
-		}
-
 		cluster, err = replication.StartCluster(db, replication.ClusterConfig{
+			Snapshots:       snapshots,
 			NodeID:          *nodeID,
 			RaftBindAddr:    *raftAddr,
 			GRPCAddr:        *grpcAddr,
@@ -132,6 +170,9 @@ func main() {
 		})
 		if err != nil {
 			log.Fatalf("failed to start cluster: %v", err)
+		}
+		if raftMode && *join != "" {
+			go joinCluster(*join, graphdbJoin(*nodeID, *raftAddr, httpBase))
 		}
 	}
 
@@ -221,4 +262,90 @@ func main() {
 func clusterPeersList(s string) []replication.ClusterPeer {
 	p, _ := replication.ParsePeers(s)
 	return p
+}
+
+func graphdbJoin(id, raftAddr, httpAddr string) server.JoinRequest {
+	return server.JoinRequest{NodeID: id, RaftAddr: raftAddr, HTTPAddr: httpAddr}
+}
+
+// joinCluster asks the cluster (through any listed member) to add this node,
+// retrying until a member accepts. Joining again after a restart is a no-op.
+func joinCluster(targets string, req server.JoinRequest) {
+	body, _ := json.Marshal(req)
+	client := &http.Client{Timeout: 30 * time.Second}
+	for attempt := 1; ; attempt++ {
+		for _, t := range strings.Split(targets, ",") {
+			t = strings.TrimRight(strings.TrimSpace(t), "/")
+			if t == "" {
+				continue
+			}
+			resp, err := client.Post(t+"/api/cluster/join", "application/json", bytes.NewReader(body))
+			if err != nil {
+				log.Printf("join via %s: %v", t, err)
+				continue
+			}
+			msg, _ := io.ReadAll(resp.Body)
+			resp.Body.Close()
+			if resp.StatusCode == http.StatusOK {
+				log.Printf("joined the cluster via %s", t)
+				return
+			}
+			log.Printf("join via %s: HTTP %d: %s", t, resp.StatusCode, strings.TrimSpace(string(msg)))
+		}
+		time.Sleep(min(time.Duration(attempt)*time.Second, 10*time.Second))
+	}
+}
+
+// moveAside renames the database files in dir (not the Raft log) so the
+// node starts with an empty database and rebuilds it from the cluster.
+func moveAside(dir, reason string) {
+	files, _ := filepath.Glob(filepath.Join(dir, "shard_*.db"))
+	stamp := time.Now().UTC().Format("20060102T150405")
+	for _, f := range files {
+		dst := fmt.Sprintf("%s.%s-%s", f, reason, stamp)
+		if err := os.Rename(f, dst); err != nil {
+			log.Fatalf("cannot move %s aside: %v", f, err)
+		}
+		log.Printf("moved %s to %s; it will be rebuilt from the cluster", f, dst)
+	}
+}
+
+// runMigration implements -migrate-to-raft.
+func runMigration(src, dst, nodeID, raftAddr, httpAddr string, snapshots replication.SnapshotConfig) {
+	if nodeID == "" || raftAddr == "" {
+		log.Fatal("-migrate-to-raft needs -node-id and -raft-addr: the node they name becomes the first member of the new cluster")
+	}
+	fmt.Printf("Migrating %s -> %s ...\n", src, dst)
+	st, err := graphdb.MigrateToRaft(src, graphdb.Options{}, dst)
+	if err != nil {
+		log.Fatalf("migration failed: %v", err)
+	}
+	fmt.Printf("  copied %d nodes, %d edges, %d indexes, %d composite indexes, %d constraints from %d shard(s)\n",
+		st.Nodes, st.Edges, st.Indexes, st.CompositeIndexes, st.Constraints, st.Shards)
+	opts := graphdb.DefaultOptions()
+	opts.ShardCount = 1
+	db, err := graphdb.Open(dst, opts)
+	if err != nil {
+		log.Fatalf("open migrated database: %v", err)
+	}
+	defer db.Close()
+	err = replication.FinishMigration(db, replication.ClusterConfig{
+		NodeID:       nodeID,
+		RaftBindAddr: raftAddr,
+		RaftDataDir:  filepath.Join(dst, "raft"),
+		HTTPAddr:     httpAddr,
+		Snapshots:    snapshots,
+	})
+	if err != nil {
+		log.Fatalf("migration: bootstrap Raft cluster: %v", err)
+	}
+	fmt.Println("Done. Next:")
+	fmt.Printf("  1. start this node:   graphdb-ui -db %s -node-id %s -raft-addr %s -replication raft ...\n", dst, nodeID, raftAddr)
+	fmt.Printf("  2. start other nodes EMPTY with -join %s (they receive the data as a snapshot)\n", httpAddr)
+}
+
+// corruptFile reports whether a database open error means the file itself
+// is damaged (as opposed to permissions, locks, ...).
+func corruptFile(err error) bool {
+	return errors.Is(err, bolt.ErrInvalid) || errors.Is(err, bolt.ErrChecksum) || errors.Is(err, bolt.ErrVersionMismatch)
 }

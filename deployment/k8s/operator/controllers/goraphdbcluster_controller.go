@@ -294,6 +294,7 @@ exec /usr/local/bin/graphdb-ui \
   -db /data/db \
   -addr "${HTTP_ADDR}" \
   -shards %[8]d \
+  -replication wal \
   -node-id "${NODE_ID}" \
   -raft-addr "${RAFT_ADDR}" \
   -grpc-addr "${GRPC_ADDR}" \
