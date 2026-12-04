@@ -19,7 +19,9 @@ import (
 //   - Write operations (AddNode, AddEdge, etc.) are serialized per-shard by bbolt.
 //   - The closed flag is an atomic.Bool so reads never hold a mutex — no recursive lock issues.
 type DB struct {
-	raftFSM           raftFSMState // Raft mode: state machine bookkeeping
+	raftFSM           raftFSMState     // Raft mode: state machine bookkeeping
+	raftProposer      raftProposerCell // Raft mode: set by the replication package
+	raftIDs           raftIDAlloc      // Raft mode: leader ID blocks
 	opts              Options
 	dir               string
 	shards            []*shard

@@ -17,6 +17,9 @@ func (db *DB) AddNodeWithLabels(labels []string, props Props) (NodeID, error) {
 	if err := db.writeGuard(); err != nil {
 		return 0, err
 	}
+	if db.RaftMode() {
+		return db.raftAddNode(context.Background(), labels, props)
+	}
 	defer db.lockWriteOrder()()
 
 	s := db.primaryShard()
@@ -88,6 +91,12 @@ func (db *DB) AddLabel(id NodeID, labels ...string) error {
 	}
 	if err := db.writeGuard(); err != nil {
 		return err
+	}
+	if db.RaftMode() {
+		if len(labels) == 0 {
+			return nil
+		}
+		return db.raftOp(context.Background(), OpAddLabel, WALAddLabel{ID: id, Labels: labels})
 	}
 	defer db.lockWriteOrder()()
 	if len(labels) == 0 {
@@ -178,6 +187,12 @@ func (db *DB) RemoveLabel(id NodeID, labels ...string) error {
 	}
 	if err := db.writeGuard(); err != nil {
 		return err
+	}
+	if db.RaftMode() {
+		if len(labels) == 0 {
+			return nil
+		}
+		return db.raftOp(context.Background(), OpRemoveLabel, WALRemoveLabel{ID: id, Labels: labels})
 	}
 	defer db.lockWriteOrder()()
 	if len(labels) == 0 {

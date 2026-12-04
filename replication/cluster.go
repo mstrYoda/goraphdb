@@ -7,6 +7,7 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/hashicorp/raft"
 	graphdb "github.com/mstrYoda/goraphdb"
 	pb "github.com/mstrYoda/goraphdb/replication/proto"
 	"google.golang.org/grpc"
@@ -83,6 +84,16 @@ type ClusterConfig struct {
 	Peers []ClusterPeer
 	// Logger for cluster events.
 	Logger *slog.Logger
+
+	// Replication selects how data reaches followers:
+	//   "wal" (default): async WAL shipping over gRPC; Raft only elects.
+	//   "raft": every write is a Raft log entry, acknowledged after a
+	//          majority stored it (design 0001). Requires ShardCount = 1
+	//          and EnableWAL = false; GRPCAddr is unused.
+	Replication string
+	// WriteDurability is the cluster default for Raft mode writes
+	// (majority unless set). Requests can override it.
+	WriteDurability graphdb.WriteDurability
 }
 
 // ClusterPeer represents another node in the cluster.
@@ -112,6 +123,7 @@ type ClusterManager struct {
 	grpcServer *grpc.Server
 	grpcLis    net.Listener
 	replClient *Client
+	proposer   *raftProposer // raft mode only
 
 	// Map of nodeID → gRPC address for leader discovery.
 	peerGRPCAddrs map[string]string
@@ -137,13 +149,30 @@ func StartCluster(db *graphdb.DB, cfg ClusterConfig) (*ClusterManager, error) {
 	if cfg.RaftBindAddr == "" {
 		return nil, fmt.Errorf("cluster: RaftBindAddr is required")
 	}
-	if cfg.GRPCAddr == "" {
+	if cfg.Replication == "" {
+		cfg.Replication = ReplicationWAL
+	}
+	raftMode := cfg.Replication == ReplicationRaft
+	if !raftMode && cfg.Replication != ReplicationWAL {
+		return nil, fmt.Errorf("cluster: unknown replication mode %q (want wal or raft)", cfg.Replication)
+	}
+	if cfg.GRPCAddr == "" && !raftMode {
 		return nil, fmt.Errorf("cluster: GRPCAddr is required")
 	}
 	if cfg.RaftDataDir == "" {
 		return nil, fmt.Errorf("cluster: RaftDataDir is required")
 	}
-	if db.WAL() == nil {
+	if raftMode {
+		if db.WAL() != nil {
+			return nil, fmt.Errorf("cluster: Raft replication replaces the WAL; open the DB with EnableWAL = false")
+		}
+		if db.ShardCount() != 1 {
+			return nil, fmt.Errorf("cluster: Raft replication requires ShardCount = 1")
+		}
+		if cfg.WriteDurability == graphdb.DurabilityDefault {
+			cfg.WriteDurability = graphdb.DurabilityMajority
+		}
+	} else if db.WAL() == nil {
 		return nil, fmt.Errorf("cluster: WAL must be enabled (Options.EnableWAL = true)")
 	}
 
@@ -197,8 +226,13 @@ func StartCluster(db *graphdb.DB, cfg ClusterConfig) (*ClusterManager, error) {
 	// Hold cm.mu until cm.election is assigned: the role-change callback
 	// runs on the election's goroutine (possibly before NewElection returns)
 	// and dereferences cm.election under cm.mu.
+	var fsm raft.FSM
+	if raftMode {
+		fsm = &dataFSM{db: db, log: log}
+	}
 	cm.mu.Lock()
 	election, err := NewElection(ElectionConfig{
+		FSM:           fsm,
 		NodeID:        cfg.NodeID,
 		BindAddr:      cfg.RaftBindAddr,
 		AdvertiseAddr: advertiseAddr,
@@ -215,6 +249,19 @@ func StartCluster(db *graphdb.DB, cfg ClusterConfig) (*ClusterManager, error) {
 	cm.election = election
 	cm.mu.Unlock()
 
+	if raftMode {
+		cm.proposer = &raftProposer{
+			r:                 election.Raft(),
+			defaultDurability: cfg.WriteDurability,
+			log:               log,
+			closed:            make(chan struct{}),
+		}
+		if err := db.SetRaftProposer(cm.proposer); err != nil {
+			election.Close()
+			return nil, fmt.Errorf("cluster: %w", err)
+		}
+	}
+
 	log.Info("cluster started",
 		"node_id", cfg.NodeID,
 		"raft_addr", cfg.RaftBindAddr,
@@ -222,6 +269,7 @@ func StartCluster(db *graphdb.DB, cfg ClusterConfig) (*ClusterManager, error) {
 		"http_addr", cfg.HTTPAddr,
 		"bootstrap", cfg.Bootstrap,
 		"peers", len(cfg.Peers),
+		"replication", cfg.Replication,
 	)
 
 	return cm, nil
@@ -256,6 +304,11 @@ func (cm *ClusterManager) becomeLeader() {
 	// (writes will be handled locally).
 	cm.router.SetLeaderHTTPAddr("")
 
+	if cm.raftMode() {
+		cm.log.Info("cluster: now serving as LEADER (raft replication)")
+		return
+	}
+
 	// Start gRPC replication server so followers can connect.
 	if cm.grpcServer == nil {
 		if err := cm.startGRPCServer(); err != nil {
@@ -287,6 +340,13 @@ func (cm *ClusterManager) becomeFollower() {
 
 	// Discover the leader's addresses.
 	leaderID := cm.election.LeaderID()
+	if cm.raftMode() {
+		// Data arrives through the Raft log; only write forwarding needs
+		// the leader's address.
+		cm.router.SetLeaderHTTPAddr(cm.peerHTTPAddrs[leaderID])
+		cm.log.Info("cluster: now FOLLOWER (raft replication)", "leader_id", leaderID)
+		return
+	}
 	leaderGRPC, ok := cm.peerGRPCAddrs[leaderID]
 	if !ok || leaderGRPC == "" {
 		cm.log.Warn("cluster: leader gRPC address unknown, will retry on next leadership change",
@@ -366,6 +426,20 @@ func (cm *ClusterManager) stopGRPCServer() {
 // ---------------------------------------------------------------------------
 // Public API
 // ---------------------------------------------------------------------------
+
+func (cm *ClusterManager) raftMode() bool { return cm.config.Replication == ReplicationRaft }
+
+// ReplicationMode returns "wal" or "raft".
+func (cm *ClusterManager) ReplicationMode() string { return cm.config.Replication }
+
+// RaftAppliedIndex returns the last Raft index applied to the local
+// database (raft mode), and the Raft commit index this node knows of.
+func (cm *ClusterManager) RaftAppliedIndex() (applied, commit uint64) {
+	if !cm.raftMode() {
+		return 0, 0
+	}
+	return cm.db.RaftAppliedIndex(), cm.election.Raft().CommitIndex()
+}
 
 // Router returns the query router that handles read/write splitting
 // and write forwarding to the leader.
@@ -467,7 +541,14 @@ func (cm *ClusterManager) Close() error {
 	// Stop gRPC server.
 	cm.stopGRPCServer()
 
-	// Stop election.
+	// Stop election. In raft mode, detach the proposer first so writes
+	// fail fast instead of proposing to a stopped Raft node.
+	if cm.raftMode() {
+		cm.db.SetRaftProposer(nil)
+		if cm.proposer != nil {
+			close(cm.proposer.closed)
+		}
+	}
 	if cm.election != nil {
 		cm.election.Close()
 	}

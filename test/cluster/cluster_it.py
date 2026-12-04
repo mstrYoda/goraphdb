@@ -7,10 +7,11 @@ Normally started via test/cluster/run.sh, which brings up compose project
 "gdbit" (compose.yml next to this file) before running this script.
 Exit code 0 = all checks passed.
 """
-import json, subprocess, sys, threading, time, urllib.request, urllib.error
+import json, os, subprocess, sys, threading, time, urllib.request, urllib.error
 
 NODES = {"node1": 17474, "node2": 17475, "node3": 17476}
 PROJECT = "gdbit"
+MODE = os.environ.get("MODE", "wal")
 failures = []
 
 
@@ -163,6 +164,54 @@ check(wait_until(lambda: req(NODES[old_leader], "GET", "/api/cluster")[1].get("d
 conv = wait_until(lambda: all(get_props(old_leader, i) == p for i, p in expected.items()), 30)
 diff = {} if conv else {i: (p, get_props(old_leader, i)) for i, p in expected.items() if get_props(old_leader, i) != p}
 check(conv, f"{old_leader} converged (has post-failover writes, pre-failover data intact) diff(expected, got)={diff}")
+
+if MODE == "raft":
+    # --- 6. acknowledged writes survive leader loss ------------------------
+    alive = list(NODES)
+    L = leader(alive)
+    print(f"[6] kill leader {L} under concurrent writes (sent to all nodes)")
+    acked, stop = {}, threading.Event()
+    lock = threading.Lock()
+
+    def writer(w):
+        i = 0
+        while not stop.is_set():
+            n = alive[(w + i) % len(alive)]
+            props = {"w": w, "i": i}
+            st, b = req(NODES[n], "POST", "/api/nodes", {"props": props})
+            if st == 201:
+                with lock:
+                    acked[b["id"]] = props
+            i += 1
+
+    threads = [threading.Thread(target=writer, args=(w,)) for w in range(8)]
+    [t.start() for t in threads]
+    time.sleep(3)
+    docker("kill", f"{PROJECT}-{L}-1")
+    killed = L
+    alive = [n for n in NODES if n != killed]
+    L = leader(alive)
+    time.sleep(3)
+    stop.set()
+    [t.join() for t in threads]
+    lost = [i for i, p in acked.items() if get_props(L, i) != p]
+    check(len(acked) > 0 and not lost,
+          f"all {len(acked)} acknowledged writes present on new leader {L} (lost: {lost[:10]})")
+
+    # --- 7. every replica converges to identical state ---------------------
+    print(f"[7] restart {killed}; replicas converge (same applied index => same checksum)")
+    docker("start", f"{PROJECT}-{killed}-1")
+
+    def converged():
+        sums = [req(NODES[n], "GET", "/api/cluster/checksum") for n in NODES]
+        if any(st != 200 for st, _ in sums):
+            return False
+        return len({(b["applied_index"], b["checksum"]) for _, b in sums}) == 1
+
+    check(wait_until(converged, 60), "all 3 nodes report identical applied index and checksum")
+    for n in NODES:
+        st, b = req(NODES[n], "GET", "/api/cluster/checksum")
+        print(f"  {n}: {b}")
 
 print()
 if failures:

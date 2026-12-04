@@ -49,12 +49,15 @@ jobs:
         if: github.event_name == 'pull_request'
         run: |
           git fetch --no-tags --depth=1 origin "${{ github.base_ref }}"
-          if git diff --name-only "origin/${{ github.base_ref }}"...HEAD | grep -qE '^(replication/|wal|applier|tx\.go|storage\.go|graphdb\.go|compaction\.go|test/cluster/|cmd/graphdb-ui/)'; then
+          if git diff --name-only "origin/${{ github.base_ref }}"...HEAD | grep -qE '^(replication/|wal|applier|raft_|tx\.go|storage\.go|graphdb\.go|compaction\.go|test/cluster/|cmd/graphdb-ui/|server/)'; then
             echo "run=true" >> "$GITHUB_OUTPUT"
           fi
-      - name: cluster test
+      - name: cluster test (wal mode)
         if: github.event_name != 'pull_request' || steps.changes.outputs.run == 'true'
         run: RUNS=2 test/cluster/run.sh
+      - name: cluster test (raft mode)
+        if: github.event_name != 'pull_request' || steps.changes.outputs.run == 'true'
+        run: MODE=raft RUNS=2 SKIP_BUILD=1 test/cluster/run.sh
       - name: upload logs on failure
         if: failure()
         uses: actions/upload-artifact@v4

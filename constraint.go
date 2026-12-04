@@ -96,6 +96,9 @@ func (db *DB) CreateUniqueConstraint(label, property string) error {
 	if err := db.writeGuard(); err != nil {
 		return err
 	}
+	if db.RaftMode() {
+		return db.raftOp(context.Background(), OpCreateUniqueConstraint, WALCreateUniqueConstraint{Label: label, Property: property})
+	}
 	defer db.lockWriteOrder()()
 
 	uc := UniqueConstraint{Label: label, Property: property}
@@ -195,6 +198,9 @@ func (db *DB) DropUniqueConstraint(label, property string) error {
 	}
 	if err := db.writeGuard(); err != nil {
 		return err
+	}
+	if db.RaftMode() {
+		return db.raftOp(context.Background(), OpDropUniqueConstraint, WALDropUniqueConstraint{Label: label, Property: property})
 	}
 	defer db.lockWriteOrder()()
 

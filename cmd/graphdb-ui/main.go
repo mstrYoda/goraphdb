@@ -53,6 +53,9 @@ func main() {
 	grpcAddr := flag.String("grpc-addr", "", "gRPC replication listen address (e.g. 127.0.0.1:7001)")
 	bootstrap := flag.Bool("bootstrap", false, "Bootstrap a new Raft cluster")
 	peers := flag.String("peers", "", `Comma-separated peer list: "id@raft_addr@grpc_addr[@http_addr],..."`)
+	replMode := flag.String("replication", "wal", `Cluster replication mode: "wal" (async WAL shipping) or "raft" (every write committed by a majority; requires -shards 1)`)
+	storageSync := flag.String("storage-sync", "sync", `bbolt fsync policy: "sync" (fsync every commit) or "nosync" (faster; a power loss can corrupt this node's file, which must then be rebuilt)`)
+	writeDurability := flag.String("write-durability", "majority", `Raft mode default write acknowledgement: "majority" or "async" (overridable per request with the X-Graphdb-Write-Durability header)`)
 
 	flag.Parse()
 
@@ -61,9 +64,31 @@ func main() {
 	opts := graphdb.DefaultOptions()
 	opts.ShardCount = *shards
 
-	// In cluster mode, enable WAL for replication.
-	if clusterMode {
+	switch *storageSync {
+	case "sync":
+		opts.NoSync = false
+	case "nosync":
+		opts.NoSync = true
+	default:
+		log.Fatalf("invalid -storage-sync %q (want sync or nosync)", *storageSync)
+	}
+	durability, err := graphdb.ParseWriteDurability(*writeDurability)
+	if err != nil {
+		log.Fatalf("invalid -write-durability: %v", err)
+	}
+
+	raftMode := clusterMode && *replMode == replication.ReplicationRaft
+	switch {
+	case !clusterMode:
+	case raftMode:
+		// The Raft log replaces the WAL.
+		if *shards != 1 {
+			log.Fatal("-replication raft requires -shards 1")
+		}
+	case *replMode == replication.ReplicationWAL:
 		opts.EnableWAL = true
+	default:
+		log.Fatalf("invalid -replication %q (want wal or raft)", *replMode)
 	}
 
 	db, err := graphdb.Open(*dbPath, opts)
@@ -77,7 +102,7 @@ func main() {
 		if *raftAddr == "" {
 			log.Fatal("-raft-addr is required in cluster mode")
 		}
-		if *grpcAddr == "" {
+		if *grpcAddr == "" && !raftMode {
 			log.Fatal("-grpc-addr is required in cluster mode")
 		}
 
@@ -94,13 +119,15 @@ func main() {
 		}
 
 		cluster, err = replication.StartCluster(db, replication.ClusterConfig{
-			NodeID:       *nodeID,
-			RaftBindAddr: *raftAddr,
-			GRPCAddr:     *grpcAddr,
-			HTTPAddr:     httpBase,
-			RaftDataDir:  filepath.Join(*dbPath, "raft"),
-			Bootstrap:    *bootstrap,
-			Peers:        clusterPeers,
+			NodeID:          *nodeID,
+			RaftBindAddr:    *raftAddr,
+			GRPCAddr:        *grpcAddr,
+			HTTPAddr:        httpBase,
+			RaftDataDir:     filepath.Join(*dbPath, "raft"),
+			Bootstrap:       *bootstrap,
+			Peers:           clusterPeers,
+			Replication:     *replMode,
+			WriteDurability: durability,
 		})
 		if err != nil {
 			log.Fatalf("failed to start cluster: %v", err)
@@ -129,9 +156,9 @@ func main() {
 		fmt.Println("  Dev mode : cd ui && npm run dev  (proxied to API)")
 	}
 	if clusterMode {
-		fmt.Printf("  Cluster  : node=%s raft=%s grpc=%s bootstrap=%v\n",
-			*nodeID, *raftAddr, *grpcAddr, *bootstrap)
-		fmt.Printf("  Peers    : %d node(s)\n", len(*peers))
+		fmt.Printf("  Cluster  : node=%s raft=%s grpc=%s bootstrap=%v replication=%s\n",
+			*nodeID, *raftAddr, *grpcAddr, *bootstrap, *replMode)
+		fmt.Printf("  Peers    : %d node(s)\n", len(clusterPeersList(*peers)))
 	} else {
 		fmt.Println("  Mode     : standalone")
 	}
@@ -185,4 +212,9 @@ func main() {
 	db.Close()
 	fmt.Println("  ✓ Database closed")
 	fmt.Println("  Goodbye!")
+}
+
+func clusterPeersList(s string) []replication.ClusterPeer {
+	p, _ := replication.ParsePeers(s)
+	return p
 }

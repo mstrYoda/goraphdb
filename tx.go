@@ -83,6 +83,9 @@ func (db *DB) Begin() (*Tx, error) {
 	if err := db.writeGuard(); err != nil {
 		return nil, err
 	}
+	if db.RaftMode() {
+		return nil, ErrTxUnsupportedInRaftMode
+	}
 
 	tx := &Tx{
 		db:       db,

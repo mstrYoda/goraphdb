@@ -163,6 +163,7 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("POST /api/write", s.handleForwardedWrite)
 	s.mux.HandleFunc("GET /api/cluster", s.handleClusterStatus)
 	s.mux.HandleFunc("GET /api/cluster/nodes", s.handleClusterNodes)
+	s.mux.HandleFunc("GET /api/cluster/checksum", s.handleClusterChecksum)
 	s.mux.HandleFunc("GET /api/health", s.handleHealth)
 
 	// Metrics & Observability
@@ -734,16 +735,15 @@ func (s *Server) handleCreateNode(w http.ResponseWriter, r *http.Request) {
 
 	var id graphdb.NodeID
 	var err error
-	if s.router != nil {
-		id, err = s.router.AddNode(req.Props)
-	} else {
-		id, err = s.db.AddNode(req.Props)
+	wr, werr := s.writer(r)
+	if werr != nil {
+		writeError(w, 400, werr.Error())
+		return
 	}
+	id, err = wr.AddNode(req.Props)
 	if err != nil {
 		status := 500
-		if errors.Is(err, graphdb.ErrReadOnlyReplica) {
-			status = 503
-		}
+		status = writeErrStatus(err, status)
 		writeError(w, status, err.Error())
 		return
 	}
@@ -757,16 +757,15 @@ func (s *Server) handleDeleteNode(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var delErr error
-	if s.router != nil {
-		delErr = s.router.DeleteNode(graphdb.NodeID(id))
-	} else {
-		delErr = s.db.DeleteNode(graphdb.NodeID(id))
+	wr, werr := s.writer(r)
+	if werr != nil {
+		writeError(w, 400, werr.Error())
+		return
 	}
+	delErr = wr.DeleteNode(graphdb.NodeID(id))
 	if delErr != nil {
 		status := 500
-		if errors.Is(delErr, graphdb.ErrReadOnlyReplica) {
-			status = 503
-		}
+		status = writeErrStatus(delErr, status)
 		writeError(w, status, delErr.Error())
 		return
 	}
@@ -789,16 +788,15 @@ func (s *Server) handleUpdateNode(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var updateErr error
-	if s.router != nil {
-		updateErr = s.router.UpdateNode(graphdb.NodeID(id), req.Props)
-	} else {
-		updateErr = s.db.UpdateNode(graphdb.NodeID(id), req.Props)
+	wr, werr := s.writer(r)
+	if werr != nil {
+		writeError(w, 400, werr.Error())
+		return
 	}
+	updateErr = wr.UpdateNode(graphdb.NodeID(id), req.Props)
 	if updateErr != nil {
 		status := 500
-		if errors.Is(updateErr, graphdb.ErrReadOnlyReplica) {
-			status = 503
-		}
+		status = writeErrStatus(updateErr, status)
 		writeError(w, status, updateErr.Error())
 		return
 	}
@@ -827,16 +825,15 @@ func (s *Server) handleCreateEdge(w http.ResponseWriter, r *http.Request) {
 
 	var id graphdb.EdgeID
 	var err error
-	if s.router != nil {
-		id, err = s.router.AddEdge(graphdb.NodeID(req.From), graphdb.NodeID(req.To), req.Label, req.Props)
-	} else {
-		id, err = s.db.AddEdge(graphdb.NodeID(req.From), graphdb.NodeID(req.To), req.Label, req.Props)
+	wr, werr := s.writer(r)
+	if werr != nil {
+		writeError(w, 400, werr.Error())
+		return
 	}
+	id, err = wr.AddEdge(graphdb.NodeID(req.From), graphdb.NodeID(req.To), req.Label, req.Props)
 	if err != nil {
 		status := 500
-		if errors.Is(err, graphdb.ErrReadOnlyReplica) {
-			status = 503
-		}
+		status = writeErrStatus(err, status)
 		writeError(w, status, err.Error())
 		return
 	}
@@ -850,16 +847,15 @@ func (s *Server) handleDeleteEdge(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var delErr error
-	if s.router != nil {
-		delErr = s.router.DeleteEdge(graphdb.EdgeID(id))
-	} else {
-		delErr = s.db.DeleteEdge(graphdb.EdgeID(id))
+	wr, werr := s.writer(r)
+	if werr != nil {
+		writeError(w, 400, werr.Error())
+		return
 	}
+	delErr = wr.DeleteEdge(graphdb.EdgeID(id))
 	if delErr != nil {
 		status := 500
-		if errors.Is(delErr, graphdb.ErrReadOnlyReplica) {
-			status = 503
-		}
+		status = writeErrStatus(delErr, status)
 		writeError(w, status, delErr.Error())
 		return
 	}
@@ -986,7 +982,7 @@ func (s *Server) handleClusterStatus(w http.ResponseWriter, _ *http.Request) {
 		role = "leader"
 	}
 
-	writeJSON(w, 200, map[string]any{
+	resp := map[string]any{
 		"mode":         "cluster",
 		"node_id":      s.cluster.NodeID(),
 		"role":         role,
@@ -997,7 +993,70 @@ func (s *Server) handleClusterStatus(w http.ResponseWriter, _ *http.Request) {
 		"raft_addr":    s.cluster.RaftAddr(),
 		"wal_last_lsn": s.cluster.WALLastLSN(),
 		"applied_lsn":  s.cluster.AppliedLSN(),
+	}
+	if rc, ok := s.cluster.(raftClusterInfo); ok {
+		resp["replication"] = rc.ReplicationMode()
+		if rc.ReplicationMode() == "raft" {
+			applied, commit := rc.RaftAppliedIndex()
+			resp["raft_applied_index"] = applied
+			resp["raft_commit_index"] = commit
+		}
+	}
+	writeJSON(w, 200, resp)
+}
+
+// raftClusterInfo is implemented by cluster managers that support Raft
+// replication.
+type raftClusterInfo interface {
+	ReplicationMode() string
+	RaftAppliedIndex() (applied, commit uint64)
+}
+
+// handleClusterChecksum returns a hash of this node's replicated state and
+// the Raft index it reflects. Nodes reporting the same applied index must
+// report the same checksum.
+func (s *Server) handleClusterChecksum(w http.ResponseWriter, _ *http.Request) {
+	applied, sum, err := s.db.StateChecksum()
+	if err != nil {
+		writeError(w, 500, err.Error())
+		return
+	}
+	writeJSON(w, 200, map[string]any{
+		"applied_index": applied,
+		"checksum":      sum,
+		"nodes":         s.db.NodeCount(),
+		"edges":         s.db.EdgeCount(),
 	})
+}
+
+// writer returns the write API for a request: cluster-aware (forwarding to
+// the leader) when a router is set, with the durability requested in the
+// X-Graphdb-Write-Durability header ("majority" or "async").
+func (s *Server) writer(r *http.Request) (graphdb.WriteAPI, error) {
+	d, err := graphdb.ParseWriteDurability(r.Header.Get("X-Graphdb-Write-Durability"))
+	if err != nil {
+		return nil, err
+	}
+	ctx := graphdb.WithWriteDurability(r.Context(), d)
+	if cw, ok := s.router.(interface {
+		WriterFor(context.Context) graphdb.WriteAPI
+	}); ok {
+		return cw.WriterFor(ctx), nil
+	}
+	return s.db.Writer(ctx), nil
+}
+
+// writeErrStatus maps write errors to HTTP status codes.
+func writeErrStatus(err error, fallback int) int {
+	switch {
+	case errors.Is(err, graphdb.ErrReadOnlyReplica), errors.Is(err, graphdb.ErrWriteOutcomeUnknown):
+		return 503
+	case errors.Is(err, graphdb.ErrNotFound):
+		return 404
+	case errors.Is(err, graphdb.ErrUniqueConstraintViolation):
+		return 409
+	}
+	return fallback
 }
 
 // ---------------------------------------------------------------------------
@@ -1323,6 +1382,8 @@ type writeOpRequest struct {
 	Label    string         `json:"label,omitempty"`
 	Props    map[string]any `json:"props,omitempty"`
 	PropName string         `json:"prop_name,omitempty"`
+	// Durability requested by the client of the forwarding node.
+	Durability string `json:"durability,omitempty"`
 }
 
 // writeOpResponse is the JSON response returned to the forwarding router.
@@ -1345,28 +1406,35 @@ func (s *Server) handleForwardedWrite(w http.ResponseWriter, r *http.Request) {
 	var respID uint64
 	var opErr error
 
+	d, err := graphdb.ParseWriteDurability(req.Durability)
+	if err != nil {
+		writeJSON(w, 400, writeOpResponse{Error: err.Error()})
+		return
+	}
+	wr := s.db.Writer(graphdb.WithWriteDurability(r.Context(), d))
+
 	switch req.Op {
 	case "AddNode":
 		var id graphdb.NodeID
-		id, opErr = s.db.AddNode(req.Props)
+		id, opErr = wr.AddNode(req.Props)
 		respID = uint64(id)
 
 	case "AddEdge":
 		var id graphdb.EdgeID
-		id, opErr = s.db.AddEdge(graphdb.NodeID(req.From), graphdb.NodeID(req.To), req.Label, req.Props)
+		id, opErr = wr.AddEdge(graphdb.NodeID(req.From), graphdb.NodeID(req.To), req.Label, req.Props)
 		respID = uint64(id)
 
 	case "DeleteNode":
-		opErr = s.db.DeleteNode(graphdb.NodeID(req.ID))
+		opErr = wr.DeleteNode(graphdb.NodeID(req.ID))
 
 	case "DeleteEdge":
-		opErr = s.db.DeleteEdge(graphdb.EdgeID(req.ID))
+		opErr = wr.DeleteEdge(graphdb.EdgeID(req.ID))
 
 	case "UpdateNode":
-		opErr = s.db.UpdateNode(graphdb.NodeID(req.ID), req.Props)
+		opErr = wr.UpdateNode(graphdb.NodeID(req.ID), req.Props)
 
 	case "UpdateEdge":
-		opErr = s.db.UpdateEdge(graphdb.EdgeID(req.ID), req.Props)
+		opErr = wr.UpdateEdge(graphdb.EdgeID(req.ID), req.Props)
 
 	case "CreateIndex":
 		opErr = s.db.CreateIndex(req.PropName)
@@ -1383,7 +1451,7 @@ func (s *Server) handleForwardedWrite(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if opErr != nil {
-		writeJSON(w, 500, writeOpResponse{Error: opErr.Error()})
+		writeJSON(w, writeErrStatus(opErr, 500), writeOpResponse{Error: opErr.Error()})
 		return
 	}
 

@@ -19,6 +19,9 @@ func (db *DB) CreateIndex(propName string) error {
 	if err := db.writeGuard(); err != nil {
 		return err
 	}
+	if db.RaftMode() {
+		return db.raftOp(context.Background(), OpCreateIndex, WALCreateIndex{PropName: propName})
+	}
 	defer db.lockWriteOrder()()
 
 	for _, s := range db.shards {
@@ -133,6 +136,9 @@ func (db *DB) DropIndex(propName string) error {
 	}
 	if err := db.writeGuard(); err != nil {
 		return err
+	}
+	if db.RaftMode() {
+		return db.raftOp(context.Background(), OpDropIndex, WALDropIndex{PropName: propName})
 	}
 	defer db.lockWriteOrder()()
 

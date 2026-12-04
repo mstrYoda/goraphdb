@@ -1,0 +1,24 @@
+# 3-node goraphdb cluster, Raft replication mode (every write is a Raft log
+# entry; single bbolt file per node).
+# Used by run.sh; host ports 17474-17476 map to node1-node3 HTTP APIs.
+x-node: &node
+  image: ${IMAGE:-goraphdb-cluster-test}
+  networks: [gdb]
+services:
+  node1:
+    <<: *node
+    hostname: node1
+    command: ["-db","/data","-addr",":7474","-shards","1","-replication","raft","-node-id","node1","-raft-addr","node1:7000","-grpc-addr","node1:7001","-bootstrap","-peers","node1@node1:7000@node1:7001@http://node1:7474,node2@node2:7000@node2:7001@http://node2:7474,node3@node3:7000@node3:7001@http://node3:7474"]
+    ports: ["17474:7474"]
+  node2:
+    <<: *node
+    hostname: node2
+    command: ["-db","/data","-addr",":7474","-shards","1","-replication","raft","-node-id","node2","-raft-addr","node2:7000","-grpc-addr","node2:7001","-bootstrap","-peers","node1@node1:7000@node1:7001@http://node1:7474,node2@node2:7000@node2:7001@http://node2:7474,node3@node3:7000@node3:7001@http://node3:7474"]
+    ports: ["17475:7474"]
+  node3:
+    <<: *node
+    hostname: node3
+    command: ["-db","/data","-addr",":7474","-shards","1","-replication","raft","-node-id","node3","-raft-addr","node3:7000","-grpc-addr","node3:7001","-bootstrap","-peers","node1@node1:7000@node1:7001@http://node1:7474,node2@node2:7000@node2:7001@http://node2:7474,node3@node3:7000@node3:7001@http://node3:7474"]
+    ports: ["17476:7474"]
+networks:
+  gdb: {}

@@ -760,6 +760,44 @@ Peer format: `id@raft_addr@grpc_addr@http_addr` (comma-separated).
 
 Clients can connect to **any node** — reads are served locally, writes are transparently forwarded to the leader.
 
+### Raft Replication Mode (`-replication raft`)
+
+The default mode above (`-replication wal`) ships the WAL asynchronously:
+writes acknowledged by the leader but not yet shipped are lost if the leader
+dies. In **Raft mode** every write is a Raft log entry and is acknowledged
+only after a majority of nodes stored it, so **acknowledged writes survive the
+loss of any minority of nodes, including the leader** (design:
+[`docs/design/0001-raft-replicated-writes.md`](docs/design/0001-raft-replicated-writes.md)).
+
+```bash
+go run ./cmd/graphdb-ui/ -db ./data1 -addr 127.0.0.1:7474 -shards 1 \
+  -replication raft -node-id node1 -raft-addr 127.0.0.1:9001 -bootstrap \
+  -peers "node1@127.0.0.1:9001@-@http://127.0.0.1:7474,node2@127.0.0.1:9002@-@http://127.0.0.1:7475,node3@127.0.0.1:9003@-@http://127.0.0.1:7476"
+# ... node2 / node3 likewise (gRPC addresses are unused in this mode)
+```
+
+| Flag | Values | Default | Meaning |
+|---|---|---|---|
+| `-replication` | `wal`, `raft` | `wal` | Replication mode. `raft` requires `-shards 1`. |
+| `-write-durability` | `majority`, `async` | `majority` | When writes are acknowledged. `async` returns once the leader accepted the write (may be lost on leader failure; state-machine rejections such as unique violations are only logged). Per request: header `X-Graphdb-Write-Durability`. |
+| `-storage-sync` | `sync`, `nosync` | `sync` | bbolt fsync per commit. `nosync` is faster, but a power loss can corrupt that node's file (rebuild it from the cluster). |
+
+How it works: the leader turns each API call into a command (IDs come from
+blocks reserved through the log), Raft replicates it, and every node's state
+machine applies committed entries in order, a whole batch per bbolt
+transaction, with the applied log index stored in the same transaction.
+Validation (missing nodes, unique constraints) happens inside the state
+machine, so every node reaches the same decision; `DeleteNode` removes the
+node's edges in the same step. `GET /api/cluster/checksum` returns a hash of
+the replicated state — nodes at the same applied index return the same hash.
+
+Current limits (later phases of the design): explicit transactions
+(`db.Begin`) return `ErrTxUnsupportedInRaftMode`, and a multi-statement
+Cypher write is not yet one atomic command (P2); reads on followers may lag
+the leader (read-consistency modes are P2); no Raft snapshots yet, so a new
+node replays the whole log (P3); there is no migration from a `wal` cluster
+yet (P4).
+
 ### Observability Endpoints
 
 | Endpoint | Method | Purpose |
@@ -767,6 +805,7 @@ Clients can connect to **any node** — reads are served locally, writes are tra
 | `/api/health` | GET | Load balancer health probe. Returns `200` with `role` for routing; returns `200` with `status: "readonly"` on quorum loss (stale reads). |
 | `/api/cluster` | GET | Cluster topology: node ID, role (leader/follower), current leader ID, DB role, addresses, LSN. |
 | `/api/cluster/nodes` | GET | Aggregated view of all cluster nodes — proxies to each peer's health, stats, metrics, and cluster endpoints. |
+| `/api/cluster/checksum` | GET | Raft mode: hash of this node's replicated state and the log index it reflects (compare across nodes). |
 | `/api/constraints` | GET | List all unique constraints. |
 | `/api/constraints` | POST | Create a unique constraint (`{"label": "...", "property": "..."}`). |
 | `/api/constraints` | DELETE | Drop a unique constraint (`{"label": "...", "property": "..."}`). |

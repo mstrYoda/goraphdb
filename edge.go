@@ -26,6 +26,9 @@ func (db *DB) AddEdge(from, to NodeID, label string, props Props) (EdgeID, error
 	if err := db.writeGuard(); err != nil {
 		return 0, err
 	}
+	if db.RaftMode() {
+		return db.raftAddEdge(context.Background(), from, to, label, props)
+	}
 	defer db.lockWriteOrder()()
 
 	// Verify both nodes exist.
@@ -161,6 +164,9 @@ func (db *DB) AddEdgeBatch(edges []Edge) ([]EdgeID, error) {
 	}
 	if err := db.writeGuard(); err != nil {
 		return nil, err
+	}
+	if db.RaftMode() {
+		return db.raftAddEdgeBatch(context.Background(), edges)
 	}
 	defer db.lockWriteOrder()()
 
@@ -371,6 +377,9 @@ func (db *DB) DeleteEdge(id EdgeID) error {
 	if err := db.writeGuard(); err != nil {
 		return err
 	}
+	if db.RaftMode() {
+		return db.raftOp(context.Background(), OpDeleteEdge, WALDeleteEdge{ID: id})
+	}
 	defer db.lockWriteOrder()()
 
 	// Find the edge first.
@@ -444,6 +453,9 @@ func (db *DB) UpdateEdge(id EdgeID, props Props) error {
 	}
 	if err := db.writeGuard(); err != nil {
 		return err
+	}
+	if db.RaftMode() {
+		return db.raftOp(context.Background(), OpUpdateEdge, WALUpdateEdge{ID: id, Props: props})
 	}
 	defer db.lockWriteOrder()()
 

@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"math"
 	"net"
 	"os"
 	"path/filepath"
@@ -74,6 +75,9 @@ type ElectionConfig struct {
 	OnRoleChange RoleChangeCallback
 	// Logger for election events.
 	Logger *slog.Logger
+	// FSM, if set, is the replicated state machine (Raft replication mode).
+	// nil keeps the election-only no-op FSM (WAL replication mode).
+	FSM raft.FSM
 }
 
 // PeerConfig represents a node in the Raft cluster.
@@ -117,6 +121,19 @@ func NewElection(cfg ElectionConfig) (*Election, error) {
 	raftConfig.ElectionTimeout = 1000 * time.Millisecond
 	raftConfig.LeaderLeaseTimeout = 500 * time.Millisecond
 	raftConfig.CommitTimeout = 50 * time.Millisecond
+	if cfg.FSM != nil {
+		// Data replication: let Raft hand committed entries to the FSM in
+		// batches (one bbolt transaction per batch) and keep appends large.
+		raftConfig.BatchApplyCh = true
+		raftConfig.MaxAppendEntries = 512
+		raftConfig.CommitTimeout = 5 * time.Millisecond
+		// No snapshots until P3: the FSM state is persistent (bbolt), so a
+		// restarting node only replays entries after its stored applied
+		// index; lagging nodes are served from the full log.
+		raftConfig.SnapshotThreshold = math.MaxUint64
+		raftConfig.SnapshotInterval = 24 * 365 * time.Hour
+		raftConfig.TrailingLogs = math.MaxUint64
+	}
 
 	// Transport.
 	addr, err := net.ResolveTCPAddr("tcp", cfg.BindAddr)
@@ -146,7 +163,10 @@ func NewElection(cfg ElectionConfig) (*Election, error) {
 	snapshotStore := raft.NewDiscardSnapshotStore()
 
 	// Create the Raft node.
-	fsm := &electionFSM{}
+	var fsm raft.FSM = &electionFSM{}
+	if cfg.FSM != nil {
+		fsm = cfg.FSM
+	}
 	r, err := raft.NewRaft(raftConfig, fsm, logStore, stableStore, snapshotStore, transport)
 	if err != nil {
 		logStore.Close()
@@ -206,6 +226,9 @@ func NewElection(cfg ElectionConfig) (*Election, error) {
 
 	return e, nil
 }
+
+// Raft returns the underlying Raft node.
+func (e *Election) Raft() *raft.Raft { return e.raft }
 
 // IsLeader returns true if this node is currently the Raft leader.
 func (e *Election) IsLeader() bool {

@@ -1,0 +1,146 @@
+package replication
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"time"
+
+	"github.com/hashicorp/raft"
+	graphdb "github.com/mstrYoda/goraphdb"
+)
+
+// ---------------------------------------------------------------------------
+// Raft replication mode (design 0001)
+//
+// The Raft log carries every mutation. dataFSM hands committed entries to
+// graphdb.DB.ApplyRaftBatch on every node; raftProposer submits commands on
+// the leader. The WAL and gRPC log shipping are not used in this mode.
+// ---------------------------------------------------------------------------
+
+// Replication modes.
+const (
+	ReplicationWAL  = "wal"
+	ReplicationRaft = "raft"
+)
+
+// dataFSM adapts graphdb's state machine to raft.BatchingFSM.
+type dataFSM struct {
+	db  *graphdb.DB
+	log *slog.Logger
+}
+
+var _ raft.BatchingFSM = (*dataFSM)(nil)
+
+func (f *dataFSM) Apply(l *raft.Log) interface{} {
+	return f.ApplyBatch([]*raft.Log{l})[0]
+}
+
+func (f *dataFSM) ApplyBatch(logs []*raft.Log) []interface{} {
+	out := make([]interface{}, len(logs))
+	entries := make([]graphdb.RaftEntry, 0, len(logs))
+	pos := make([]int, 0, len(logs))
+	for i, l := range logs {
+		if l.Type != raft.LogCommand {
+			continue // configuration changes etc. carry no data
+		}
+		entries = append(entries, graphdb.RaftEntry{Index: l.Index, Data: l.Data})
+		pos = append(pos, i)
+	}
+	if len(entries) == 0 {
+		return out
+	}
+	for j, r := range f.db.ApplyRaftBatch(entries) {
+		out[pos[j]] = r
+	}
+	return out
+}
+
+var errSnapshotsUnsupported = errors.New("replication: Raft snapshots are not implemented yet (design 0001, P3)")
+
+func (f *dataFSM) Snapshot() (raft.FSMSnapshot, error) { return nil, errSnapshotsUnsupported }
+
+func (f *dataFSM) Restore(rc io.ReadCloser) error {
+	rc.Close()
+	return errSnapshotsUnsupported
+}
+
+// raftProposer implements graphdb.RaftProposer on top of raft.Apply.
+type raftProposer struct {
+	r                 *raft.Raft
+	defaultDurability graphdb.WriteDurability
+	log               *slog.Logger
+	// closed is closed when the cluster manager shuts Raft down.
+	closed chan struct{}
+}
+
+const defaultProposeTimeout = 10 * time.Second
+
+func (p *raftProposer) Propose(ctx context.Context, cmd []byte, d graphdb.WriteDurability) (graphdb.RaftResult, error) {
+	if d == graphdb.DurabilityDefault {
+		d = p.defaultDurability
+	}
+	if p.r.State() != raft.Leader {
+		return graphdb.RaftResult{}, fmt.Errorf("%w: not the Raft leader", graphdb.ErrReadOnlyReplica)
+	}
+	timeout := defaultProposeTimeout
+	if dl, ok := ctx.Deadline(); ok {
+		timeout = time.Until(dl)
+		if timeout <= 0 {
+			return graphdb.RaftResult{}, ctx.Err()
+		}
+	}
+	f := p.r.Apply(cmd, timeout)
+
+	if d == graphdb.DurabilityAsync {
+		go func() {
+			if err := f.Error(); err != nil {
+				p.log.Warn("raft: async write not committed", "error", err)
+			} else if res, ok := f.Response().(graphdb.RaftResult); ok && res.Err != nil {
+				p.log.Warn("raft: async write rejected by state machine", "index", res.Index, "error", res.Err)
+			}
+		}()
+		return graphdb.RaftResult{}, nil
+	}
+
+	// Resolves after a majority stored the entry AND this node's FSM
+	// applied it, so the leader reads its own write afterwards.
+	//
+	// Never wait on the future unbounded: with BatchApplyCh, a proposal
+	// still buffered in Raft's apply channel when Raft shuts down is never
+	// resolved. The Apply timeout only bounds enqueueing.
+	done := make(chan error, 1)
+	go func() { done <- f.Error() }()
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case err := <-done:
+		if err != nil {
+			return graphdb.RaftResult{}, mapRaftError(err)
+		}
+	case <-timer.C:
+		return graphdb.RaftResult{}, fmt.Errorf("%w: not applied within %s", graphdb.ErrWriteOutcomeUnknown, timeout)
+	case <-p.closed:
+		return graphdb.RaftResult{}, fmt.Errorf("%w: node shutting down", graphdb.ErrWriteOutcomeUnknown)
+	}
+	res, ok := f.Response().(graphdb.RaftResult)
+	if !ok {
+		return graphdb.RaftResult{}, fmt.Errorf("replication: unexpected FSM response %T", f.Response())
+	}
+	return res, res.Err
+}
+
+func mapRaftError(err error) error {
+	switch {
+	case errors.Is(err, raft.ErrNotLeader):
+		return fmt.Errorf("%w: %v", graphdb.ErrReadOnlyReplica, err)
+	case errors.Is(err, raft.ErrLeadershipLost), errors.Is(err, raft.ErrLeadershipTransferInProgress):
+		// The entry may still commit under the next leader.
+		return fmt.Errorf("%w: %v", graphdb.ErrWriteOutcomeUnknown, err)
+	case errors.Is(err, raft.ErrRaftShutdown):
+		return fmt.Errorf("%w: %v", graphdb.ErrReadOnlyReplica, err)
+	}
+	return err
+}

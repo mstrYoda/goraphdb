@@ -16,6 +16,9 @@ func (db *DB) AddNode(props Props) (NodeID, error) {
 	if err := db.writeGuard(); err != nil {
 		return 0, err
 	}
+	if db.RaftMode() {
+		return db.raftAddNode(context.Background(), nil, props)
+	}
 	defer db.lockWriteOrder()()
 
 	// For sharded mode, allocate ID from primary shard to ensure global uniqueness.
@@ -80,6 +83,9 @@ func (db *DB) AddNodeBatch(propsList []Props) ([]NodeID, error) {
 	}
 	if err := db.writeGuard(); err != nil {
 		return nil, err
+	}
+	if db.RaftMode() {
+		return db.raftAddNodeBatch(context.Background(), propsList)
 	}
 	defer db.lockWriteOrder()()
 
@@ -233,6 +239,9 @@ func (db *DB) UpdateNode(id NodeID, props Props) error {
 	if err := db.writeGuard(); err != nil {
 		return err
 	}
+	if db.RaftMode() {
+		return db.raftOp(context.Background(), OpUpdateNode, WALUpdateNode{ID: id, Props: props})
+	}
 	defer db.lockWriteOrder()()
 
 	s := db.shardFor(id)
@@ -310,6 +319,9 @@ func (db *DB) SetNodeProps(id NodeID, props Props) error {
 	if err := db.writeGuard(); err != nil {
 		return err
 	}
+	if db.RaftMode() {
+		return db.raftOp(context.Background(), OpSetNodeProps, WALSetNodeProps{ID: id, Props: props})
+	}
 	defer db.lockWriteOrder()()
 
 	s := db.shardFor(id)
@@ -376,6 +388,9 @@ func (db *DB) DeleteNode(id NodeID) error {
 	}
 	if err := db.writeGuard(); err != nil {
 		return err
+	}
+	if db.RaftMode() {
+		return db.raftOp(context.Background(), OpDetachDeleteNode, WALDetachDeleteNode{ID: id})
 	}
 	defer db.lockWriteOrder()()
 

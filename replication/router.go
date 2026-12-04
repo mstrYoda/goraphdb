@@ -193,6 +193,9 @@ type writeOpRequest struct {
 	Nodes     []map[string]any `json:"nodes,omitempty"`
 	PropName  string           `json:"prop_name,omitempty"`
 	PropNames []string         `json:"prop_names,omitempty"`
+	// Durability is the client's requested write durability ("majority",
+	// "async", "" = cluster default), carried to the leader.
+	Durability string `json:"durability,omitempty"`
 }
 
 // writeOpResponse is the JSON response from forwarded write operations.
@@ -202,64 +205,126 @@ type writeOpResponse struct {
 	Error string   `json:"error,omitempty"`
 }
 
-// AddNode routes an AddNode operation.
-func (r *Router) AddNode(props graphdb.Props) (graphdb.NodeID, error) {
-	id, err := r.db.AddNode(props)
-	if err == nil {
-		return id, nil
+// RouterWriter is a write API bound to a request context: writes run
+// locally on the leader, or are forwarded (with the context's durability)
+// when this node is a follower.
+type RouterWriter struct {
+	r   *Router
+	ctx context.Context
+}
+
+var _ graphdb.WriteAPI = RouterWriter{}
+
+// WriterFor returns a write API bound to ctx (see graphdb.WithWriteDurability).
+func (r *Router) WriterFor(ctx context.Context) graphdb.WriteAPI {
+	return RouterWriter{r: r, ctx: ctx}
+}
+
+func (w RouterWriter) local() graphdb.Writer { return w.r.db.Writer(w.ctx) }
+
+func (w RouterWriter) forward(req writeOpRequest) (*writeOpResponse, error) {
+	addr, err := w.r.leaderAddr()
+	if err != nil {
+		return nil, err
 	}
+	if d := durabilityName(w.ctx); d != "" {
+		req.Durability = d
+	}
+	body, _ := json.Marshal(req)
+	return w.r.postJSON(addr+"/api/write", body)
+}
+
+func durabilityName(ctx context.Context) string {
+	if d := graphdb.DurabilityFrom(ctx); d != graphdb.DurabilityDefault {
+		return d.String()
+	}
+	return ""
+}
+
+func (w RouterWriter) AddNode(props graphdb.Props) (graphdb.NodeID, error) {
+	id, err := w.local().AddNode(props)
 	if errors.Is(err, graphdb.ErrReadOnlyReplica) {
-		return r.forwardAddNode(props)
+		resp, err := w.forward(writeOpRequest{Op: "AddNode", Props: props})
+		if err != nil {
+			return 0, err
+		}
+		return graphdb.NodeID(resp.ID), nil
 	}
-	return 0, err
+	return id, err
+}
+
+func (w RouterWriter) AddEdge(from, to graphdb.NodeID, label string, props graphdb.Props) (graphdb.EdgeID, error) {
+	id, err := w.local().AddEdge(from, to, label, props)
+	if errors.Is(err, graphdb.ErrReadOnlyReplica) {
+		resp, err := w.forward(writeOpRequest{Op: "AddEdge", From: uint64(from), To: uint64(to), Label: label, Props: props})
+		if err != nil {
+			return 0, err
+		}
+		return graphdb.EdgeID(resp.ID), nil
+	}
+	return id, err
+}
+
+func (w RouterWriter) DeleteNode(id graphdb.NodeID) error {
+	err := w.local().DeleteNode(id)
+	if errors.Is(err, graphdb.ErrReadOnlyReplica) {
+		_, err = w.forward(writeOpRequest{Op: "DeleteNode", ID: uint64(id)})
+	}
+	return err
+}
+
+func (w RouterWriter) DeleteEdge(id graphdb.EdgeID) error {
+	err := w.local().DeleteEdge(id)
+	if errors.Is(err, graphdb.ErrReadOnlyReplica) {
+		_, err = w.forward(writeOpRequest{Op: "DeleteEdge", ID: uint64(id)})
+	}
+	return err
+}
+
+func (w RouterWriter) UpdateNode(id graphdb.NodeID, props graphdb.Props) error {
+	err := w.local().UpdateNode(id, props)
+	if errors.Is(err, graphdb.ErrReadOnlyReplica) {
+		_, err = w.forward(writeOpRequest{Op: "UpdateNode", ID: uint64(id), Props: props})
+	}
+	return err
+}
+
+func (w RouterWriter) UpdateEdge(id graphdb.EdgeID, props graphdb.Props) error {
+	err := w.local().UpdateEdge(id, props)
+	if errors.Is(err, graphdb.ErrReadOnlyReplica) {
+		_, err = w.forward(writeOpRequest{Op: "UpdateEdge", ID: uint64(id), Props: props})
+	}
+	return err
+}
+
+// AddNode routes an AddNode operation (cluster default durability).
+func (r *Router) AddNode(props graphdb.Props) (graphdb.NodeID, error) {
+	return r.WriterFor(context.Background()).AddNode(props)
 }
 
 // AddEdge routes an AddEdge operation.
 func (r *Router) AddEdge(from, to graphdb.NodeID, label string, props graphdb.Props) (graphdb.EdgeID, error) {
-	id, err := r.db.AddEdge(from, to, label, props)
-	if err == nil {
-		return id, nil
-	}
-	if errors.Is(err, graphdb.ErrReadOnlyReplica) {
-		return r.forwardAddEdge(from, to, label, props)
-	}
-	return 0, err
+	return r.WriterFor(context.Background()).AddEdge(from, to, label, props)
 }
 
 // DeleteNode routes a DeleteNode operation.
 func (r *Router) DeleteNode(id graphdb.NodeID) error {
-	err := r.db.DeleteNode(id)
-	if errors.Is(err, graphdb.ErrReadOnlyReplica) {
-		return r.forwardSimpleWrite("DeleteNode", uint64(id))
-	}
-	return err
+	return r.WriterFor(context.Background()).DeleteNode(id)
 }
 
 // DeleteEdge routes a DeleteEdge operation.
 func (r *Router) DeleteEdge(id graphdb.EdgeID) error {
-	err := r.db.DeleteEdge(id)
-	if errors.Is(err, graphdb.ErrReadOnlyReplica) {
-		return r.forwardSimpleWrite("DeleteEdge", uint64(id))
-	}
-	return err
+	return r.WriterFor(context.Background()).DeleteEdge(id)
 }
 
 // UpdateNode routes an UpdateNode operation.
 func (r *Router) UpdateNode(id graphdb.NodeID, props graphdb.Props) error {
-	err := r.db.UpdateNode(id, props)
-	if errors.Is(err, graphdb.ErrReadOnlyReplica) {
-		return r.forwardUpdateWrite("UpdateNode", uint64(id), props)
-	}
-	return err
+	return r.WriterFor(context.Background()).UpdateNode(id, props)
 }
 
 // UpdateEdge routes an UpdateEdge operation.
 func (r *Router) UpdateEdge(id graphdb.EdgeID, props graphdb.Props) error {
-	err := r.db.UpdateEdge(id, props)
-	if errors.Is(err, graphdb.ErrReadOnlyReplica) {
-		return r.forwardUpdateWrite("UpdateEdge", uint64(id), props)
-	}
-	return err
+	return r.WriterFor(context.Background()).UpdateEdge(id, props)
 }
 
 // ---------------------------------------------------------------------------
@@ -374,58 +439,6 @@ func (r *Router) forwardCypherQuery(ctx context.Context, req CypherQueryRequest)
 		Columns: cypherResp.Columns,
 		Rows:    cypherResp.Rows,
 	}, nil
-}
-
-func (r *Router) forwardAddNode(props graphdb.Props) (graphdb.NodeID, error) {
-	addr, err := r.leaderAddr()
-	if err != nil {
-		return 0, err
-	}
-
-	body, _ := json.Marshal(writeOpRequest{Op: "AddNode", Props: props})
-	resp, err := r.postJSON(addr+"/api/write", body)
-	if err != nil {
-		return 0, err
-	}
-	return graphdb.NodeID(resp.ID), nil
-}
-
-func (r *Router) forwardAddEdge(from, to graphdb.NodeID, label string, props graphdb.Props) (graphdb.EdgeID, error) {
-	addr, err := r.leaderAddr()
-	if err != nil {
-		return 0, err
-	}
-
-	body, _ := json.Marshal(writeOpRequest{
-		Op: "AddEdge", From: uint64(from), To: uint64(to), Label: label, Props: props,
-	})
-	resp, err := r.postJSON(addr+"/api/write", body)
-	if err != nil {
-		return 0, err
-	}
-	return graphdb.EdgeID(resp.ID), nil
-}
-
-func (r *Router) forwardSimpleWrite(op string, id uint64) error {
-	addr, err := r.leaderAddr()
-	if err != nil {
-		return err
-	}
-
-	body, _ := json.Marshal(writeOpRequest{Op: op, ID: id})
-	_, err = r.postJSON(addr+"/api/write", body)
-	return err
-}
-
-func (r *Router) forwardUpdateWrite(op string, id uint64, props graphdb.Props) error {
-	addr, err := r.leaderAddr()
-	if err != nil {
-		return err
-	}
-
-	body, _ := json.Marshal(writeOpRequest{Op: op, ID: id, Props: props})
-	_, err = r.postJSON(addr+"/api/write", body)
-	return err
 }
 
 func (r *Router) forwardIndexOp(op, propName string) error {
