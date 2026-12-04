@@ -45,14 +45,20 @@ func (db *DB) executeCreate(ctx context.Context, w *CypherWrite) (*CypherCreateR
 	// bindings maps variable names to created *Node values.
 	bindings := make(map[string]any)
 
+	// All mutations of the query go through one writer; in Raft mode they
+	// are proposed together at commit (all or nothing).
+	cw := db.newCypherWriter(ctx)
 	for _, cp := range w.Creates {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
 
-		if err := db.executeCreatePattern(ctx, cp, bindings, &result.Stats); err != nil {
+		if err := db.executeCreatePattern(ctx, cw, cp, bindings, &result.Stats); err != nil {
 			return nil, err
 		}
+	}
+	if err := cw.commit(); err != nil {
+		return nil, err
 	}
 
 	// Project RETURN if present.
@@ -77,7 +83,7 @@ func (db *DB) executeCreate(ctx context.Context, w *CypherWrite) (*CypherCreateR
 }
 
 // executeCreatePattern creates nodes and edges for a single CREATE pattern.
-func (db *DB) executeCreatePattern(ctx context.Context, cp CreatePattern, bindings map[string]any, stats *CreateStats) error {
+func (db *DB) executeCreatePattern(ctx context.Context, cw cypherWriter, cp CreatePattern, bindings map[string]any, stats *CreateStats) error {
 	if len(cp.Nodes) == 0 {
 		return fmt.Errorf("cypher exec: CREATE pattern has no nodes")
 	}
@@ -106,32 +112,17 @@ func (db *DB) executeCreatePattern(ctx context.Context, cp CreatePattern, bindin
 			stats.PropsSet++
 		}
 
-		// Use AddNodeWithLabels when labels are present — this enforces
-		// unique constraints atomically within the same transaction.
-		var id NodeID
-		if len(np.Labels) > 0 {
-			var err error
-			id, err = db.AddNodeWithLabels(np.Labels, props)
-			if err != nil {
-				return fmt.Errorf("cypher exec: CREATE node failed: %w", err)
-			}
-			stats.LabelsSet += len(np.Labels)
-		} else {
-			var err error
-			id, err = db.AddNode(props)
-			if err != nil {
-				return fmt.Errorf("cypher exec: CREATE node failed: %w", err)
-			}
+		// Labelled nodes are checked against unique constraints.
+		node, err := cw.addNode(np.Labels, props)
+		if err != nil {
+			return fmt.Errorf("cypher exec: CREATE node failed: %w", err)
 		}
-		nodeIDs[i] = id
+		stats.LabelsSet += len(np.Labels)
+		nodeIDs[i] = node.ID
 		stats.NodesCreated++
 
 		// Bind the variable.
 		if np.Variable != "" {
-			node, err := db.getNode(id)
-			if err != nil {
-				return err
-			}
 			bindings[np.Variable] = node
 		}
 	}
@@ -159,7 +150,7 @@ func (db *DB) executeCreatePattern(ctx context.Context, cp CreatePattern, bindin
 		// by parseRelPattern as part of the bracket content, but RelPattern
 		// doesn't have a Props field; we can add it later. For now edges are
 		// created without properties).
-		_, err := db.AddEdge(fromID, toID, label, nil)
+		edge, err := cw.addEdge(fromID, toID, label, nil)
 		if err != nil {
 			return fmt.Errorf("cypher exec: CREATE edge failed: %w", err)
 		}
@@ -167,16 +158,7 @@ func (db *DB) executeCreatePattern(ctx context.Context, cp CreatePattern, bindin
 
 		// Bind edge variable if named.
 		if rp.Variable != "" {
-			// Fetch the edge we just created for binding.
-			edges, err := db.getEdgesForNode(fromID, Outgoing)
-			if err == nil {
-				for _, e := range edges {
-					if e.To == toID && e.Label == label {
-						bindings[rp.Variable] = e
-						break
-					}
-				}
-			}
+			bindings[rp.Variable] = edge
 		}
 	}
 
@@ -240,6 +222,8 @@ func (db *DB) executeMerge(ctx context.Context, m *CypherMerge) (*CypherResult, 
 	}
 
 	// Step 2: If no match found, create the node.
+	// Create + ON CREATE/MATCH SET are one atomic write in Raft mode.
+	cw := db.newCypherWriter(ctx)
 	wasCreated := false
 	if matched == nil {
 		if err := db.writeGuard(); err != nil {
@@ -251,16 +235,14 @@ func (db *DB) executeMerge(ctx context.Context, m *CypherMerge) (*CypherResult, 
 			props[k] = v
 		}
 
-		id, err := db.AddNodeWithLabels(mp.Labels, props)
+		var err error
+		matched, err = cw.addNode(mp.Labels, props)
 		if err != nil {
 			return nil, fmt.Errorf("cypher exec: MERGE create failed: %w", err)
 		}
-
-		matched, err = db.getNode(id)
-		if err != nil {
-			return nil, err
-		}
 		wasCreated = true
+	} else {
+		matched = cloneNode(matched)
 	}
 
 	// Bind the variable.
@@ -290,14 +272,16 @@ func (db *DB) executeMerge(ctx context.Context, m *CypherMerge) (*CypherResult, 
 			}
 			updateProps[si.Property] = val
 		}
-		if err := db.UpdateNode(matched.ID, updateProps); err != nil {
+		if err := cw.updateNode(matched.ID, updateProps); err != nil {
 			return nil, fmt.Errorf("cypher exec: MERGE SET failed: %w", err)
 		}
-		// Refresh matched node to reflect updates.
-		matched, _ = db.getNode(matched.ID)
-		if mp.Variable != "" {
-			bindings[mp.Variable] = matched
+		// Reflect the updates in the returned node.
+		for k, v := range updateProps {
+			matched.Props[k] = v
 		}
+	}
+	if err := cw.commit(); err != nil {
+		return nil, fmt.Errorf("cypher exec: MERGE failed: %w", err)
 	}
 
 	// Build result.

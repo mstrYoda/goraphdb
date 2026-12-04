@@ -89,9 +89,6 @@ func TestRaftWrite_PublicAPIReplicatesIdentically(t *testing.T) {
 	if db.EdgeCount() != 1 || db.NodeCount() != 5 {
 		t.Fatalf("counts: %d nodes %d edges, want 5 / 1", db.NodeCount(), db.EdgeCount())
 	}
-	if _, err := db.Begin(); !errors.Is(err, ErrTxUnsupportedInRaftMode) {
-		t.Fatalf("Begin in raft mode: %v", err)
-	}
 
 	// The replica applied the same log: identical bytes.
 	_, a, _ := db.StateChecksum()

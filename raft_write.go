@@ -63,9 +63,6 @@ func (d WriteDurability) String() string {
 // was in flight: it may or may not have been committed.
 var ErrWriteOutcomeUnknown = errors.New("graphdb: leadership lost while write was in flight; outcome unknown")
 
-// ErrTxUnsupportedInRaftMode is returned by Begin in Raft mode until
-// transactions are proposed as single atomic commands (design 0001, P2).
-var ErrTxUnsupportedInRaftMode = errors.New("graphdb: explicit transactions are not supported in Raft replication mode yet")
 
 // RaftProposer replicates commands through Raft. Implemented by the
 // replication package.
@@ -127,11 +124,56 @@ func (db *DB) propose(ctx context.Context, ops ...any) (RaftResult, error) {
 		return RaftResult{}, fmt.Errorf("graphdb: database is closed")
 	}
 	p := db.proposer()
+	if p == nil {
+		return RaftResult{}, fmt.Errorf("%w: Raft replication stopped", ErrReadOnlyReplica)
+	}
 	cmd, err := NewRaftCommand(ops...)
 	if err != nil {
 		return RaftResult{}, err
 	}
-	return p.Propose(ctx, cmd, DurabilityFrom(ctx))
+	res, err := p.Propose(ctx, cmd, DurabilityFrom(ctx))
+	if err == nil && res.Index > 0 {
+		if t := WriteIndexFrom(ctx); t != nil {
+			t.Observe(res.Index)
+		}
+	}
+	return res, err
+}
+
+// ---------------------------------------------------------------------------
+// Write index tokens (read-your-writes)
+// ---------------------------------------------------------------------------
+
+// WriteIndex collects the highest Raft log index of the writes issued with a
+// context (see WithWriteIndex). A client that reads from another node can
+// pass it along so that node waits until it has applied the write first.
+type WriteIndex struct{ v atomic.Uint64 }
+
+// Observe records index if it is higher than the current value.
+func (w *WriteIndex) Observe(index uint64) {
+	for {
+		cur := w.v.Load()
+		if index <= cur || w.v.CompareAndSwap(cur, index) {
+			return
+		}
+	}
+}
+
+// Get returns the highest index observed (0 = none).
+func (w *WriteIndex) Get() uint64 { return w.v.Load() }
+
+type writeIndexKey struct{}
+
+// WithWriteIndex returns a context whose Raft-mode writes record their log
+// index in w. Writes acknowledged with async durability record nothing.
+func WithWriteIndex(ctx context.Context, w *WriteIndex) context.Context {
+	return context.WithValue(ctx, writeIndexKey{}, w)
+}
+
+// WriteIndexFrom returns the WriteIndex carried by ctx, or nil.
+func WriteIndexFrom(ctx context.Context) *WriteIndex {
+	w, _ := ctx.Value(writeIndexKey{}).(*WriteIndex)
+	return w
 }
 
 // ---------------------------------------------------------------------------

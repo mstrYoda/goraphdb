@@ -55,6 +55,7 @@ func main() {
 	peers := flag.String("peers", "", `Comma-separated peer list: "id@raft_addr@grpc_addr[@http_addr],..."`)
 	replMode := flag.String("replication", "wal", `Cluster replication mode: "wal" (async WAL shipping) or "raft" (every write committed by a majority; requires -shards 1)`)
 	storageSync := flag.String("storage-sync", "sync", `bbolt fsync policy: "sync" (fsync every commit) or "nosync" (faster; a power loss can corrupt this node's file, which must then be rebuilt)`)
+	readConsistency := flag.String("read-consistency", "leader", `Raft mode default read consistency: "leader" (linearizable; followers proxy reads to the leader), "read-your-writes" (any node, waits for the client's X-Graphdb-Min-Index) or "stale" (any node, no wait). Overridable per request with the X-Graphdb-Read-Consistency header`)
 	writeDurability := flag.String("write-durability", "majority", `Raft mode default write acknowledgement: "majority" or "async" (overridable per request with the X-Graphdb-Write-Durability header)`)
 
 	flag.Parse()
@@ -135,6 +136,9 @@ func main() {
 	}
 
 	srv := server.New(db, *uiDir)
+	if err := srv.SetReadConsistency(*readConsistency); err != nil {
+		log.Fatalf("invalid -read-consistency: %v", err)
+	}
 
 	// Wire cluster components into the HTTP server.
 	// - Router: transparent write forwarding (followers → leader)

@@ -1,6 +1,7 @@
 package graphdb
 
 import (
+	"context"
 	"fmt"
 	"sync"
 
@@ -12,6 +13,12 @@ import (
 // mutations into a single atomic unit. In single-shard mode this is
 // truly atomic (one bbolt write tx). In multi-shard mode each shard
 // commits independently — full distributed 2PC is a future enhancement.
+//
+// In Raft mode the transaction is buffered: its mutations are proposed as
+// one Raft command at Commit and applied atomically on every node. Reads in
+// the transaction see its own writes. Validation is repeated at commit; if
+// the data changed meanwhile (deleted endpoint, unique value taken), Commit
+// returns an error wrapping ErrTxConflict and nothing is applied.
 //
 // Usage:
 //
@@ -48,6 +55,10 @@ type Tx struct {
 	holdsOrder bool
 	// swapLocked: shards whose compaction swap lock is read-held.
 	swapLocked []int
+
+	// rb buffers the transaction in Raft mode: nothing touches bbolt until
+	// Commit proposes all mutations as one atomic Raft command.
+	rb *raftBatch
 }
 
 // releaseLocks drops every lock acquired by shardTx. Caller holds t.mu.
@@ -77,6 +88,14 @@ func (t *Tx) record(op OpType, payload any, nodes ...NodeID) {
 // Only one user transaction can be active per shard at a time (bbolt limitation).
 // The caller must call either Commit() or Rollback() when done.
 func (db *DB) Begin() (*Tx, error) {
+	return db.begin(context.Background())
+}
+
+// Begin starts a transaction whose commit uses the writer's context
+// (durability, cancellation).
+func (w Writer) Begin() (*Tx, error) { return w.db.begin(w.ctx) }
+
+func (db *DB) begin(ctx context.Context) (*Tx, error) {
 	if db.isClosed() {
 		return nil, fmt.Errorf("graphdb: database is closed")
 	}
@@ -84,7 +103,9 @@ func (db *DB) Begin() (*Tx, error) {
 		return nil, err
 	}
 	if db.RaftMode() {
-		return nil, ErrTxUnsupportedInRaftMode
+		// Raft mode: a buffered transaction, proposed as one command at
+		// Commit. It holds no locks, so other writers are never blocked.
+		return &Tx{db: db, rb: newRaftBatch(db, ctx)}, nil
 	}
 
 	tx := &Tx{
@@ -135,6 +156,11 @@ func (t *Tx) Commit() error {
 
 	if t.done {
 		return fmt.Errorf("graphdb: transaction already finished")
+	}
+	if t.rb != nil {
+		t.done = true
+		_, err := t.rb.commit()
+		return err
 	}
 
 	// The node may have been demoted to follower since Begin(). Committing
@@ -212,6 +238,10 @@ func (t *Tx) rollbackLocked() error {
 		return nil
 	}
 	t.done = true
+	if t.rb != nil {
+		t.rb = nil // buffered: nothing was written
+		return nil
+	}
 
 	var firstErr error
 	for _, btx := range t.shardTxs {
@@ -246,6 +276,13 @@ func (t *Tx) AddNode(props Props) (NodeID, error) {
 	if err := t.checkActive(); err != nil {
 		return 0, err
 	}
+	if t.rb != nil {
+		n, err := t.rb.addNode(nil, props)
+		if err != nil {
+			return 0, err
+		}
+		return n.ID, nil
+	}
 
 	s := t.db.primaryShard()
 	id := s.allocNodeID()
@@ -279,6 +316,13 @@ func (t *Tx) AddNodeWithLabels(labels []string, props Props) (NodeID, error) {
 
 	if err := t.checkActive(); err != nil {
 		return 0, err
+	}
+	if t.rb != nil {
+		n, err := t.rb.addNode(labels, props)
+		if err != nil {
+			return 0, err
+		}
+		return n.ID, nil
 	}
 
 	s := t.db.primaryShard()
@@ -333,6 +377,9 @@ func (t *Tx) GetNode(id NodeID) (*Node, error) {
 	if err := t.checkActive(); err != nil {
 		return nil, err
 	}
+	if t.rb != nil {
+		return t.rb.node(id)
+	}
 
 	shardIdx := t.shardIdxFor(id)
 
@@ -361,6 +408,9 @@ func (t *Tx) UpdateNode(id NodeID, props Props) error {
 
 	if err := t.checkActive(); err != nil {
 		return err
+	}
+	if t.rb != nil {
+		return t.rb.updateNode(id, props, true)
 	}
 
 	shardIdx := t.shardIdxFor(id)
@@ -405,13 +455,17 @@ func (t *Tx) UpdateNode(id NodeID, props Props) error {
 }
 
 // DeleteNode removes a node and its label/index data within the transaction.
-// Note: the caller should delete connected edges separately before calling this.
+// Note: the caller should delete connected edges separately before calling
+// this. In Raft mode the node's edges are deleted with it.
 func (t *Tx) DeleteNode(id NodeID) error {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 
 	if err := t.checkActive(); err != nil {
 		return err
+	}
+	if t.rb != nil {
+		return t.rb.deleteNode(id) // Raft mode: also deletes the node's edges
 	}
 
 	shardIdx := t.shardIdxFor(id)
@@ -461,6 +515,13 @@ func (t *Tx) AddEdge(from, to NodeID, label string, props Props) (EdgeID, error)
 
 	if err := t.checkActive(); err != nil {
 		return 0, err
+	}
+	if t.rb != nil {
+		e, err := t.rb.addEdge(from, to, label, props)
+		if err != nil {
+			return 0, err
+		}
+		return e.ID, nil
 	}
 
 	id := t.db.primaryShard().allocEdgeID()
@@ -527,6 +588,9 @@ func (t *Tx) AddLabel(id NodeID, labels ...string) error {
 
 	if err := t.checkActive(); err != nil {
 		return err
+	}
+	if t.rb != nil {
+		return t.rb.addLabels(id, labels)
 	}
 	if len(labels) == 0 {
 		return nil

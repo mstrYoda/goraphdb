@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -87,6 +88,17 @@ func (c *Client) doRawInner(ctx context.Context, method, path string, body any) 
 			req.Header.Set(key, v)
 		}
 	}
+	if m := c.cfg.readConsistency; m != "" {
+		req.Header.Set("X-Graphdb-Read-Consistency", m)
+		if m == ReadYourWrites {
+			if i := c.lastIndex.Load(); i > 0 {
+				req.Header.Set("X-Graphdb-Min-Index", strconv.FormatUint(i, 10))
+			}
+		}
+	}
+	if d := c.cfg.writeDurability; d != "" {
+		req.Header.Set("X-Graphdb-Write-Durability", d)
+	}
 
 	// Execute with retry logic.
 	var resp *http.Response
@@ -135,6 +147,11 @@ func (c *Client) doRawInner(ctx context.Context, method, path string, body any) 
 		break
 	}
 
+	if v := resp.Header.Get("X-Graphdb-Index"); v != "" {
+		if i, err := strconv.ParseUint(v, 10, 64); err == nil {
+			c.observeIndex(i)
+		}
+	}
 	return resp, nil
 }
 

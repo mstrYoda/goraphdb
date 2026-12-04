@@ -6,6 +6,7 @@ import (
 	"net"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"github.com/hashicorp/raft"
 	graphdb "github.com/mstrYoda/goraphdb"
@@ -124,6 +125,11 @@ type ClusterManager struct {
 	grpcLis    net.Listener
 	replClient *Client
 	proposer   *raftProposer // raft mode only
+	fsm        *dataFSM      // raft mode only
+	// readyTerm is the Raft term in which this node, as leader, committed
+	// a barrier: from then on its commit index covers every entry
+	// committed by earlier leaders (read index safety).
+	readyTerm atomic.Uint64
 
 	// Map of nodeID → gRPC address for leader discovery.
 	peerGRPCAddrs map[string]string
@@ -228,7 +234,8 @@ func StartCluster(db *graphdb.DB, cfg ClusterConfig) (*ClusterManager, error) {
 	// and dereferences cm.election under cm.mu.
 	var fsm raft.FSM
 	if raftMode {
-		fsm = &dataFSM{db: db, log: log}
+		cm.fsm = newDataFSM(db, log)
+		fsm = cm.fsm
 	}
 	cm.mu.Lock()
 	election, err := NewElection(ElectionConfig{
@@ -305,6 +312,7 @@ func (cm *ClusterManager) becomeLeader() {
 	cm.router.SetLeaderHTTPAddr("")
 
 	if cm.raftMode() {
+		go cm.leaderBarrier()
 		cm.log.Info("cluster: now serving as LEADER (raft replication)")
 		return
 	}

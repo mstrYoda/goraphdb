@@ -82,6 +82,10 @@ type Server struct {
 	// Prepared statement pool: stmtID → *graphdb.PreparedQuery
 	stmts   map[string]*graphdb.PreparedQuery
 	stmtsMu sync.RWMutex
+
+	// readConsistency is the default read mode in Raft replication mode
+	// ("" = leader). See consistency.go.
+	readConsistency string
 }
 
 // New creates a ready-to-use Server.
@@ -112,8 +116,13 @@ func (s *Server) SetCluster(c ClusterInfoProvider) {
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Access-Control-Allow-Origin", "*")
 	w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS")
-	w.Header().Set("Access-Control-Allow-Headers", "Content-Type")
+	w.Header().Set("Access-Control-Allow-Headers", "Content-Type, "+HeaderWriteDurability+", "+HeaderReadConsistency+", "+HeaderMinIndex)
+	w.Header().Set("Access-Control-Expose-Headers", HeaderIndex)
 	if r.Method == http.MethodOptions {
+		return
+	}
+	w, r, ok := s.withRequestOptions(w, r)
+	if !ok {
 		return
 	}
 	s.mux.ServeHTTP(w, r)
@@ -351,7 +360,7 @@ func (s *Server) handleCypher(w http.ResponseWriter, r *http.Request) {
 	elapsed := time.Since(start)
 
 	if err != nil {
-		writeError(w, 400, err.Error())
+		writeError(w, writeErrStatus(err, 400), err.Error())
 		return
 	}
 
@@ -580,7 +589,7 @@ func (s *Server) handleCypherExecute(w http.ResponseWriter, r *http.Request) {
 	elapsed := time.Since(start)
 
 	if err != nil {
-		writeError(w, 400, err.Error())
+		writeError(w, writeErrStatus(err, 400), err.Error())
 		return
 	}
 
@@ -1033,11 +1042,7 @@ func (s *Server) handleClusterChecksum(w http.ResponseWriter, _ *http.Request) {
 // the leader) when a router is set, with the durability requested in the
 // X-Graphdb-Write-Durability header ("majority" or "async").
 func (s *Server) writer(r *http.Request) (graphdb.WriteAPI, error) {
-	d, err := graphdb.ParseWriteDurability(r.Header.Get("X-Graphdb-Write-Durability"))
-	if err != nil {
-		return nil, err
-	}
-	ctx := graphdb.WithWriteDurability(r.Context(), d)
+	ctx := r.Context() // durability and write index set by withRequestOptions
 	if cw, ok := s.router.(interface {
 		WriterFor(context.Context) graphdb.WriteAPI
 	}); ok {
@@ -1388,7 +1393,10 @@ type writeOpRequest struct {
 
 // writeOpResponse is the JSON response returned to the forwarding router.
 type writeOpResponse struct {
-	ID    uint64 `json:"id,omitempty"`
+	ID uint64 `json:"id,omitempty"`
+	// Index is the Raft log index of the write (Raft mode), for
+	// read-your-writes on the forwarding node's client.
+	Index uint64 `json:"index,omitempty"`
 	Error string `json:"error,omitempty"`
 }
 
@@ -1455,7 +1463,11 @@ func (s *Server) handleForwardedWrite(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	writeJSON(w, 200, writeOpResponse{ID: respID})
+	var index uint64
+	if wi := graphdb.WriteIndexFrom(r.Context()); wi != nil {
+		index = wi.Get()
+	}
+	writeJSON(w, 200, writeOpResponse{ID: respID, Index: index})
 }
 
 // ---------------------------------------------------------------------------

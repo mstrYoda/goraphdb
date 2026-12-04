@@ -163,8 +163,27 @@ func (db *DB) executeCypherMutating(ctx context.Context, q *CypherQuery) (*Cyphe
 		return nil, err
 	}
 
+	// All mutations of the query go through one writer; in Raft mode they
+	// are proposed together at the end (all or nothing).
+	cw := db.newCypherWriter(ctx)
+
 	// Apply SET mutations to each matched row.
 	if len(q.Set) > 0 {
+		// Result rows may hold node objects shared with the node cache:
+		// update private copies so a failed write leaves no trace.
+		copies := map[*Node]*Node{}
+		for _, row := range result.Rows {
+			for k, v := range row {
+				if n, ok := v.(*Node); ok {
+					c, seen := copies[n]
+					if !seen {
+						c = cloneNode(n)
+						copies[n] = c
+					}
+					row[k] = c
+				}
+			}
+		}
 		for _, row := range result.Rows {
 			for _, si := range q.Set {
 				nodeVal, ok := row[si.Variable]
@@ -180,8 +199,7 @@ func (db *DB) executeCypherMutating(ctx context.Context, q *CypherQuery) (*Cyphe
 				if err != nil {
 					return nil, fmt.Errorf("cypher exec: SET value eval: %w", err)
 				}
-				// Call UpdateNode to persist + WAL.
-				if err := db.UpdateNode(node.ID, Props{si.Property: val}); err != nil {
+				if err := cw.updateNode(node.ID, Props{si.Property: val}); err != nil {
 					return nil, fmt.Errorf("cypher exec: SET %s.%s failed: %w", si.Variable, si.Property, err)
 				}
 				// Update in-memory for the RETURN result.
@@ -200,16 +218,19 @@ func (db *DB) executeCypherMutating(ctx context.Context, q *CypherQuery) (*Cyphe
 				}
 				switch v := val.(type) {
 				case *Node:
-					if err := db.DeleteNode(v.ID); err != nil {
+					if err := cw.deleteNode(v.ID); err != nil {
 						return nil, fmt.Errorf("cypher exec: DELETE node %d failed: %w", v.ID, err)
 					}
 				case *Edge:
-					if err := db.DeleteEdge(v.ID); err != nil {
+					if err := cw.deleteEdge(v.ID); err != nil {
 						return nil, fmt.Errorf("cypher exec: DELETE edge %d failed: %w", v.ID, err)
 					}
 				}
 			}
 		}
+	}
+	if err := cw.commit(); err != nil {
+		return nil, err
 	}
 
 	return result, nil

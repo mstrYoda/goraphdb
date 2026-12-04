@@ -1,0 +1,118 @@
+package graphdb
+
+import (
+	"context"
+	"fmt"
+)
+
+// cypherWriter is the mutation surface used by Cypher write queries
+// (CREATE, MERGE, MATCH ... SET / DELETE).
+//
+// In Raft mode it is a raftBatch: the whole query becomes one Raft command
+// at commit, so a query that fails midway applies nothing on any node. In
+// the other modes mutations are applied as they run (each one atomic on its
+// own), as before.
+//
+// Both implementations make repeated deletes within one query no-ops: a node
+// matched by several rows, or an edge already removed because its endpoint
+// was deleted, does not fail the query.
+type cypherWriter interface {
+	addNode(labels []string, props Props) (*Node, error)
+	addEdge(from, to NodeID, label string, props Props) (*Edge, error)
+	updateNode(id NodeID, props Props) error
+	deleteNode(id NodeID) error
+	deleteEdge(id EdgeID) error
+	commit() error
+}
+
+func (db *DB) newCypherWriter(ctx context.Context) cypherWriter {
+	if db.RaftMode() {
+		return raftCypherWriter{newRaftBatch(db, ctx)}
+	}
+	return &directCypherWriter{w: db.Writer(ctx), db: db, gone: map[NodeID]bool{}, goneEdges: map[EdgeID]bool{}}
+}
+
+type raftCypherWriter struct{ b *raftBatch }
+
+func (w raftCypherWriter) addNode(labels []string, props Props) (*Node, error) {
+	return w.b.addNode(labels, props)
+}
+func (w raftCypherWriter) addEdge(from, to NodeID, label string, props Props) (*Edge, error) {
+	return w.b.addEdge(from, to, label, props)
+}
+func (w raftCypherWriter) updateNode(id NodeID, props Props) error {
+	return w.b.updateNode(id, props, true)
+}
+func (w raftCypherWriter) deleteNode(id NodeID) error { return w.b.deleteNode(id) }
+func (w raftCypherWriter) deleteEdge(id EdgeID) error { return w.b.deleteEdge(id) }
+func (w raftCypherWriter) commit() error {
+	_, err := w.b.commit()
+	return err
+}
+
+type directCypherWriter struct {
+	w         Writer
+	db        *DB
+	gone      map[NodeID]bool
+	goneEdges map[EdgeID]bool
+}
+
+func (d *directCypherWriter) addNode(labels []string, props Props) (*Node, error) {
+	var id NodeID
+	var err error
+	if len(labels) > 0 {
+		id, err = d.w.AddNodeWithLabels(labels, props)
+	} else {
+		id, err = d.w.AddNode(props)
+	}
+	if err != nil {
+		return nil, err
+	}
+	n, err := d.db.getNode(id)
+	if err != nil {
+		return nil, err
+	}
+	return cloneNode(n), nil
+}
+
+func (d *directCypherWriter) addEdge(from, to NodeID, label string, props Props) (*Edge, error) {
+	id, err := d.w.AddEdge(from, to, label, props)
+	if err != nil {
+		return nil, err
+	}
+	return &Edge{ID: id, From: from, To: to, Label: label, Props: props}, nil
+}
+
+func (d *directCypherWriter) updateNode(id NodeID, props Props) error {
+	return d.w.UpdateNode(id, props)
+}
+
+func (d *directCypherWriter) deleteNode(id NodeID) error {
+	if d.gone[id] {
+		return nil
+	}
+	// DeleteNode removes the node's edges too; remember them so a later
+	// DELETE of one of those edges in the same query is a no-op.
+	edges, _ := d.db.getEdgesForNode(id, Both)
+	if err := d.w.DeleteNode(id); err != nil {
+		return err
+	}
+	d.gone[id] = true
+	for _, e := range edges {
+		d.goneEdges[e.ID] = true
+	}
+	return nil
+}
+
+func (d *directCypherWriter) deleteEdge(id EdgeID) error {
+	if d.goneEdges[id] {
+		return nil
+	}
+	if err := d.w.DeleteEdge(id); err != nil {
+		return fmt.Errorf("delete edge %d: %w", id, err)
+	}
+	d.goneEdges[id] = true
+	return nil
+}
+
+func (d *directCypherWriter) commit() error { return nil }

@@ -7,6 +7,7 @@ import (
 	"io"
 	"log/slog"
 	"net"
+	"net/http"
 	"os"
 	"path/filepath"
 	"sync"
@@ -15,6 +16,7 @@ import (
 	"time"
 
 	graphdb "github.com/mstrYoda/goraphdb"
+	"github.com/mstrYoda/goraphdb/server"
 )
 
 // raftTestCluster runs N nodes in Raft replication mode in-process.
@@ -25,6 +27,10 @@ type raftTestCluster struct {
 	dbs   []*graphdb.DB
 	cms   []*ClusterManager
 	fsync bool
+
+	// Optional HTTP API per node (newRaftTestClusterHTTP).
+	httpAddrs []string
+	srvs      []*http.Server
 }
 
 func freeAddr(t *testing.T) string {
@@ -42,11 +48,26 @@ func newRaftTestCluster(t *testing.T, n int) *raftTestCluster {
 }
 
 func newRaftTestClusterSync(t *testing.T, n int, fsync bool) *raftTestCluster {
+	return newRaftCluster(t, n, fsync, false)
+}
+
+// newRaftTestClusterHTTP also serves each node's HTTP API (server package).
+func newRaftTestClusterHTTP(t *testing.T, n int) *raftTestCluster {
+	return newRaftCluster(t, n, false, true)
+}
+
+func newRaftCluster(t *testing.T, n int, fsync, withHTTP bool) *raftTestCluster {
 	c := &raftTestCluster{t: t, dbs: make([]*graphdb.DB, n), cms: make([]*ClusterManager, n), fsync: fsync}
 	base := t.TempDir()
 	for i := 0; i < n; i++ {
 		c.dirs = append(c.dirs, filepath.Join(base, fmt.Sprintf("node%d", i+1)))
 		c.addrs = append(c.addrs, freeAddr(t))
+		if withHTTP {
+			c.httpAddrs = append(c.httpAddrs, freeAddr(t))
+		}
+	}
+	if withHTTP {
+		c.srvs = make([]*http.Server, n)
 	}
 	for i := 0; i < n; i++ {
 		c.start(i)
@@ -68,10 +89,11 @@ func (c *raftTestCluster) start(i int) {
 	var peers []ClusterPeer
 	for j := range c.addrs {
 		if j != i {
-			peers = append(peers, ClusterPeer{ID: fmt.Sprintf("node%d", j+1), RaftAddr: c.addrs[j]})
+			peers = append(peers, ClusterPeer{ID: fmt.Sprintf("node%d", j+1), RaftAddr: c.addrs[j], HTTPAddr: c.httpURL(j)})
 		}
 	}
 	cm, err := StartCluster(db, ClusterConfig{
+		HTTPAddr:     c.httpURL(i),
 		NodeID:       fmt.Sprintf("node%d", i+1),
 		RaftBindAddr: c.addrs[i],
 		RaftDataDir:  filepath.Join(c.dirs[i], "raft"),
@@ -85,9 +107,32 @@ func (c *raftTestCluster) start(i int) {
 		c.t.Fatal(err)
 	}
 	c.dbs[i], c.cms[i] = db, cm
+	if c.srvs != nil {
+		srv := server.New(db, "")
+		srv.SetRouter(cm.Router())
+		srv.SetCluster(cm)
+		l, err := net.Listen("tcp", c.httpAddrs[i])
+		if err != nil {
+			c.t.Fatal(err)
+		}
+		hs := &http.Server{Handler: srv}
+		go hs.Serve(l)
+		c.srvs[i] = hs
+	}
+}
+
+func (c *raftTestCluster) httpURL(i int) string {
+	if c.httpAddrs == nil {
+		return ""
+	}
+	return "http://" + c.httpAddrs[i]
 }
 
 func (c *raftTestCluster) stop(i int) {
+	if c.srvs != nil && c.srvs[i] != nil {
+		c.srvs[i].Close()
+		c.srvs[i] = nil
+	}
 	if c.cms[i] != nil {
 		c.cms[i].Close()
 		c.cms[i] = nil
@@ -264,6 +309,11 @@ func TestRaftCluster_AckedWritesSurviveLeaderLoss(t *testing.T) {
 	wg.Wait()
 
 	newLeader := c.dbs[nl]
+	// A linearizable read point on the new leader must cover every write
+	// acknowledged by the old one.
+	if err := c.cms[nl].ReadBarrier(context.Background()); err != nil {
+		t.Fatalf("read barrier on new leader: %v", err)
+	}
 	missing, total := 0, 0
 	acked.Range(func(k, v any) bool {
 		total++

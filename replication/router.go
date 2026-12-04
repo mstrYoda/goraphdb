@@ -9,6 +9,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -202,6 +203,7 @@ type writeOpRequest struct {
 type writeOpResponse struct {
 	ID    uint64   `json:"id,omitempty"`
 	IDs   []uint64 `json:"ids,omitempty"`
+	Index uint64   `json:"index,omitempty"` // Raft index of the write
 	Error string   `json:"error,omitempty"`
 }
 
@@ -231,7 +233,13 @@ func (w RouterWriter) forward(req writeOpRequest) (*writeOpResponse, error) {
 		req.Durability = d
 	}
 	body, _ := json.Marshal(req)
-	return w.r.postJSON(addr+"/api/write", body)
+	resp, err := w.r.postJSON(addr+"/api/write", body)
+	if err == nil && resp.Index > 0 {
+		if wi := graphdb.WriteIndexFrom(w.ctx); wi != nil {
+			wi.Observe(resp.Index)
+		}
+	}
+	return resp, err
 }
 
 func durabilityName(ctx context.Context) string {
@@ -414,6 +422,11 @@ func (r *Router) forwardCypherQuery(ctx context.Context, req CypherQueryRequest)
 	}
 	httpReq.Header.Set("Content-Type", "application/json")
 	httpReq.Header.Set("X-Forwarded-By", "graphdb-router")
+	if d := durabilityName(ctx); d != "" {
+		httpReq.Header.Set("X-Graphdb-Write-Durability", d)
+	}
+	// The leader executes it; it must not bounce the query back.
+	httpReq.Header.Set("X-Graphdb-Read-Consistency", "stale")
 
 	resp, err := r.httpClient.Do(httpReq)
 	if err != nil {
@@ -433,6 +446,13 @@ func (r *Router) forwardCypherQuery(ctx context.Context, req CypherQueryRequest)
 
 	if cypherResp.Error != "" {
 		return nil, fmt.Errorf("router: leader error: %s", cypherResp.Error)
+	}
+	if v := resp.Header.Get("X-Graphdb-Index"); v != "" {
+		if idx, err := strconv.ParseUint(v, 10, 64); err == nil {
+			if wi := graphdb.WriteIndexFrom(ctx); wi != nil {
+				wi.Observe(idx)
+			}
+		}
 	}
 
 	return &graphdb.CypherResult{

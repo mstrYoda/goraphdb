@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/hashicorp/raft"
@@ -30,15 +32,49 @@ const (
 type dataFSM struct {
 	db  *graphdb.DB
 	log *slog.Logger
+
+	// seen is the highest log index handed to this FSM (commands and
+	// configuration entries; Raft never passes no-op or barrier entries).
+	// Reads wait on it: raft.AppliedIndex only says an entry was dispatched,
+	// not that the FSM finished applying it.
+	seen     atomic.Uint64
+	notifyMu sync.Mutex
+	notify   chan struct{} // closed and replaced whenever seen advances
 }
 
 var _ raft.BatchingFSM = (*dataFSM)(nil)
+
+func newDataFSM(db *graphdb.DB, log *slog.Logger) *dataFSM {
+	return &dataFSM{db: db, log: log, notify: make(chan struct{})}
+}
+
+// advance records that every entry up to index has been applied.
+func (f *dataFSM) advance(index uint64) {
+	if index <= f.seen.Load() {
+		return
+	}
+	f.seen.Store(index)
+	f.notifyMu.Lock()
+	close(f.notify)
+	f.notify = make(chan struct{})
+	f.notifyMu.Unlock()
+}
+
+// changed returns a channel closed the next time seen advances.
+func (f *dataFSM) changed() <-chan struct{} {
+	f.notifyMu.Lock()
+	defer f.notifyMu.Unlock()
+	return f.notify
+}
 
 func (f *dataFSM) Apply(l *raft.Log) interface{} {
 	return f.ApplyBatch([]*raft.Log{l})[0]
 }
 
 func (f *dataFSM) ApplyBatch(logs []*raft.Log) []interface{} {
+	if len(logs) > 0 {
+		defer f.advance(logs[len(logs)-1].Index)
+	}
 	out := make([]interface{}, len(logs))
 	entries := make([]graphdb.RaftEntry, 0, len(logs))
 	pos := make([]int, 0, len(logs))

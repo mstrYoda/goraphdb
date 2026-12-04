@@ -12,6 +12,10 @@ type clientConfig struct {
 	headers    http.Header
 	userAgent  string
 
+	// Raft replication mode options ("" = server default).
+	readConsistency string
+	writeDurability string
+
 	// Retry policy.
 	maxRetries    int
 	retryBackoff  time.Duration
@@ -107,4 +111,37 @@ func WithRetryStatuses(statuses ...int) Option {
 	return func(cfg *clientConfig) {
 		cfg.retryStatuses = statuses
 	}
+}
+
+// Read consistency modes for WithReadConsistency (Raft replication mode).
+const (
+	// ReadLeader: linearizable reads, served by the leader (followers proxy
+	// the request). Server default.
+	ReadLeader = "leader"
+	// ReadYourWrites: any node serves the read after it has applied every
+	// write this client made (the client tracks the returned indexes).
+	ReadYourWrites = "read-your-writes"
+	// ReadStale: any node serves the read immediately.
+	ReadStale = "stale"
+)
+
+// Write durability modes for WithWriteDurability (Raft replication mode).
+const (
+	// DurabilityMajority acknowledges a write once a majority stored it.
+	DurabilityMajority = "majority"
+	// DurabilityAsync acknowledges a write once the leader accepted it; it
+	// can be lost if the leader fails right after.
+	DurabilityAsync = "async"
+)
+
+// WithReadConsistency sets the read consistency for every request of the
+// client (X-Graphdb-Read-Consistency).
+func WithReadConsistency(mode string) Option {
+	return func(cfg *clientConfig) { cfg.readConsistency = mode }
+}
+
+// WithWriteDurability sets the write durability for every request of the
+// client (X-Graphdb-Write-Durability).
+func WithWriteDurability(mode string) Option {
+	return func(cfg *clientConfig) { cfg.writeDurability = mode }
 }
