@@ -52,7 +52,7 @@ func (db *DB) RaftSnapshot() (*RaftSnapshot, error) {
 	// Held until Release: compaction or a restore must not swap the file
 	// under the open read transaction.
 	s.swapMu.RLock()
-	tx, err := s.db.Begin(false)
+	tx, err := s.bdb().Begin(false)
 	if err != nil {
 		s.swapMu.RUnlock()
 		return nil, err
@@ -98,8 +98,8 @@ func ReadRaftSnapshotHeader(r io.Reader) (uint64, error) {
 
 // RestoreRaftSnapshot replaces the whole database with a snapshot stream
 // and reloads all derived in-memory state (counters, index and constraint
-// registries, applied index, caches). Reads running during the swap may
-// fail and should be retried.
+// registries, applied index, caches). Reads running during the swap wait
+// for it and then read the new file (see shard.view).
 func (db *DB) RestoreRaftSnapshot(r io.Reader) error {
 	if len(db.shards) != 1 {
 		return fmt.Errorf("graphdb: Raft snapshots require ShardCount = 1")
@@ -127,7 +127,7 @@ func (db *DB) RestoreRaftSnapshot(r io.Reader) error {
 	db.raftFSM.mu.Lock()
 	defer db.raftFSM.mu.Unlock()
 	s.swapMu.Lock()
-	if err := s.db.Close(); err != nil {
+	if err := s.bdb().Close(); err != nil {
 		s.swapMu.Unlock()
 		os.Remove(tmp)
 		return fmt.Errorf("graphdb: restore: close: %w", err)
@@ -136,7 +136,7 @@ func (db *DB) RestoreRaftSnapshot(r io.Reader) error {
 		// Keep serving the old file.
 		if old, oerr := bolt.Open(s.path, 0600, s.boltOpts); oerr == nil {
 			tuneBolt(old, s.boltOpts.NoSync)
-			s.db = old
+			s.handle.Store(old)
 		}
 		s.swapMu.Unlock()
 		return fmt.Errorf("graphdb: restore: rename: %w", err)
@@ -148,12 +148,12 @@ func (db *DB) RestoreRaftSnapshot(r io.Reader) error {
 		db.raftFatal(fmt.Errorf("reopen after restore: %w", err))
 	}
 	tuneBolt(nb, s.boltOpts.NoSync)
-	s.db = nb
+	s.handle.Store(nb)
 	if err := s.initBuckets(); err != nil {
 		s.swapMu.Unlock()
 		db.raftFatal(err)
 	}
-	err = s.db.View(func(tx *bolt.Tx) error {
+	err = s.view(func(tx *bolt.Tx) error {
 		s.nodeCount.Store(uint64(tx.Bucket(bucketNodes).Stats().KeyN))
 		s.edgeCount.Store(uint64(tx.Bucket(bucketEdges).Stats().KeyN))
 		if k, _ := tx.Bucket(bucketNodes).Cursor().Last(); k != nil {
@@ -195,7 +195,7 @@ func (db *DB) refillBloom() {
 		return
 	}
 	for _, s := range db.shards {
-		_ = s.db.View(func(tx *bolt.Tx) error {
+		_ = s.view(func(tx *bolt.Tx) error {
 			return tx.Bucket(bucketAdjOut).ForEach(func(k, v []byte) error {
 				if len(k) >= 16 && len(v) >= 8 {
 					db.edgeBloom.Add(NodeID(binary.BigEndian.Uint64(k[:8])), NodeID(binary.BigEndian.Uint64(v[:8])))

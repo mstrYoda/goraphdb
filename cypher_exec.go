@@ -842,7 +842,7 @@ func (db *DB) execSingleHopByEdgeType(ctx context.Context, q *CypherQuery, aPat 
 			break
 		}
 
-		err := s.db.View(func(tx *bolt.Tx) error {
+		err := s.view(func(tx *bolt.Tx) error {
 			idxBucket := tx.Bucket(bucketIdxEdgeTyp)
 			edgeBucket := tx.Bucket(bucketEdges)
 			nodeBucket := tx.Bucket(bucketNodes)

@@ -37,11 +37,11 @@ var (
 	bucketUniqueMeta   = []byte("unique_meta")    // unique constraint metadata
 
 	// Meta keys
-	metaNextNodeID  = []byte("next_node_id")
-	metaNextEdgeID  = []byte("next_edge_id")
-	metaNodeCount   = []byte("node_count")
-	metaEdgeCount   = []byte("edge_count")
-	metaAppliedLSN  = []byte("applied_lsn") // last applied WAL LSN (follower replication watermark)
+	metaNextNodeID = []byte("next_node_id")
+	metaNextEdgeID = []byte("next_edge_id")
+	metaNodeCount  = []byte("node_count")
+	metaEdgeCount  = []byte("edge_count")
+	metaAppliedLSN = []byte("applied_lsn") // last applied WAL LSN (follower replication watermark)
 )
 
 // allBuckets is the list of all buckets to create on initialization.
@@ -70,8 +70,10 @@ const shardSyncInterval = 200 * time.Millisecond
 
 // shard represents a single bbolt database file (a partition of the graph).
 type shard struct {
-	db   *bolt.DB
-	path string
+	// handle is the open bbolt file. Compaction and snapshot restore
+	// replace it; read through view() or beginRead(), write through writeUpdate.
+	handle atomic.Pointer[bolt.DB]
+	path   string
 
 	// Atomic counters cached in memory for fast ID generation.
 	nextNodeID atomic.Uint64
@@ -142,12 +144,12 @@ func openShard(path string, opts Options) (*shard, error) {
 	}
 
 	s := &shard{
-		db:           db,
 		path:         path,
 		writeSem:     make(chan struct{}, queueSize),
 		writeTimeout: opts.WriteTimeout,
 		boltOpts:     boltOpts,
 	}
+	s.handle.Store(db)
 
 	// Initialize buckets and load counters.
 	if !opts.ReadOnly {
@@ -173,9 +175,52 @@ func openShard(path string, opts Options) (*shard, error) {
 	return s, nil
 }
 
+// bdb returns the current bbolt handle. Writers hold swapMu (read side)
+// while they use it, so it cannot be replaced under them.
+func (s *shard) bdb() *bolt.DB { return s.handle.Load() }
+
+// view runs a read transaction on the current file.
+//
+// Reads take no lock in the common case. Compaction and snapshot restore
+// swap the file under swapMu (write side): bbolt's Close waits for read
+// transactions still open on the old file, and a read that starts after the
+// close fails with ErrDatabaseNotOpen before running fn. Such a read waits
+// for the swap to finish and runs again on the new file. If the handle did
+// not change, the database itself was closed and the error is returned.
+func (s *shard) view(fn func(tx *bolt.Tx) error) error {
+	for {
+		h := s.bdb()
+		err := h.View(fn)
+		if !errors.Is(err, bolt.ErrDatabaseNotOpen) || !s.waitSwap(h) {
+			return err
+		}
+	}
+}
+
+// beginRead opens a long-lived read transaction (iterators, snapshots) with
+// the same swap handling as view.
+func (s *shard) beginRead() (*bolt.Tx, error) {
+	for {
+		h := s.bdb()
+		tx, err := h.Begin(false)
+		if !errors.Is(err, bolt.ErrDatabaseNotOpen) || !s.waitSwap(h) {
+			return tx, err
+		}
+	}
+}
+
+// waitSwap waits for an in-progress file swap and reports whether the
+// handle changed from old (true: retry on the new file).
+func (s *shard) waitSwap(old *bolt.DB) bool {
+	s.swapMu.RLock()
+	h := s.bdb()
+	s.swapMu.RUnlock()
+	return h != old
+}
+
 // initBuckets creates all required buckets if they don't exist.
 func (s *shard) initBuckets() error {
-	return s.db.Update(func(tx *bolt.Tx) error {
+	return s.bdb().Update(func(tx *bolt.Tx) error {
 		for _, name := range allBuckets {
 			if _, err := tx.CreateBucketIfNotExists(name); err != nil {
 				return fmt.Errorf("graphdb: failed to create bucket %s: %w", name, err)
@@ -200,7 +245,7 @@ func (s *shard) initBuckets() error {
 // without calling Close), we recover them from the actual data in the
 // nodes/edges buckets so that IDs don't collide and counts are accurate.
 func (s *shard) loadCounters() error {
-	return s.db.View(func(tx *bolt.Tx) error {
+	return s.view(func(tx *bolt.Tx) error {
 		meta := tx.Bucket(bucketMeta)
 		if meta == nil {
 			return nil
@@ -325,9 +370,9 @@ func (s *shard) writeUpdate(ctx context.Context, fn func(tx *bolt.Tx) error) err
 	s.swapMu.RLock()
 	defer s.swapMu.RUnlock()
 	if s.serialWrites {
-		return s.db.Update(fn)
+		return s.bdb().Update(fn)
 	}
-	return s.db.Batch(fn)
+	return s.bdb().Batch(fn)
 }
 
 // writeUpdateSingle is like writeUpdate but uses a dedicated bbolt
@@ -340,7 +385,7 @@ func (s *shard) writeUpdateSingle(ctx context.Context, fn func(tx *bolt.Tx) erro
 	defer s.releaseWrite()
 	s.swapMu.RLock()
 	defer s.swapMu.RUnlock()
-	return s.db.Update(fn)
+	return s.bdb().Update(fn)
 }
 
 // raiseToAtLeast monotonically raises a to v (never lowers it).
@@ -437,7 +482,7 @@ func (s *shard) backgroundSync() {
 func (s *shard) syncFile() {
 	s.swapMu.RLock()
 	defer s.swapMu.RUnlock()
-	_ = s.db.Sync()
+	_ = s.bdb().Sync()
 }
 
 // close closes the bbolt database.
@@ -450,14 +495,14 @@ func (s *shard) close() error {
 	}
 
 	// Persist final counter state.
-	if !s.db.IsReadOnly() {
-		_ = s.db.Update(func(tx *bolt.Tx) error {
+	if !s.bdb().IsReadOnly() {
+		_ = s.bdb().Update(func(tx *bolt.Tx) error {
 			return s.persistCounters(tx)
 		})
 		// Sync the counter update to disk (background sync is already stopped).
-		_ = s.db.Sync()
+		_ = s.bdb().Sync()
 	}
-	return s.db.Close()
+	return s.bdb().Close()
 }
 
 // fileSize returns the size of the database file in bytes.
@@ -471,7 +516,7 @@ func (s *shard) fileSize() (int64, error) {
 
 // forEachInBucket iterates over all key-value pairs in a bucket using a read transaction.
 func (s *shard) forEachInBucket(bucketName []byte, fn func(k, v []byte) error) error {
-	return s.db.View(func(tx *bolt.Tx) error {
+	return s.view(func(tx *bolt.Tx) error {
 		b := tx.Bucket(bucketName)
 		if b == nil {
 			return nil
@@ -482,7 +527,7 @@ func (s *shard) forEachInBucket(bucketName []byte, fn func(k, v []byte) error) e
 
 // forEachWithPrefix iterates over keys with a given prefix in a bucket.
 func (s *shard) forEachWithPrefix(bucketName, prefix []byte, fn func(k, v []byte) error) error {
-	return s.db.View(func(tx *bolt.Tx) error {
+	return s.view(func(tx *bolt.Tx) error {
 		b := tx.Bucket(bucketName)
 		if b == nil {
 			return nil

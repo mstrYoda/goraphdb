@@ -113,7 +113,7 @@ func (db *DB) CreateUniqueConstraint(label, property string) error {
 	seen := make(map[string]NodeID)
 
 	for _, s := range db.shards {
-		err := s.db.View(func(tx *bolt.Tx) error {
+		err := s.view(func(tx *bolt.Tx) error {
 			lblBucket := tx.Bucket(bucketIdxNodeLabel)
 			nodesBucket := tx.Bucket(bucketNodes)
 
@@ -440,7 +440,7 @@ func (db *DB) lookupUniqueIndex(label, property, valueStr string) (NodeID, bool)
 	for _, s := range db.shards {
 		var found bool
 		var id NodeID
-		_ = s.db.View(func(tx *bolt.Tx) error {
+		_ = s.view(func(tx *bolt.Tx) error {
 			b := tx.Bucket(bucketIdxUnique)
 			if b == nil {
 				return nil
@@ -486,7 +486,7 @@ func (db *DB) FindByUniqueConstraint(label, property string, value any) (*Node, 
 // Called during Open() to restore the in-memory constraint registry.
 func (db *DB) discoverUniqueConstraints() {
 	s := db.primaryShard()
-	_ = s.db.View(func(tx *bolt.Tx) error {
+	_ = s.view(func(tx *bolt.Tx) error {
 		meta := tx.Bucket(bucketUniqueMeta)
 		if meta == nil {
 			return nil

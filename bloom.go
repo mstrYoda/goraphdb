@@ -181,7 +181,7 @@ func (db *DB) initBloomFilter() {
 
 	// Populate from adj_out bucket (one entry per edge).
 	for _, s := range db.shards {
-		_ = s.db.View(func(tx *bolt.Tx) error {
+		_ = s.view(func(tx *bolt.Tx) error {
 			b := tx.Bucket(bucketAdjOut)
 			if b == nil {
 				return nil

@@ -41,7 +41,7 @@ func (db *DB) VerifyIntegrity() (*IntegrityReport, error) {
 	report := &IntegrityReport{}
 
 	for idx, s := range db.shards {
-		err := s.db.View(func(tx *bolt.Tx) error {
+		err := s.view(func(tx *bolt.Tx) error {
 			// Verify nodes.
 			nodesBucket := tx.Bucket(bucketNodes)
 			if nodesBucket != nil {

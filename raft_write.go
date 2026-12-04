@@ -427,7 +427,7 @@ func (db *DB) SetRaftPeer(ctx context.Context, id, httpAddr string) error {
 // RaftPeers returns the member HTTP addresses recorded with SetRaftPeer.
 func (db *DB) RaftPeers() map[string]string {
 	out := map[string]string{}
-	_ = db.shards[0].db.View(func(tx *bolt.Tx) error {
+	_ = db.shards[0].view(func(tx *bolt.Tx) error {
 		c := tx.Bucket(bucketMeta).Cursor()
 		p := []byte(metaRaftPeerPrefix)
 		for k, v := c.Seek(p); k != nil && bytes.HasPrefix(k, p); k, v = c.Next() {

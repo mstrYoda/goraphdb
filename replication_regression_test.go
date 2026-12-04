@@ -643,14 +643,14 @@ func TestRegression_CompactionDoesNotLoseConcurrentWrites(t *testing.T) {
 
 func TestRegression_CompactionKeepsBoltOptions(t *testing.T) {
 	db := regOpen(t, "", false, 1)
-	if !db.shards[0].db.NoSync {
+	if !db.shards[0].bdb().NoSync {
 		t.Skip("default options are not NoSync")
 	}
 	db.AddNode(Props{})
 	if _, err := db.Compact(); err != nil {
 		t.Fatal(err)
 	}
-	if !db.shards[0].db.NoSync {
+	if !db.shards[0].bdb().NoSync {
 		t.Fatal("compaction reopened the shard without NoSync (every commit now fsyncs)")
 	}
 }

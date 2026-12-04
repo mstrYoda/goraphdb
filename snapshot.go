@@ -59,7 +59,7 @@ func (db *DB) Snapshot() (*Snapshot, error) {
 
 	// Open a read transaction on each shard. If any fails, roll back all.
 	for i, s := range db.shards {
-		tx, err := s.db.Begin(false) // false = read-only
+		tx, err := s.beginRead()
 		if err != nil {
 			// Roll back any already-opened transactions.
 			for j := 0; j < i; j++ {

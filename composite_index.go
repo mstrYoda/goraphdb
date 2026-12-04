@@ -123,7 +123,7 @@ func (db *DB) findByCompositeIndexFast(def compositeIndexDef, filters map[string
 
 	var nodes []*Node
 	for _, s := range db.shards {
-		err := s.db.View(func(tx *bolt.Tx) error {
+		err := s.view(func(tx *bolt.Tx) error {
 			idxBucket := tx.Bucket(bucketIdxComposite)
 			nodesBucket := tx.Bucket(bucketNodes)
 
@@ -159,7 +159,7 @@ func (db *DB) findByCompositeIndexFast(def compositeIndexDef, filters map[string
 func (db *DB) findByCompositeIndexScan(filters map[string]any) ([]*Node, error) {
 	var nodes []*Node
 	for _, s := range db.shards {
-		err := s.db.View(func(tx *bolt.Tx) error {
+		err := s.view(func(tx *bolt.Tx) error {
 			nodesBucket := tx.Bucket(bucketNodes)
 			return nodesBucket.ForEach(func(k, v []byte) error {
 				props, err := decodeProps(v)
@@ -384,7 +384,7 @@ func (db *DB) discoverCompositeIndexes() {
 	seen := make(map[string]bool)
 
 	for _, s := range db.shards {
-		_ = s.db.View(func(tx *bolt.Tx) error {
+		_ = s.view(func(tx *bolt.Tx) error {
 			b := tx.Bucket(bucketIdxComposite)
 			if b == nil {
 				return nil

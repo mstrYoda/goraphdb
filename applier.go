@@ -55,7 +55,7 @@ const appliedLSNPersistInterval = 256
 
 // Applier replays WAL entries on a follower's local database.
 type Applier struct {
-	db *DB
+	db         *DB
 	appliedLSN atomic.Uint64 // last successfully applied LSN
 
 	// persistMu guards lastPersisted and serializes meta-bucket writes so
@@ -112,7 +112,7 @@ func (a *Applier) loadAppliedLSN() {
 func (a *Applier) loadAppliedLSNLocked() {
 	var lsn uint64
 	key := appliedLSNKey(a.source)
-	_ = a.db.primaryShard().db.View(func(tx *bolt.Tx) error {
+	_ = a.db.primaryShard().view(func(tx *bolt.Tx) error {
 		if v := tx.Bucket(bucketMeta).Get(key); v != nil {
 			lsn = decodeUint64(v)
 		}
@@ -986,7 +986,7 @@ func (a *Applier) applyCreateUniqueConstraint(payload []byte) error {
 	// Build unique index from existing data.
 	seen := make(map[string]NodeID)
 	for _, s := range a.db.shards {
-		err := s.db.View(func(tx *bolt.Tx) error {
+		err := s.view(func(tx *bolt.Tx) error {
 			lblBucket := tx.Bucket(bucketIdxNodeLabel)
 			nodesBucket := tx.Bucket(bucketNodes)
 			prefix := encodeLabelIndexPrefix(p.Label)

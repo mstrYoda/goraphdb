@@ -39,7 +39,7 @@ func (db *DB) ListNodes(afterID NodeID, limit int) (*NodePage, error) {
 		if len(page.Nodes) >= limit+1 {
 			break
 		}
-		err := s.db.View(func(tx *bolt.Tx) error {
+		err := s.view(func(tx *bolt.Tx) error {
 			b := tx.Bucket(bucketNodes)
 			c := b.Cursor()
 
@@ -99,7 +99,7 @@ func (db *DB) ListEdges(afterID EdgeID, limit int) (*EdgePage, error) {
 		if len(page.Edges) >= limit+1 {
 			break
 		}
-		err := s.db.View(func(tx *bolt.Tx) error {
+		err := s.view(func(tx *bolt.Tx) error {
 			b := tx.Bucket(bucketEdges)
 			c := b.Cursor()
 
@@ -158,7 +158,7 @@ func (db *DB) ListNodesByLabel(label string, afterID NodeID, limit int) (*NodePa
 		if len(page.Nodes) >= limit+1 {
 			break
 		}
-		err := s.db.View(func(tx *bolt.Tx) error {
+		err := s.view(func(tx *bolt.Tx) error {
 			idxBucket := tx.Bucket(bucketIdxNodeLabel)
 			nodesBucket := tx.Bucket(bucketNodes)
 			c := idxBucket.Cursor()

@@ -55,7 +55,7 @@ func (s *shard) compact() (int64, error) {
 		return 0, fmt.Errorf("graphdb: compact: failed to create temp file: %w", err)
 	}
 
-	err = s.db.View(func(tx *bolt.Tx) error {
+	err = s.view(func(tx *bolt.Tx) error {
 		_, writeErr := tx.WriteTo(tmpFile)
 		return writeErr
 	})
@@ -67,7 +67,7 @@ func (s *shard) compact() (int64, error) {
 
 	// Step 2: Close the current database handle.
 	// After this point the shard is temporarily unavailable.
-	if closeErr := s.db.Close(); closeErr != nil {
+	if closeErr := s.bdb().Close(); closeErr != nil {
 		os.Remove(tmpPath)
 		return 0, fmt.Errorf("graphdb: compact: failed to close db: %w", closeErr)
 	}
@@ -79,7 +79,7 @@ func (s *shard) compact() (int64, error) {
 		// Try to reopen the original to avoid leaving the shard dead.
 		if reopened, err := bolt.Open(s.path, 0600, s.boltOpts); err == nil {
 			tuneBolt(reopened, s.boltOpts.NoSync)
-			s.db = reopened
+			s.handle.Store(reopened)
 		}
 		return 0, fmt.Errorf("graphdb: compact: failed to rename: %w", renameErr)
 	}
@@ -90,7 +90,7 @@ func (s *shard) compact() (int64, error) {
 		return 0, fmt.Errorf("graphdb: compact: failed to reopen: %w", openErr)
 	}
 	tuneBolt(newDB, s.boltOpts.NoSync)
-	s.db = newDB
+	s.handle.Store(newDB)
 
 	// Step 5: Reload counters from the fresh database.
 	// The persisted meta counters are only refreshed on Close/Tx commit, so

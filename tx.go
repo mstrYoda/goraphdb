@@ -43,6 +43,11 @@ type Tx struct {
 	// bloom filter maintenance (same as the non-transactional API).
 	touchedNodes []NodeID
 	addedEdges   [][2]NodeID
+	// counts holds each shard's node/edge count change. It is applied to the
+	// shard counters only when that shard's transaction commits, so a
+	// rolled-back transaction leaves the counts (and their persisted copy)
+	// untouched.
+	counts map[int]*[2]int64
 
 	// Locks held while the Tx has open bbolt write transactions.
 	// holdsOrder: the DB commit-ordering lock (WAL enabled only). It is
@@ -77,6 +82,28 @@ func (t *Tx) releaseLocks() {
 type txWALOp struct {
 	op      OpType
 	payload any
+}
+
+func (t *Tx) count(shardIdx int, nodes, edges int64) {
+	if t.counts == nil {
+		t.counts = make(map[int]*[2]int64)
+	}
+	c := t.counts[shardIdx]
+	if c == nil {
+		c = new([2]int64)
+		t.counts[shardIdx] = c
+	}
+	c[0] += nodes
+	c[1] += edges
+}
+
+// applyCounts adds (sign 1) or removes (sign -1) a shard's count change.
+func (t *Tx) applyCounts(shardIdx int, sign int64) {
+	if c := t.counts[shardIdx]; c != nil {
+		s := t.db.shards[shardIdx]
+		s.nodeCount.Add(uint64(sign * c[0]))
+		s.edgeCount.Add(uint64(sign * c[1]))
+	}
 }
 
 func (t *Tx) record(op OpType, payload any, nodes ...NodeID) {
@@ -129,8 +156,8 @@ func (t *Tx) shardTx(shardIdx int) (*bolt.Tx, error) {
 	}
 
 	s := t.db.shards[shardIdx]
-	s.swapMu.RLock() // compaction must not swap the file under an open write tx
-	btx, err := s.db.Begin(true) // writable
+	s.swapMu.RLock()                // compaction must not swap the file under an open write tx
+	btx, err := s.bdb().Begin(true) // writable
 	if err != nil {
 		s.swapMu.RUnlock()
 		return nil, fmt.Errorf("graphdb: failed to begin shard tx %d: %w", shardIdx, err)
@@ -178,10 +205,14 @@ func (t *Tx) Commit() error {
 	committed := 0
 	for idx, btx := range t.shardTxs {
 		s := t.db.shards[idx]
+		// Counted before persisting so the stored counts include this Tx;
+		// undone if the shard's commit fails.
+		t.applyCounts(idx, 1)
 		if err := s.persistCounters(btx); err != nil && firstErr == nil {
 			firstErr = err
 		}
 		if err := btx.Commit(); err != nil {
+			t.applyCounts(idx, -1)
 			if firstErr == nil {
 				firstErr = err
 			}
@@ -304,7 +335,7 @@ func (t *Tx) AddNode(props Props) (NodeID, error) {
 	if err := t.db.indexNodeProps(btx, id, props); err != nil {
 		return 0, err
 	}
-	t.db.shards[shardIdx].nodeCount.Add(1)
+	t.count(shardIdx, 1, 0)
 	t.record(OpAddNode, WALAddNode{ID: id, Props: props}, id)
 	return id, nil
 }
@@ -363,7 +394,7 @@ func (t *Tx) AddNodeWithLabels(labels []string, props Props) (NodeID, error) {
 		}
 	}
 
-	t.db.shards[shardIdx].nodeCount.Add(1)
+	t.count(shardIdx, 1, 0)
 	t.record(OpAddNodeWithLabels, WALAddNodeWithLabels{ID: id, Labels: labels, Props: props}, id)
 	return id, nil
 }
@@ -499,7 +530,7 @@ func (t *Tx) DeleteNode(id NodeID) error {
 	if err := b.Delete(key); err != nil {
 		return err
 	}
-	t.db.shards[shardIdx].nodeCount.Add(^uint64(0))
+	t.count(shardIdx, -1, 0)
 	t.record(OpDeleteNode, WALDeleteNode{ID: id}, id)
 	return nil
 }
@@ -560,7 +591,7 @@ func (t *Tx) AddEdge(from, to NodeID, label string, props Props) (EdgeID, error)
 	); err != nil {
 		return 0, err
 	}
-	t.db.shards[srcIdx].edgeCount.Add(1)
+	t.count(srcIdx, 0, 1)
 
 	// adj_in: may be same or different shard tx.
 	dstTx := srcTx

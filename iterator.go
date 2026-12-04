@@ -259,7 +259,7 @@ func (db *DB) newNodeScanIterator(q *CypherQuery, nodePat NodePattern, varName s
 
 	// Open read transactions for scanning.
 	for i, s := range db.shards {
-		tx, txErr := s.db.Begin(false)
+		tx, txErr := s.beginRead()
 		if txErr != nil {
 			// Clean up already-opened txs.
 			for j := 0; j < i; j++ {

@@ -45,7 +45,7 @@ func DetectShardCount(dir string) (int, error) {
 // RaftMigrated reports whether the database was produced by MigrateToRaft.
 func (db *DB) RaftMigrated() bool {
 	migrated := false
-	_ = db.shards[0].db.View(func(tx *bolt.Tx) error {
+	_ = db.shards[0].view(func(tx *bolt.Tx) error {
 		migrated = tx.Bucket(bucketMeta).Get(metaRaftMigrated) != nil
 		return nil
 	})
@@ -149,7 +149,7 @@ func MigrateToRaft(srcDir string, srcOpts Options, dstDir string) (MigrationStat
 	if got := dst.EdgeCount(); got != st.Edges {
 		return st, fmt.Errorf("graphdb: migrate: copied %d edges but destination has %d", st.Edges, got)
 	}
-	if err := dst.shards[0].db.Sync(); err != nil {
+	if err := dst.shards[0].bdb().Sync(); err != nil {
 		return st, err
 	}
 	return st, nil
@@ -162,7 +162,7 @@ func copyBucket(s *shard, bucket []byte, dst *DB, fn func(f *fsmApply, tx *bolt.
 	var after []byte
 	for {
 		done := true
-		err := s.db.View(func(stx *bolt.Tx) error {
+		err := s.view(func(stx *bolt.Tx) error {
 			c := stx.Bucket(bucket).Cursor()
 			k, v := c.First()
 			if after != nil {
@@ -197,7 +197,7 @@ func copyBucket(s *shard, bucket []byte, dst *DB, fn func(f *fsmApply, tx *bolt.
 // without recording a Raft index.
 func (db *DB) importTx(fn func(f *fsmApply) error) error {
 	s := db.shards[0]
-	tx, err := s.db.Begin(true)
+	tx, err := s.bdb().Begin(true)
 	if err != nil {
 		return err
 	}

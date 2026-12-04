@@ -160,7 +160,7 @@ func Open(dir string, opts Options) (*DB, error) {
 // Uses seek-jumping so cost is O(#unique indexed properties), not O(#index entries).
 func (db *DB) discoverIndexes() {
 	for _, s := range db.shards {
-		_ = s.db.View(func(tx *bolt.Tx) error {
+		_ = s.view(func(tx *bolt.Tx) error {
 			b := tx.Bucket(bucketIdxProp)
 			if b == nil {
 				return nil
@@ -191,7 +191,7 @@ func (db *DB) discoverIndexes() {
 func (db *DB) recoverIDCounters() {
 	primary := db.primaryShard()
 	for _, s := range db.shards {
-		_ = s.db.View(func(tx *bolt.Tx) error {
+		_ = s.view(func(tx *bolt.Tx) error {
 			if b := tx.Bucket(bucketNodes); b != nil {
 				if k, _ := b.Cursor().Last(); k != nil {
 					primary.observeNodeID(decodeNodeID(k))

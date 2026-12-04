@@ -80,7 +80,7 @@ func (db *DB) FindByProperty(propName string, value interface{}) ([]*Node, error
 	var nodes []*Node
 
 	for _, s := range db.shards {
-		err := s.db.View(func(tx *bolt.Tx) error {
+		err := s.view(func(tx *bolt.Tx) error {
 			idxBucket := tx.Bucket(bucketIdxProp)
 			nodesBucket := tx.Bucket(bucketNodes)
 

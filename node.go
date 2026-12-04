@@ -204,7 +204,7 @@ func (db *DB) getNode(id NodeID) (*Node, error) {
 	s := db.shardFor(id)
 	var node *Node
 
-	err := s.db.View(func(tx *bolt.Tx) error {
+	err := s.view(func(tx *bolt.Tx) error {
 		b := tx.Bucket(bucketNodes)
 		data := b.Get(encodeNodeID(id))
 		if data == nil {
@@ -467,7 +467,7 @@ func (db *DB) NodeExists(id NodeID) (bool, error) {
 
 	s := db.shardFor(id)
 	exists := false
-	err := s.db.View(func(tx *bolt.Tx) error {
+	err := s.view(func(tx *bolt.Tx) error {
 		b := tx.Bucket(bucketNodes)
 		exists = b.Get(encodeNodeID(id)) != nil
 		return nil
@@ -496,7 +496,7 @@ func (db *DB) ForEachNode(fn func(*Node) error) error {
 // forEachNode is the lock-free internal version.
 func (db *DB) forEachNode(fn func(*Node) error) error {
 	for _, s := range db.shards {
-		err := s.db.View(func(tx *bolt.Tx) error {
+		err := s.view(func(tx *bolt.Tx) error {
 			b := tx.Bucket(bucketNodes)
 			return b.ForEach(func(k, v []byte) error {
 				id := decodeNodeID(k)
@@ -523,7 +523,7 @@ func (db *DB) FindNodes(filter NodeFilter) ([]*Node, error) {
 
 	var results []*Node
 	for _, s := range db.shards {
-		err := s.db.View(func(tx *bolt.Tx) error {
+		err := s.view(func(tx *bolt.Tx) error {
 			b := tx.Bucket(bucketNodes)
 			return b.ForEach(func(k, v []byte) error {
 				id := decodeNodeID(k)

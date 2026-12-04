@@ -350,7 +350,7 @@ func (db *DB) GetEdge(id EdgeID) (*Edge, error) {
 func (db *DB) getEdge(id EdgeID) (*Edge, error) {
 	for _, s := range db.shards {
 		var edge *Edge
-		err := s.db.View(func(tx *bolt.Tx) error {
+		err := s.view(func(tx *bolt.Tx) error {
 			data := tx.Bucket(bucketEdges).Get(encodeEdgeID(id))
 			if data == nil {
 				return nil
@@ -655,7 +655,7 @@ func (db *DB) EdgesByLabel(label string) ([]*Edge, error) {
 	prefix := encodeIndexPrefix(label)
 
 	for _, s := range db.shards {
-		err := s.db.View(func(tx *bolt.Tx) error {
+		err := s.view(func(tx *bolt.Tx) error {
 			idxBucket := tx.Bucket(bucketIdxEdgeTyp)
 			edgeBucket := tx.Bucket(bucketEdges)
 
@@ -689,7 +689,7 @@ func (db *DB) EdgesByLabel(label string) ([]*Edge, error) {
 // verifyNodeExists checks if a node exists.
 func (db *DB) verifyNodeExists(id NodeID) error {
 	s := db.shardFor(id)
-	return s.db.View(func(tx *bolt.Tx) error {
+	return s.view(func(tx *bolt.Tx) error {
 		if tx.Bucket(bucketNodes).Get(encodeNodeID(id)) == nil {
 			return fmt.Errorf("node %d not found", id)
 		}
@@ -715,7 +715,7 @@ func (db *DB) getEdgesForNode(id NodeID, dir Direction) ([]*Edge, error) {
 	// collectLocal reads adjacency entries + edge data from the SAME shard.
 	// Works for adj_out because edge data is co-located with the source node.
 	collectLocal := func(bucketName []byte) error {
-		return s.db.View(func(tx *bolt.Tx) error {
+		return s.view(func(tx *bolt.Tx) error {
 			b := tx.Bucket(bucketName)
 			edgeBucket := tx.Bucket(bucketEdges)
 
@@ -747,7 +747,7 @@ func (db *DB) getEdgesForNode(id NodeID, dir Direction) ([]*Edge, error) {
 		}
 		var entries []adjEntry
 
-		err := s.db.View(func(tx *bolt.Tx) error {
+		err := s.view(func(tx *bolt.Tx) error {
 			b := tx.Bucket(bucketAdjIn)
 			c := b.Cursor()
 			for k, v := c.Seek(prefix); k != nil && bytes.HasPrefix(k, prefix); k, v = c.Next() {
@@ -779,7 +779,7 @@ func (db *DB) getEdgesForNode(id NodeID, dir Direction) ([]*Edge, error) {
 		}
 
 		for _, g := range groups {
-			err := g.shard.db.View(func(tx *bolt.Tx) error {
+			err := g.shard.view(func(tx *bolt.Tx) error {
 				edgeBucket := tx.Bucket(bucketEdges)
 				for _, eid := range g.edgeIDs {
 					data := edgeBucket.Get(encodeEdgeID(eid))

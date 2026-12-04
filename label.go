@@ -262,7 +262,7 @@ func (db *DB) GetLabels(id NodeID) ([]string, error) {
 
 	s := db.shardFor(id)
 	var labels []string
-	err := s.db.View(func(tx *bolt.Tx) error {
+	err := s.view(func(tx *bolt.Tx) error {
 		if tx.Bucket(bucketNodes).Get(encodeNodeID(id)) == nil {
 			return fmt.Errorf("graphdb: node %d not found", id)
 		}
@@ -283,7 +283,7 @@ func (db *DB) FindByLabel(label string) ([]*Node, error) {
 	var nodes []*Node
 
 	for _, s := range db.shards {
-		err := s.db.View(func(tx *bolt.Tx) error {
+		err := s.view(func(tx *bolt.Tx) error {
 			idxBucket := tx.Bucket(bucketIdxNodeLabel)
 			nodeBucket := tx.Bucket(bucketNodes)
 			labelBucket := tx.Bucket(bucketNodeLabels)

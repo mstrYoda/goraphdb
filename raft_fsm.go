@@ -159,7 +159,7 @@ func (db *DB) RaftAppliedIndex() uint64 {
 }
 
 func (db *DB) loadRaftApplied() {
-	_ = db.shards[0].db.View(func(tx *bolt.Tx) error {
+	_ = db.shards[0].view(func(tx *bolt.Tx) error {
 		if v := tx.Bucket(bucketMeta).Get(metaRaftApplied); v != nil {
 			db.raftFSM.applied = decodeUint64(v)
 		}
@@ -279,7 +279,7 @@ func (db *DB) raftTx(index uint64, fn func(f *fsmApply) error) error {
 	s.swapMu.RLock()
 	defer s.swapMu.RUnlock()
 
-	tx, err := s.db.Begin(true)
+	tx, err := s.bdb().Begin(true)
 	if err != nil {
 		return err
 	}
@@ -1028,7 +1028,7 @@ func (db *DB) putSchema(key string, present bool) error {
 func (db *DB) discoverSchema() {
 	primary := db.primaryShard()
 	authoritative := false
-	_ = primary.db.Update(func(tx *bolt.Tx) error {
+	_ = primary.bdb().Update(func(tx *bolt.Tx) error {
 		b := tx.Bucket(bucketSchema)
 		if b.Get(schemaMarker) != nil {
 			authoritative = true
@@ -1046,7 +1046,7 @@ func (db *DB) discoverSchema() {
 		db.discoverIndexes()
 		db.discoverCompositeIndexes()
 	}
-	_ = primary.db.View(func(tx *bolt.Tx) error {
+	_ = primary.view(func(tx *bolt.Tx) error {
 		return tx.Bucket(bucketSchema).ForEach(func(k, _ []byte) error {
 			key := string(k)
 			switch {
@@ -1084,7 +1084,7 @@ func (db *DB) StateChecksum() (applied uint64, sum string, err error) {
 		h.Write(b)
 	}
 	for _, s := range db.shards {
-		err = s.db.View(func(tx *bolt.Tx) error {
+		err = s.view(func(tx *bolt.Tx) error {
 			return tx.ForEach(func(name []byte, b *bolt.Bucket) error {
 				write(name)
 				return b.ForEach(func(k, v []byte) error {
@@ -1108,7 +1108,7 @@ func (db *DB) StateChecksum() (applied uint64, sum string, err error) {
 // index entries (and so nothing a legacy discovery could find).
 func (s *shard) isEmptyOfIndexes() bool {
 	empty := true
-	_ = s.db.View(func(tx *bolt.Tx) error {
+	_ = s.view(func(tx *bolt.Tx) error {
 		for _, name := range [][]byte{bucketIdxProp, bucketIdxComposite} {
 			if k, _ := tx.Bucket(name).Cursor().First(); k != nil {
 				empty = false
