@@ -56,7 +56,7 @@ import (
 
 var (
 	// ErrNoLeader is returned when no leader is known for write forwarding.
-	ErrNoLeader = errors.New("router: no leader available for write forwarding")
+	ErrNoLeader = fmt.Errorf("%w: router: no leader available for write forwarding", graphdb.ErrReadOnlyReplica)
 	// ErrForwardFailed is returned when write forwarding to the leader fails.
 	ErrForwardFailed = errors.New("router: write forwarding failed")
 )

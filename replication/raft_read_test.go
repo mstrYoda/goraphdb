@@ -133,6 +133,22 @@ func TestRaftRead_HTTPConsistencyModes(t *testing.T) {
 			t.Fatalf("node%d has data from a failed query", i+1)
 		}
 	}
+
+	// A node added at runtime knows no peer list: it finds the leader's HTTP
+	// address in the replicated member addresses.
+	ni := c.addNode("")
+	if r := doHTTP(t, "POST", c.httpURL(f1)+"/api/cluster/join", map[string]any{
+		"node_id": "node4", "raft_addr": c.addrs[ni], "http_addr": c.httpURL(ni)}, nil); r.status != 200 {
+		t.Fatalf("join via follower: %d %v", r.status, r.body)
+	}
+	c.converge()
+	w = doHTTP(t, "POST", c.httpURL(ni)+"/api/nodes", map[string]any{"props": map[string]any{"via": "node4"}}, nil)
+	if w.status != 201 || w.index == 0 {
+		t.Fatalf("write via joined node: %d %v", w.status, w.body)
+	}
+	if r := doHTTP(t, "GET", fmt.Sprintf("%s/api/nodes/%d", c.httpURL(ni), uint64(w.body["id"].(float64))), nil, nil); r.status != 200 {
+		t.Fatalf("leader read via joined node: %d %v", r.status, r.body)
+	}
 }
 
 func waitFor(t *testing.T, cond func() bool) {

@@ -39,6 +39,30 @@ func (cm *ClusterManager) leaderBarrier() {
 		return
 	}
 	cm.readyTerm.Store(term)
+	cm.publishPeerAddrs()
+}
+
+// publishPeerAddrs records this node's and the configured peers' HTTP
+// addresses in the replicated state, so members that joined later (and know
+// no peer list) can forward writes and reads to whichever node leads.
+func (cm *ClusterManager) publishPeerAddrs() {
+	known := cm.db.RaftPeers()
+	want := map[string]string{cm.config.NodeID: cm.config.HTTPAddr}
+	for _, p := range cm.config.Peers {
+		want[p.ID] = p.HTTPAddr
+	}
+	for id, addr := range want {
+		if addr == "" || known[id] == addr {
+			continue
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		err := cm.db.SetRaftPeer(ctx, id, addr)
+		cancel()
+		if err != nil {
+			cm.log.Warn("cluster: could not record member address", "id", id, "error", err)
+			return
+		}
+	}
 }
 
 // ReadBarrier makes a linearizable read possible on this node: it returns
