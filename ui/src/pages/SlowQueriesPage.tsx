@@ -60,8 +60,8 @@ export default function SlowQueriesPage() {
       {/* Header */}
       <div className="flex items-center justify-between mb-6">
         <div>
-          <h1 className="text-2xl font-bold text-white">Slow Queries</h1>
-          <p className="text-xs text-slate-500 mt-1">
+          <h1 className="page-title">Slow Queries</h1>
+          <p className="page-subtitle">
             Queries exceeding the configured threshold are captured here
           </p>
         </div>
@@ -96,15 +96,15 @@ export default function SlowQueriesPage() {
       {loading ? (
         <div className="flex items-center justify-center h-64 text-slate-500">Loading…</div>
       ) : queries.length === 0 ? (
-        <div className="bg-slate-900 border border-slate-800 rounded-xl p-12 text-center">
-          <AlertTriangle className="w-10 h-10 text-slate-700 mx-auto mb-3" />
+        <div className="card p-12 text-center">
+          <AlertTriangle className="w-10 h-10 text-slate-600 mx-auto mb-3" />
           <p className="text-slate-500 text-sm">No slow queries recorded yet</p>
           <p className="text-slate-600 text-xs mt-1">
             Queries exceeding the SlowQueryThreshold will appear here
           </p>
         </div>
       ) : (
-        <div className="bg-slate-900 border border-slate-800 rounded-xl overflow-hidden">
+        <div className="card overflow-hidden">
           {/* Summary bar */}
           <div className="flex items-center gap-4 px-5 py-3 border-b border-slate-800 bg-slate-900/50">
             <div className="flex items-center gap-1.5 text-xs text-slate-400">
@@ -135,16 +135,16 @@ export default function SlowQueriesPage() {
           <table className="w-full">
             <thead>
               <tr className="border-b border-slate-800">
-                <th className="px-5 py-3 text-left text-[10px] text-slate-500 uppercase tracking-wider font-semibold">
+                <th className="px-5 py-3 text-left eyebrow">
                   Query
                 </th>
-                <th className="px-4 py-3 text-right text-[10px] text-slate-500 uppercase tracking-wider font-semibold w-28">
+                <th className="px-4 py-3 text-right eyebrow w-28">
                   Duration
                 </th>
-                <th className="px-4 py-3 text-right text-[10px] text-slate-500 uppercase tracking-wider font-semibold w-20">
+                <th className="px-4 py-3 text-right eyebrow w-20">
                   Rows
                 </th>
-                <th className="px-5 py-3 text-right text-[10px] text-slate-500 uppercase tracking-wider font-semibold w-28">
+                <th className="px-5 py-3 text-right eyebrow w-28">
                   When
                 </th>
               </tr>
@@ -153,7 +153,7 @@ export default function SlowQueriesPage() {
               {queries.map((q, i) => (
                 <tr
                   key={i}
-                  className="border-b border-slate-800/50 hover:bg-slate-800/30 transition-colors"
+                  className="border-b border-slate-800/50 hover:bg-slate-850/60 transition-colors"
                 >
                   <td className="px-5 py-3">
                     <div className="flex items-start gap-2">

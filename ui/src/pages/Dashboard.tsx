@@ -1,5 +1,6 @@
 import { useState, useEffect } from 'react'
-import { CircleDot, GitBranch, HardDrive, Layers, Database, Crown, Users, Server, WifiOff } from 'lucide-react'
+import { Link } from 'react-router-dom'
+import { CircleDot, GitBranch, HardDrive, Layers, Database, Crown, Users, Server, WifiOff, Terminal, Compass, ArrowUpRight, ChevronRight } from 'lucide-react'
 import StatsCard from '../components/StatsCard'
 import { api } from '../api/client'
 import type { GraphStats, ClusterStatusResponse } from '../types'
@@ -24,15 +25,20 @@ export default function Dashboard() {
 
   if (loading) {
     return (
-      <div className="flex items-center justify-center h-64 text-slate-500">
-        Loading…
+      <div>
+        <div className="h-7 w-40 rounded-md bg-slate-850 animate-pulse" />
+        <div className="mt-6 grid grid-cols-1 md:grid-cols-2 xl:grid-cols-4 gap-4">
+          {[0, 1, 2, 3].map((i) => (
+            <div key={i} className="card h-[108px] animate-pulse" />
+          ))}
+        </div>
       </div>
     )
   }
 
   if (error) {
     return (
-      <div className="bg-red-500/10 border border-red-500/20 rounded-lg p-4 text-red-400 text-sm">
+      <div role="alert" className="rounded-xl border border-red-500/25 bg-red-500/[0.07] p-4 text-red-300 text-sm">
         Failed to load stats: {error}
       </div>
     )
@@ -40,162 +46,133 @@ export default function Dashboard() {
 
   const diskMB = stats ? (stats.disk_size_bytes / 1024 / 1024).toFixed(1) : '0'
 
+  const actions = [
+    { to: '/query', icon: Terminal, title: 'Query editor', desc: 'Run Cypher with live graph visualization' },
+    { to: '/indexes', icon: Database, title: 'Indexes', desc: 'Create, drop and rebuild property indexes' },
+    { to: '/explorer', icon: Compass, title: 'Explorer', desc: 'Browse nodes and walk their neighborhoods' },
+  ]
+
   return (
-    <div>
-      <h1 className="text-2xl font-bold text-white mb-6">Dashboard</h1>
+    <div className="max-w-6xl">
+      <header className="mb-6">
+        <h1 className="page-title">Overview</h1>
+        <p className="page-subtitle">Storage, schema and replication state for this node.</p>
+      </header>
 
       {/* Cluster status banner */}
       {cluster && (
-        <div className="mb-6">
-          <a
-            href="/cluster"
-            className={`flex items-center gap-3 px-4 py-3 rounded-xl border transition-colors hover:border-blue-500/30 ${
-              cluster.mode === 'cluster'
-                ? cluster.role === 'leader'
-                  ? 'bg-amber-500/5 border-amber-500/20'
-                  : 'bg-blue-500/5 border-blue-500/20'
-                : 'bg-slate-900 border-slate-800'
-            }`}
-          >
-            {cluster.mode === 'standalone' ? (
-              <>
-                <Server className="w-4 h-4 text-purple-400" />
-                <span className="text-sm text-slate-400">Standalone Mode</span>
-              </>
-            ) : (
-              <>
-                {cluster.role === 'leader' ? (
-                  <Crown className="w-4 h-4 text-amber-400" />
-                ) : (
-                  <Users className="w-4 h-4 text-blue-400" />
-                )}
-                <span className="text-sm text-white font-medium">
-                  {cluster.node_id}
+        <Link
+          to="/cluster"
+          className="group mb-6 flex items-center gap-3 px-4 h-12 rounded-xl border border-slate-800 bg-slate-900/70 hover:border-slate-700 transition-colors"
+        >
+          {cluster.mode === 'standalone' ? (
+            <>
+              <Server className="w-4 h-4 text-violet-300" />
+              <span className="text-sm text-slate-300">Standalone mode</span>
+              <span className="text-xs text-slate-500">single node, no replication</span>
+            </>
+          ) : (
+            <>
+              {cluster.role === 'leader' ? (
+                <Crown className="w-4 h-4 text-amber-300" />
+              ) : (
+                <Users className="w-4 h-4 text-blue-300" />
+              )}
+              <span className="font-mono text-[13px] text-white">{cluster.node_id}</span>
+              <span
+                className={`badge capitalize ${
+                  cluster.role === 'leader'
+                    ? 'bg-amber-400/10 text-amber-300 border-amber-400/25'
+                    : 'bg-blue-400/10 text-blue-300 border-blue-400/25'
+                }`}
+              >
+                {cluster.role}
+              </span>
+              {cluster.leader_id && cluster.role !== 'leader' && (
+                <span className="text-xs text-slate-500">
+                  leader <span className="font-mono text-slate-300">{cluster.leader_id}</span>
                 </span>
-                <span
-                  className={`px-2 py-0.5 text-[10px] font-medium rounded-full border ${
-                    cluster.role === 'leader'
-                      ? 'bg-amber-500/15 text-amber-400 border-amber-500/30'
-                      : 'bg-blue-500/15 text-blue-400 border-blue-500/30'
-                  }`}
-                >
-                  {cluster.role?.toUpperCase()}
+              )}
+              {!cluster.leader_id && cluster.mode === 'cluster' && (
+                <span className="flex items-center gap-1 text-xs text-amber-300">
+                  <WifiOff className="w-3 h-3" />
+                  No leader elected
                 </span>
-                {cluster.leader_id && cluster.role !== 'leader' && (
-                  <span className="text-xs text-slate-500">
-                    Leader: <span className="text-slate-400">{cluster.leader_id}</span>
-                  </span>
-                )}
-                {!cluster.leader_id && cluster.mode === 'cluster' && (
-                  <span className="flex items-center gap-1 text-xs text-amber-400">
-                    <WifiOff className="w-3 h-3" />
-                    No leader elected
-                  </span>
-                )}
-                <span className="ml-auto text-[10px] text-slate-600">
-                  View cluster →
-                </span>
-              </>
-            )}
-          </a>
-        </div>
+              )}
+            </>
+          )}
+          <span className="ml-auto flex items-center gap-0.5 text-xs text-slate-500 group-hover:text-slate-300 transition-colors">
+            View cluster <ChevronRight className="w-3.5 h-3.5" />
+          </span>
+        </Link>
       )}
 
       {/* Stats cards */}
-      <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-4 gap-4 mb-8">
-        <StatsCard
-          title="Nodes"
-          value={stats?.node_count.toLocaleString() ?? '0'}
-          icon={CircleDot}
-          color="blue"
-        />
-        <StatsCard
-          title="Edges"
-          value={stats?.edge_count.toLocaleString() ?? '0'}
-          icon={GitBranch}
-          color="green"
-        />
-        <StatsCard
-          title="Shards"
-          value={stats?.shard_count ?? 0}
-          icon={Layers}
-          color="purple"
-        />
-        <StatsCard
-          title="Disk Size"
-          value={`${diskMB} MB`}
-          icon={HardDrive}
-          color="amber"
-        />
+      <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-4 gap-4 mb-6">
+        <StatsCard title="Nodes" value={stats?.node_count.toLocaleString() ?? '0'} icon={CircleDot} color="blue" />
+        <StatsCard title="Relationships" value={stats?.edge_count.toLocaleString() ?? '0'} icon={GitBranch} color="green" />
+        <StatsCard title="Shards" value={stats?.shard_count ?? 0} icon={Layers} color="purple" />
+        <StatsCard title="Disk size" value={`${diskMB} MB`} icon={HardDrive} color="amber" />
       </div>
 
-      {/* Active indexes */}
-      <div className="bg-slate-900 border border-slate-800 rounded-xl p-5">
-        <div className="flex items-center gap-2 mb-4">
-          <Database className="w-4 h-4 text-slate-500" />
-          <h2 className="text-sm font-semibold text-slate-400 uppercase tracking-wider">
-            Active Indexes
-          </h2>
-        </div>
+      <div className="grid grid-cols-1 lg:grid-cols-3 gap-4 items-start">
+        {/* Active indexes */}
+        <section className="card lg:col-span-2">
+          <div className="card-header">
+            <h2 className="card-title flex items-center gap-2">
+              <Database className="w-3.5 h-3.5 text-slate-400" /> Active indexes
+            </h2>
+            <span className="font-mono text-[11px] text-slate-500">{indexes.length}</span>
+          </div>
+          <div className="p-4">
+            {indexes.length === 0 ? (
+              <p className="text-slate-500 text-sm">
+                No indexes yet.{' '}
+                <Link to="/indexes" className="text-blue-300 hover:text-blue-200 underline-offset-4 hover:underline">
+                  Create one
+                </Link>{' '}
+                to speed up property lookups.
+              </p>
+            ) : (
+              <div className="flex flex-wrap gap-2">
+                {indexes.map((idx) => (
+                  <span
+                    key={idx}
+                    className="inline-flex items-center gap-1.5 h-7 px-2.5 bg-slate-850 text-slate-200 text-xs font-mono rounded-lg border border-slate-800"
+                  >
+                    <span className="w-1.5 h-1.5 rounded-full bg-emerald-400" />
+                    {idx}
+                  </span>
+                ))}
+              </div>
+            )}
+          </div>
+        </section>
 
-        {indexes.length === 0 ? (
-          <p className="text-slate-600 text-sm">
-            No indexes created yet. Go to{' '}
-            <a href="/indexes" className="text-blue-400 hover:underline">
-              Indexes
-            </a>{' '}
-            to create one.
-          </p>
-        ) : (
-          <div className="flex flex-wrap gap-2">
-            {indexes.map((idx) => (
-              <span
-                key={idx}
-                className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-blue-500/10 text-blue-400 text-xs font-mono rounded-full border border-blue-500/20"
+        {/* Quick actions */}
+        <section className="card">
+          <div className="card-header">
+            <h2 className="card-title">Jump to</h2>
+          </div>
+          <div className="p-1.5">
+            {actions.map((a) => (
+              <Link
+                key={a.to}
+                to={a.to}
+                className="group flex items-center gap-3 px-2.5 py-2.5 rounded-lg hover:bg-slate-850 transition-colors"
               >
-                <span className="w-1.5 h-1.5 rounded-full bg-emerald-400" />
-                {idx}
-              </span>
+                <span className="grid place-items-center w-8 h-8 rounded-lg border border-slate-800 bg-slate-925">
+                  <a.icon className="w-4 h-4 text-slate-400 group-hover:text-blue-300 transition-colors" strokeWidth={1.75} />
+                </span>
+                <span className="min-w-0">
+                  <span className="block text-[13px] font-medium text-slate-100">{a.title}</span>
+                  <span className="block text-xs text-slate-500 truncate">{a.desc}</span>
+                </span>
+                <ArrowUpRight className="ml-auto w-3.5 h-3.5 text-slate-600 group-hover:text-slate-300 transition-colors" />
+              </Link>
             ))}
           </div>
-        )}
-      </div>
-
-      {/* Quick actions */}
-      <div className="mt-6 grid grid-cols-1 md:grid-cols-3 gap-4">
-        <a
-          href="/query"
-          className="bg-slate-900 border border-slate-800 rounded-xl p-5 hover:border-blue-500/30 transition-colors group"
-        >
-          <h3 className="text-sm font-semibold text-white group-hover:text-blue-400 transition-colors">
-            Query Editor
-          </h3>
-          <p className="text-xs text-slate-500 mt-1">
-            Run Cypher queries with live graph visualization
-          </p>
-        </a>
-        <a
-          href="/indexes"
-          className="bg-slate-900 border border-slate-800 rounded-xl p-5 hover:border-blue-500/30 transition-colors group"
-        >
-          <h3 className="text-sm font-semibold text-white group-hover:text-blue-400 transition-colors">
-            Index Management
-          </h3>
-          <p className="text-xs text-slate-500 mt-1">
-            Create, drop, and rebuild property indexes
-          </p>
-        </a>
-        <a
-          href="/explorer"
-          className="bg-slate-900 border border-slate-800 rounded-xl p-5 hover:border-blue-500/30 transition-colors group"
-        >
-          <h3 className="text-sm font-semibold text-white group-hover:text-blue-400 transition-colors">
-            Graph Explorer
-          </h3>
-          <p className="text-xs text-slate-500 mt-1">
-            Browse nodes, inspect properties, explore connections
-          </p>
-        </a>
+        </section>
       </div>
     </div>
   )

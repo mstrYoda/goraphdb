@@ -77,11 +77,14 @@ export default function IndexesPage() {
 
   return (
     <div>
-      <h1 className="text-2xl font-bold text-white mb-6">Index Management</h1>
+      <header className="mb-6">
+        <h1 className="page-title">Indexes</h1>
+        <p className="page-subtitle">Secondary property indexes turn full scans into O(log n) lookups.</p>
+      </header>
 
       {/* Create index */}
-      <div className="bg-slate-900 border border-slate-800 rounded-xl p-5 mb-6">
-        <h2 className="text-sm font-semibold text-slate-400 uppercase tracking-wider mb-3">
+      <div className="card p-5 mb-6">
+        <h2 className="text-[13px] font-medium text-slate-200 mb-3">
           Create New Index
         </h2>
         <p className="text-xs text-slate-500 mb-3">
@@ -94,12 +97,12 @@ export default function IndexesPage() {
             onChange={(e) => setNewProp(e.target.value)}
             onKeyDown={(e) => e.key === 'Enter' && create()}
             placeholder="Property name (e.g. name, age, email)"
-            className="flex-1 bg-slate-800 border border-slate-700 rounded-lg px-4 py-2.5 text-sm text-white placeholder-slate-500 focus:outline-none focus:border-blue-500 transition-colors"
+            className="flex-1 input h-10 font-mono"
           />
           <button
             onClick={create}
             disabled={busy || !newProp.trim()}
-            className="flex items-center gap-2 px-5 py-2.5 bg-blue-600 hover:bg-blue-500 disabled:opacity-40 text-white text-sm font-medium rounded-lg transition-colors"
+            className="flex items-center gap-2 px-5 py-2.5 bg-blue-400 hover:bg-blue-300 disabled:opacity-40 text-slate-950 text-sm font-medium rounded-lg transition-colors"
           >
             <Plus className="w-4 h-4" />
             Create
@@ -120,8 +123,8 @@ export default function IndexesPage() {
       )}
 
       {/* Index list */}
-      <div className="bg-slate-900 border border-slate-800 rounded-xl p-5">
-        <h2 className="text-sm font-semibold text-slate-400 uppercase tracking-wider mb-4">
+      <div className="card p-5">
+        <h2 className="text-[13px] font-medium text-slate-200 mb-4">
           Active Indexes ({indexes.length})
         </h2>
 
@@ -131,7 +134,7 @@ export default function IndexesPage() {
           <div className="flex flex-col items-center justify-center py-16 text-slate-600">
             <Database className="w-10 h-10 mb-3 opacity-50" />
             <p className="text-sm">No indexes created yet</p>
-            <p className="text-xs mt-1 text-slate-700">
+            <p className="text-xs mt-1 text-slate-600">
               Indexes dramatically speed up property lookups
             </p>
           </div>
@@ -140,7 +143,7 @@ export default function IndexesPage() {
             {indexes.map((idx) => (
               <div
                 key={idx}
-                className="flex items-center justify-between bg-slate-800/50 border border-slate-700/50 rounded-lg px-4 py-3"
+                className="flex items-center justify-between bg-slate-925 border border-slate-800 rounded-lg px-4 py-3"
               >
                 <div className="flex items-center gap-3">
                   <div className="w-2 h-2 rounded-full bg-emerald-400 flex-shrink-0" />

@@ -15,7 +15,7 @@ export default function App() {
         <Route path="/" element={<Navigate to="/query" replace />} />
         <Route path="/dashboard" element={<Dashboard />} />
         <Route path="/query" element={<QueryPage />} />
-        <Route path="/metrics" element={<MetricsPage />} />
+        <Route path="/monitoring" element={<MetricsPage />} />
         <Route path="/slow-queries" element={<SlowQueriesPage />} />
         <Route path="/indexes" element={<IndexesPage />} />
         <Route path="/explorer" element={<ExplorerPage />} />

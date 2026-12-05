@@ -953,6 +953,16 @@ cd ui && npm run dev
 # → Open http://localhost:5173
 ```
 
+### Landing page
+
+The marketing site lives in `landing/` (Vite + React + Tailwind, same design tokens as the console):
+
+```bash
+cd landing && npm install && npm run dev   # → http://localhost:5180
+npm run build                               # static output in landing/dist
+npm run deploy                              # build + deploy to goraphdb.com (Cloudflare Workers)
+```
+
 ### Pages
 
 | Page | What it does |

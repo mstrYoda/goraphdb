@@ -16,35 +16,40 @@ import StatsCard from '../components/StatsCard'
 import { api } from '../api/client'
 import type { MetricsSnapshot } from '../types'
 
-// Mini bar chart — renders a lightweight SVG bar chart from a ring buffer of values.
+// Mini area chart — renders a smooth SVG sparkline from a ring buffer of values.
 function MiniBarChart({
   data,
-  color = '#3b82f6',
+  color = '#2dd4f0',
   height = 48,
 }: {
   data: number[]
   color?: string
   height?: number
 }) {
+  const id = 'g' + color.replace('#', '')
+  if (data.length < 2) {
+    return <div style={{ height }} className="w-full rounded-md bg-slate-925 border border-dashed border-slate-800" />
+  }
   const max = Math.max(...data, 1)
-  const w = 100 / data.length
+  const step = 100 / (data.length - 1)
+  const pts = data.map((v, i) => [i * step, height - 2 - (v / max) * (height - 6)] as const)
+  const line = pts.map(([x, y], i) => `${i ? 'L' : 'M'}${x.toFixed(2)},${y.toFixed(2)}`).join(' ')
+  const area = `${line} L100,${height} L0,${height} Z`
+  const [lx, ly] = pts[pts.length - 1]
   return (
-    <svg viewBox={`0 0 100 ${height}`} className="w-full" preserveAspectRatio="none">
-      {data.map((v, i) => {
-        const h = (v / max) * (height - 2)
-        return (
-          <rect
-            key={i}
-            x={i * w + w * 0.1}
-            y={height - h}
-            width={w * 0.8}
-            height={h}
-            fill={color}
-            rx={1}
-            opacity={0.8}
-          />
-        )
-      })}
+    <svg viewBox={`0 0 100 ${height}`} className="w-full overflow-visible" style={{ height }} preserveAspectRatio="none" aria-hidden="true">
+      <defs>
+        <linearGradient id={id} x1="0" y1="0" x2="0" y2="1">
+          <stop offset="0" stopColor={color} stopOpacity="0.28" />
+          <stop offset="1" stopColor={color} stopOpacity="0" />
+        </linearGradient>
+      </defs>
+      {[0.25, 0.5, 0.75].map((f) => (
+        <line key={f} x1="0" x2="100" y1={height * f} y2={height * f} stroke="#23262d" strokeWidth="0.5" vectorEffect="non-scaling-stroke" />
+      ))}
+      <path d={area} fill={`url(#${id})`} />
+      <path d={line} fill="none" stroke={color} strokeWidth="1.5" vectorEffect="non-scaling-stroke" strokeLinejoin="round" />
+      <circle cx={lx} cy={ly} r="1.6" fill={color} />
     </svg>
   )
 }
@@ -162,7 +167,10 @@ export default function MetricsPage() {
     <div>
       {/* Header */}
       <div className="flex items-center justify-between mb-6">
-        <h1 className="text-2xl font-bold text-white">Metrics</h1>
+        <div>
+          <h1 className="page-title">Metrics</h1>
+          <p className="page-subtitle">Live counters from this node's Prometheus registry.</p>
+        </div>
         <div className="flex items-center gap-3">
           {/* Auto-refresh toggle */}
           <div className="flex items-center gap-2 text-xs text-slate-400">
@@ -232,23 +240,23 @@ export default function MetricsPage() {
       {/* Charts row */}
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-4 mb-6">
         {/* Queries per interval */}
-        <div className="bg-slate-900 border border-slate-800 rounded-xl p-5">
+        <div className="card p-5">
           <div className="flex items-center gap-2 mb-3">
             <Zap className="w-4 h-4 text-blue-400" />
-            <h2 className="text-sm font-semibold text-slate-400 uppercase tracking-wider">
+            <h2 className="text-[13px] font-medium text-slate-200">
               Queries / Interval
             </h2>
           </div>
           <div className="h-16">
-            <MiniBarChart data={[...queriesHistory.current]} color="#3b82f6" height={64} />
+            <MiniBarChart data={[...queriesHistory.current]} color="#2dd4f0" height={64} />
           </div>
         </div>
 
         {/* Cache hits per interval */}
-        <div className="bg-slate-900 border border-slate-800 rounded-xl p-5">
+        <div className="card p-5">
           <div className="flex items-center gap-2 mb-3">
             <Database className="w-4 h-4 text-emerald-400" />
-            <h2 className="text-sm font-semibold text-slate-400 uppercase tracking-wider">
+            <h2 className="text-[13px] font-medium text-slate-200">
               Cache Hits / Interval
             </h2>
           </div>
@@ -258,10 +266,10 @@ export default function MetricsPage() {
         </div>
 
         {/* Slow queries per interval */}
-        <div className="bg-slate-900 border border-slate-800 rounded-xl p-5">
+        <div className="card p-5">
           <div className="flex items-center gap-2 mb-3">
             <AlertTriangle className="w-4 h-4 text-amber-400" />
-            <h2 className="text-sm font-semibold text-slate-400 uppercase tracking-wider">
+            <h2 className="text-[13px] font-medium text-slate-200">
               Slow Queries / Interval
             </h2>
           </div>
@@ -271,10 +279,10 @@ export default function MetricsPage() {
         </div>
 
         {/* Errors per interval */}
-        <div className="bg-slate-900 border border-slate-800 rounded-xl p-5">
+        <div className="card p-5">
           <div className="flex items-center gap-2 mb-3">
             <XCircle className="w-4 h-4 text-red-400" />
-            <h2 className="text-sm font-semibold text-slate-400 uppercase tracking-wider">
+            <h2 className="text-[13px] font-medium text-slate-200">
               Errors / Interval
             </h2>
           </div>
@@ -287,10 +295,10 @@ export default function MetricsPage() {
       {/* Gauges row */}
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-4 mb-6">
         {/* Node cache usage */}
-        <div className="bg-slate-900 border border-slate-800 rounded-xl p-5">
+        <div className="card p-5">
           <div className="flex items-center gap-2 mb-4">
             <HardDrive className="w-4 h-4 text-slate-500" />
-            <h2 className="text-sm font-semibold text-slate-400 uppercase tracking-wider">
+            <h2 className="text-[13px] font-medium text-slate-200">
               Node Cache
             </h2>
           </div>
@@ -303,10 +311,10 @@ export default function MetricsPage() {
         </div>
 
         {/* Query cache usage */}
-        <div className="bg-slate-900 border border-slate-800 rounded-xl p-5">
+        <div className="card p-5">
           <div className="flex items-center gap-2 mb-4">
             <Database className="w-4 h-4 text-slate-500" />
-            <h2 className="text-sm font-semibold text-slate-400 uppercase tracking-wider">
+            <h2 className="text-[13px] font-medium text-slate-200">
               Query Cache
             </h2>
           </div>
@@ -322,10 +330,10 @@ export default function MetricsPage() {
       {/* Detailed counters */}
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
         {/* Write operations */}
-        <div className="bg-slate-900 border border-slate-800 rounded-xl p-5">
+        <div className="card p-5">
           <div className="flex items-center gap-2 mb-4">
             <Activity className="w-4 h-4 text-slate-500" />
-            <h2 className="text-sm font-semibold text-slate-400 uppercase tracking-wider">
+            <h2 className="text-[13px] font-medium text-slate-200">
               Write Operations
             </h2>
           </div>
@@ -338,10 +346,10 @@ export default function MetricsPage() {
         </div>
 
         {/* Live gauges */}
-        <div className="bg-slate-900 border border-slate-800 rounded-xl p-5">
+        <div className="card p-5">
           <div className="flex items-center gap-2 mb-4">
             <Search className="w-4 h-4 text-slate-500" />
-            <h2 className="text-sm font-semibold text-slate-400 uppercase tracking-wider">
+            <h2 className="text-[13px] font-medium text-slate-200">
               Live Gauges
             </h2>
           </div>

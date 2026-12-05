@@ -269,10 +269,10 @@ function ReplicationTable({
   if (followers.length === 0) return null
 
   return (
-    <div className="bg-slate-900 border border-slate-800 rounded-xl p-5">
+    <div className="card p-5">
       <div className="flex items-center gap-2 mb-4">
         <Activity className="w-4 h-4 text-slate-500" />
-        <h2 className="text-sm font-semibold text-slate-400 uppercase tracking-wider">
+        <h2 className="text-[13px] font-medium text-slate-200">
           Replication Status
         </h2>
         {leaderWalLSN > 0 && (
@@ -450,8 +450,8 @@ export default function ClusterPage() {
       {/* Header */}
       <div className="flex items-center justify-between mb-6">
         <div>
-          <h1 className="text-2xl font-bold text-white">Cluster</h1>
-          <p className="text-xs text-slate-500 mt-1">
+          <h1 className="page-title">Cluster</h1>
+          <p className="page-subtitle">
             {data.mode === 'standalone' ? 'Running in standalone mode' : `Connected as ${data.self}`}
             {lastUpdated && (
               <span className="ml-2">
@@ -463,7 +463,7 @@ export default function ClusterPage() {
         <button
           onClick={() => fetchData(true)}
           disabled={refreshing}
-          className="flex items-center gap-1.5 px-3 py-1.5 text-xs text-slate-400 bg-slate-800 rounded-lg hover:bg-slate-700 transition-colors disabled:opacity-50"
+          className="btn-secondary"
         >
           <RefreshCw className={`w-3.5 h-3.5 ${refreshing ? 'animate-spin' : ''}`} />
           Refresh
@@ -495,7 +495,7 @@ export default function ClusterPage() {
 
       {/* Standalone hint */}
       {data.mode === 'standalone' && (
-        <div className="bg-slate-900 border border-slate-800 rounded-xl p-5 text-center">
+        <div className="card p-5 text-center">
           <Server className="w-8 h-8 text-slate-600 mx-auto mb-2" />
           <p className="text-sm text-slate-400">Running in Standalone Mode</p>
           <p className="text-xs text-slate-600 mt-1">

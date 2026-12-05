@@ -1,5 +1,5 @@
 import { useState, useCallback } from 'react'
-import { Clock, Table, Share2 } from 'lucide-react'
+import { Clock, Table, Share2, Braces, Rows3, History, Sparkles, AlertCircle, Terminal } from 'lucide-react'
 import QueryEditor from '../components/QueryEditor'
 import ResultsTable from '../components/ResultsTable'
 import GraphViewer from '../components/GraphViewer'
@@ -26,7 +26,7 @@ export default function QueryPage() {
   const [result, setResult] = useState<CypherResponse | null>(null)
   const [error, setError] = useState('')
   const [loading, setLoading] = useState(false)
-  const [view, setView] = useState<'table' | 'graph'>('table')
+  const [view, setView] = useState<'table' | 'graph' | 'json'>('table')
   const [history, setHistory] = useState<string[]>([])
 
   const execute = useCallback(async () => {
@@ -55,128 +55,155 @@ export default function QueryPage() {
     }
   }, [query])
 
+  const hasGraph = !!result && result.graph.nodes.length > 0
+
   return (
     <div className="flex gap-5 h-[calc(100vh-48px)]">
-      {/* Main content */}
+      {/* Main column */}
       <div className="flex-1 flex flex-col min-w-0">
-        <h1 className="text-2xl font-bold text-white mb-4">Query Editor</h1>
-
-        <QueryEditor
-          value={query}
-          onChange={setQuery}
-          onExecute={execute}
-          loading={loading}
-        />
-
-        {/* Status bar */}
-        {result && (
-          <div className="flex items-center gap-4 mt-3 text-xs text-slate-500">
-            <span className="flex items-center gap-1">
-              <Clock className="w-3 h-3" />
-              {result.execTimeMs.toFixed(2)} ms
-            </span>
-            <span>{result.rowCount} row(s)</span>
-            {result.graph.nodes.length > 0 && (
-              <span>
-                {result.graph.nodes.length} node(s) · {result.graph.edges.length} edge(s)
-              </span>
-            )}
+        <header className="flex items-end justify-between mb-4">
+          <div>
+            <h1 className="page-title">Query</h1>
+            <p className="page-subtitle">Run Cypher against this node. Results render as a table or an interactive graph.</p>
           </div>
-        )}
+        </header>
+
+        <QueryEditor value={query} onChange={setQuery} onExecute={execute} loading={loading} />
 
         {/* Error */}
         {error && (
-          <div className="mt-3 bg-red-500/10 border border-red-500/20 rounded-lg px-4 py-2.5 text-red-400 text-sm">
-            {error}
+          <div role="alert" className="mt-3 flex items-start gap-2.5 rounded-xl border border-red-500/25 bg-red-500/[0.07] px-4 py-3">
+            <AlertCircle className="w-4 h-4 mt-0.5 text-red-400 flex-shrink-0" />
+            <div className="min-w-0">
+              <p className="text-[13px] font-medium text-red-300">Query failed</p>
+              <p className="mt-0.5 font-mono text-[12px] text-red-300/80 break-words">{error}</p>
+            </div>
           </div>
         )}
 
-        {/* View toggle */}
+        {/* Results toolbar */}
         {result && (
-          <div className="flex items-center gap-1 mt-4 mb-3">
-            <button
-              onClick={() => setView('table')}
-              className={`flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-md transition-colors ${
-                view === 'table'
-                  ? 'bg-slate-800 text-white'
-                  : 'text-slate-500 hover:text-slate-300'
-              }`}
-            >
-              <Table className="w-3.5 h-3.5" />
-              Table
-            </button>
-            <button
-              onClick={() => setView('graph')}
-              className={`flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-md transition-colors ${
-                view === 'graph'
-                  ? 'bg-slate-800 text-white'
-                  : 'text-slate-500 hover:text-slate-300'
-              }`}
-            >
-              <Share2 className="w-3.5 h-3.5" />
-              Graph
-            </button>
+          <div className="flex items-center justify-between mt-4 mb-2.5">
+            <div className="segmented" role="tablist" aria-label="Result view">
+              <button role="tab" aria-selected={view === 'table'} data-active={view === 'table'} onClick={() => setView('table')}>
+                <Table className="w-3.5 h-3.5" /> Table
+              </button>
+              <button role="tab" aria-selected={view === 'graph'} data-active={view === 'graph'} onClick={() => setView('graph')} disabled={!hasGraph} className="disabled:opacity-40">
+                <Share2 className="w-3.5 h-3.5" /> Graph
+              </button>
+              <button role="tab" aria-selected={view === 'json'} data-active={view === 'json'} onClick={() => setView('json')}>
+                <Braces className="w-3.5 h-3.5" /> JSON
+              </button>
+            </div>
+            <div className="flex items-center gap-3 font-mono text-[11px] text-slate-500">
+              <span className="flex items-center gap-1">
+                <Rows3 className="w-3 h-3" />
+                {result.rowCount} {result.rowCount === 1 ? 'row' : 'rows'}
+              </span>
+              {hasGraph && (
+                <span>
+                  {result.graph.nodes.length}n · {result.graph.edges.length}r
+                </span>
+              )}
+              <span className="flex items-center gap-1 text-emerald-300/90">
+                <Clock className="w-3 h-3" />
+                {result.execTimeMs.toFixed(2)} ms
+              </span>
+            </div>
           </div>
         )}
 
         {/* Results area */}
-        <div className="flex-1 overflow-auto min-h-0 mt-1">
-          {loading && (
-            <div className="flex items-center justify-center h-32 text-slate-500 text-sm">
-              Executing query…
+        <div className={`flex-1 min-h-0 ${result ? '' : 'mt-4'}`}>
+          {loading && !result && (
+            <div className="card h-full grid place-items-center">
+              <div className="flex items-center gap-2 text-sm text-slate-500">
+                <span className="w-1.5 h-1.5 rounded-full bg-blue-400 animate-pulse-dot" />
+                Executing query…
+              </div>
+            </div>
+          )}
+          {!loading && !result && !error && (
+            <div className="h-full rounded-xl border border-dashed border-slate-800 canvas-dots grid place-items-center">
+              <div className="text-center max-w-sm px-6">
+                <div className="mx-auto grid place-items-center w-10 h-10 rounded-xl border border-slate-800 bg-slate-900">
+                  <Terminal className="w-4 h-4 text-slate-400" />
+                </div>
+                <p className="mt-3 text-sm font-medium text-slate-200">Run a query to see results</p>
+                <p className="mt-1 text-xs text-slate-500">
+                  Press <span className="kbd">⌘</span> <span className="kbd">↵</span> or pick an example from the panel on the right.
+                </p>
+              </div>
             </div>
           )}
           {result && view === 'table' && (
-            <ResultsTable columns={result.columns} rows={result.rows} />
+            result.rows.length > 0 ? (
+              <ResultsTable columns={result.columns} rows={result.rows} />
+            ) : (
+              <div className="card p-6 text-sm text-slate-500">Query returned no rows.</div>
+            )
           )}
           {result && view === 'graph' && (
             <GraphViewer nodes={result.graph.nodes} edges={result.graph.edges} />
           )}
+          {result && view === 'json' && (
+            <pre className="card h-full overflow-auto p-4 font-mono text-[12px] leading-relaxed text-slate-300">
+              {JSON.stringify(result.rows, null, 2)}
+            </pre>
+          )}
         </div>
       </div>
 
-      {/* Right panel: examples + history */}
-      <div className="w-60 flex-shrink-0 flex flex-col gap-4 overflow-auto">
-        {/* Examples */}
-        <div className="bg-slate-900 border border-slate-800 rounded-xl p-4">
-          <h3 className="text-xs font-semibold text-slate-500 uppercase tracking-wider mb-3">
-            Example Queries
-          </h3>
-          <div className="space-y-1">
+      {/* Right rail */}
+      <aside className="w-72 flex-shrink-0 flex flex-col gap-4 overflow-auto pt-[60px]">
+        <section className="card">
+          <div className="card-header">
+            <h2 className="card-title flex items-center gap-2">
+              <Sparkles className="w-3.5 h-3.5 text-violet-300" /> Examples
+            </h2>
+          </div>
+          <div className="p-1.5">
             {EXAMPLES.map((ex, i) => (
               <button
                 key={i}
                 onClick={() => setQuery(ex)}
-                className="block w-full text-left px-2.5 py-1.5 text-[11px] font-mono text-slate-400 hover:text-blue-400 hover:bg-slate-800/50 rounded transition-colors truncate"
+                className="block w-full text-left px-2.5 py-1.5 text-[11.5px] font-mono text-slate-400 hover:text-slate-100 hover:bg-slate-800/60 rounded-md transition-colors truncate"
                 title={ex}
               >
                 {ex}
               </button>
             ))}
           </div>
-        </div>
+        </section>
 
-        {/* History */}
-        {history.length > 0 && (
-          <div className="bg-slate-900 border border-slate-800 rounded-xl p-4">
-            <h3 className="text-xs font-semibold text-slate-500 uppercase tracking-wider mb-3">
-              History
-            </h3>
-            <div className="space-y-1">
-              {history.map((h, i) => (
-                <button
-                  key={i}
-                  onClick={() => setQuery(h)}
-                  className="block w-full text-left px-2.5 py-1.5 text-[11px] font-mono text-slate-400 hover:text-blue-400 hover:bg-slate-800/50 rounded transition-colors truncate"
-                  title={h}
-                >
-                  {h}
-                </button>
-              ))}
-            </div>
+        <section className="card">
+          <div className="card-header">
+            <h2 className="card-title flex items-center gap-2">
+              <History className="w-3.5 h-3.5 text-slate-400" /> History
+            </h2>
+            {history.length > 0 && (
+              <button onClick={() => setHistory([])} className="text-[11px] text-slate-500 hover:text-slate-300">
+                Clear
+              </button>
+            )}
           </div>
-        )}
-      </div>
+          <div className="p-1.5">
+            {history.length === 0 && (
+              <p className="px-2.5 py-2 text-xs text-slate-600">Queries you run appear here.</p>
+            )}
+            {history.map((h, i) => (
+              <button
+                key={i}
+                onClick={() => setQuery(h)}
+                className="block w-full text-left px-2.5 py-1.5 text-[11.5px] font-mono text-slate-400 hover:text-slate-100 hover:bg-slate-800/60 rounded-md transition-colors truncate"
+                title={h}
+              >
+                {h}
+              </button>
+            ))}
+          </div>
+        </section>
+      </aside>
     </div>
   )
 }

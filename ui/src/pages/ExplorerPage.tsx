@@ -105,9 +105,12 @@ export default function ExplorerPage() {
     <div className="flex gap-5 h-[calc(100vh-48px)]">
       {/* Left: node list */}
       <div className="w-72 flex-shrink-0 flex flex-col">
-        <h1 className="text-2xl font-bold text-white mb-4">Explorer</h1>
+        <div className="mb-4">
+          <h1 className="page-title">Explorer</h1>
+          <p className="page-subtitle">Browse nodes and walk their neighborhoods.</p>
+        </div>
 
-        <div className="flex-1 overflow-auto bg-slate-900 border border-slate-800 rounded-xl">
+        <div className="flex-1 overflow-auto card">
           {loading ? (
             <div className="flex items-center justify-center h-32 text-slate-500 text-sm">
               Loading…
@@ -141,7 +144,7 @@ export default function ExplorerPage() {
                       e.stopPropagation()
                       deleteNode(node.id)
                     }}
-                    className="p-1 text-slate-700 hover:text-red-400 flex-shrink-0 transition-colors"
+                    className="p-1 text-slate-600 hover:text-red-400 flex-shrink-0 transition-colors"
                     title="Delete node"
                   >
                     <Trash2 className="w-3.5 h-3.5" />
@@ -183,9 +186,9 @@ export default function ExplorerPage() {
         {selectedNode ? (
           <>
             {/* Node properties card */}
-            <div className="bg-slate-900 border border-slate-800 rounded-xl p-5 mb-4 flex-shrink-0">
+            <div className="card p-5 mb-4 flex-shrink-0">
               <div className="flex items-center justify-between mb-3">
-                <h2 className="text-sm font-semibold text-slate-400 uppercase tracking-wider">
+                <h2 className="text-[13px] font-medium text-slate-200">
                   Node {selectedNode.id}
                 </h2>
                 <span className="text-xs text-slate-600">
@@ -222,7 +225,7 @@ export default function ExplorerPage() {
           <div className="flex-1 flex items-center justify-center text-slate-600">
             <div className="text-center">
               <p className="text-sm">Select a node to explore</p>
-              <p className="text-xs mt-1 text-slate-700">
+              <p className="text-xs mt-1 text-slate-600">
                 Click a node to see its properties and connections
               </p>
             </div>

@@ -1,35 +1,163 @@
+@import '@fontsource-variable/geist';
+@import '@fontsource-variable/geist-mono';
+
 @tailwind base;
 @tailwind components;
 @tailwind utilities;
 
-body {
-  margin: 0;
-  font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto,
-    'Helvetica Neue', Arial, sans-serif;
-  -webkit-font-smoothing: antialiased;
+@layer base {
+  :root {
+    color-scheme: dark;
+  }
+  html,
+  body {
+    @apply bg-slate-950 text-slate-200 font-sans antialiased;
+    font-feature-settings: 'ss01', 'cv11';
+  }
+  body {
+    margin: 0;
+  }
+  ::selection {
+    background: rgb(45 212 240 / 0.28);
+  }
+  :focus-visible {
+    @apply outline-none ring-2 ring-blue-400/70 ring-offset-2 ring-offset-slate-950;
+  }
+  button:not(:disabled),
+  [role='button'],
+  a {
+    cursor: pointer;
+  }
 }
 
-/* Custom scrollbar */
+@layer components {
+  /* Surfaces */
+  .card {
+    @apply bg-slate-900/70 border border-slate-800 rounded-xl shadow-card;
+  }
+  .card-header {
+    @apply flex items-center justify-between px-4 py-3 border-b border-slate-800;
+  }
+  .card-title {
+    @apply text-[13px] font-medium text-slate-200;
+  }
+  .eyebrow {
+    @apply text-[11px] font-medium uppercase tracking-[0.08em] text-slate-500;
+  }
+
+  /* Page chrome */
+  .page-title {
+    @apply text-xl font-semibold tracking-tight text-white;
+  }
+  .page-subtitle {
+    @apply text-sm text-slate-500 mt-1;
+  }
+
+  /* Buttons */
+  .btn {
+    @apply inline-flex items-center justify-center gap-1.5 h-8 px-3 rounded-lg text-[13px] font-medium
+      transition-colors duration-150 disabled:opacity-50 disabled:cursor-not-allowed;
+  }
+  .btn-primary {
+    @apply btn bg-white text-slate-950 hover:bg-slate-200;
+  }
+  .btn-accent {
+    @apply btn bg-blue-400 text-slate-950 hover:bg-blue-300;
+  }
+  .btn-secondary {
+    @apply btn bg-slate-800 text-slate-200 border border-slate-700/70 hover:bg-slate-700/70;
+  }
+  .btn-ghost {
+    @apply btn text-slate-400 hover:text-slate-100 hover:bg-slate-800/70;
+  }
+  .icon-btn {
+    @apply inline-flex items-center justify-center w-8 h-8 rounded-lg text-slate-400
+      hover:text-slate-100 hover:bg-slate-800/70 transition-colors;
+  }
+
+  /* Inputs */
+  .input {
+    @apply h-9 w-full bg-slate-925 border border-slate-800 rounded-lg px-3 text-sm text-slate-100
+      placeholder:text-slate-600 focus:outline-none focus:border-blue-400/60 focus:ring-2 focus:ring-blue-400/15
+      transition-colors;
+  }
+
+  /* Segmented control */
+  .segmented {
+    @apply inline-flex items-center p-0.5 bg-slate-925 border border-slate-800 rounded-lg;
+  }
+  .segmented > button {
+    @apply flex items-center gap-1.5 h-7 px-2.5 text-xs font-medium rounded-md text-slate-500 hover:text-slate-200 transition-colors;
+  }
+  .segmented > button[data-active='true'] {
+    @apply bg-slate-800 text-white shadow-card;
+  }
+
+  .kbd {
+    @apply inline-flex items-center h-5 px-1.5 rounded border border-slate-700 bg-slate-850 font-mono text-[10px] text-slate-400;
+  }
+
+  .badge {
+    @apply inline-flex items-center gap-1 h-5 px-2 rounded-full text-[11px] font-medium border;
+  }
+
+  /* Dotted canvas background for graph surfaces */
+  .canvas-dots {
+    background-color: theme('colors.slate.950');
+    background-image: radial-gradient(rgb(255 255 255 / 0.07) 1px, transparent 1px);
+    background-size: 18px 18px;
+  }
+}
+
+/* Scrollbars */
 ::-webkit-scrollbar {
-  width: 6px;
-  height: 6px;
+  width: 8px;
+  height: 8px;
 }
 ::-webkit-scrollbar-track {
   background: transparent;
 }
 ::-webkit-scrollbar-thumb {
-  background: #334155;
-  border-radius: 3px;
+  background: theme('colors.slate.800');
+  border-radius: 8px;
+  border: 2px solid transparent;
+  background-clip: content-box;
 }
 ::-webkit-scrollbar-thumb:hover {
-  background: #475569;
+  background: theme('colors.slate.700');
+  background-clip: content-box;
 }
 
-/* CodeMirror dark overrides */
+/* CodeMirror */
 .cm-editor {
   font-size: 13px !important;
+  background: transparent !important;
+}
+.cm-editor .cm-scroller {
+  font-family: theme('fontFamily.mono') !important;
+  line-height: 1.65 !important;
 }
 .cm-editor .cm-gutters {
-  background: #0f172a !important;
-  border-right: 1px solid #1e293b !important;
+  background: transparent !important;
+  border-right: none !important;
+  color: theme('colors.slate.600') !important;
+}
+.cm-editor .cm-activeLine,
+.cm-editor .cm-activeLineGutter {
+  background: rgb(255 255 255 / 0.025) !important;
+}
+.cm-editor.cm-focused {
+  outline: none !important;
+}
+.cm-editor .cm-cursor {
+  border-left-color: theme('colors.blue.300') !important;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    transition-duration: 0.01ms !important;
+  }
 }
