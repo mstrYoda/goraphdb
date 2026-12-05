@@ -1,5 +1,6 @@
 import CodeMirror from '@uiw/react-codemirror'
 import { sql } from '@codemirror/lang-sql'
+import { EditorView } from '@codemirror/view'
 import { Play } from 'lucide-react'
 
 interface Props {
@@ -23,9 +24,9 @@ export default function QueryEditor({ value, onChange, onExecute, loading }: Pro
         <CodeMirror
           value={value}
           onChange={onChange}
-          height="140px"
+          height="180px"
           theme="dark"
-          extensions={[sql()]}
+          extensions={[sql(), EditorView.lineWrapping]}
           basicSetup={{
             lineNumbers: true,
             foldGutter: false,
