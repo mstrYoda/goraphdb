@@ -411,6 +411,12 @@ func (db *DB) executeCypher(ctx context.Context, q *CypherQuery) (*CypherResult,
 
 // executeCypherNormal is the actual execution engine (no EXPLAIN/PROFILE handling).
 func (db *DB) executeCypherNormal(ctx context.Context, q *CypherQuery) (*CypherResult, error) {
+	// COUNT(...) in RETURN: hand off to the aggregation layer (cypher_aggregate.go), which
+	// re-enters here with aggregates stripped to run the actual graph walk unchanged.
+	if hasAggregate(q.Return.Items) {
+		return db.executeAggregateQuery(ctx, q)
+	}
+
 	// If there is an OPTIONAL MATCH, handle it with the left-outer-join path.
 	if q.OptionalMatch != nil {
 		return db.execWithOptionalMatch(ctx, q)
