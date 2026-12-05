@@ -15,7 +15,7 @@ A high-performance, embeddable graph database written in Go. Built on top of [bb
 - **Fluent query builder** — chainable Go API with filtering, pagination, and direction control
 - **Secondary indexes** — O(log N) property lookups with auto-maintenance on single writes
 - **Composite indexes** — multi-property indexes for fast compound lookups (`CreateCompositeIndex("city", "age")`)
-- **Unique constraints** — `CreateUniqueConstraint(label, property)` enforces value uniqueness across nodes with the same label; O(1) lookup via dedicated `idx_unique` bucket; WAL-replicated to followers
+- **Unique constraints** — `CreateUniqueConstraint(label, property)` enforces value uniqueness across nodes with the same label; O(1) lookup via dedicated `idx_unique` bucket; replicated to every node
 - **Bloom filter for HasEdge()** — in-memory probabilistic filter (~1.5 % false positive rate, zero false negatives) avoids disk I/O when edges definitely don't exist; rebuilt from `adj_out` on startup; `graphdb_bloom_negatives_total` Prometheus counter tracks savings
 - **Cypher query language** — read and write support with index-aware execution, LIMIT push-down, ORDER BY + LIMIT heap, query plan caching, `OPTIONAL MATCH`, `EXPLAIN`/`PROFILE`, parameterized queries, `CREATE` for inserting nodes/edges, `MERGE` for upsert (match-or-create) semantics with `ON CREATE SET` / `ON MATCH SET`, `MATCH...SET` for property updates, `MATCH...DELETE` for node removal, `SKIP` for pagination
 - **Query timeout** — `CypherContext`/`CypherWithParamsContext` accept `context.Context` for deadline-based cancellation at scan loop boundaries
@@ -35,12 +35,12 @@ A high-performance, embeddable graph database written in Go. Built on top of [bb
 - **Batch operations** — `AddNodeBatch` / `AddEdgeBatch` for bulk loading with single-fsync transactions
 - **Worker pool** — built-in goroutine pool for concurrent query execution
 - **Optional sharding** — hash-based partitioning across multiple bbolt files; edges co-located with source nodes for single-shard traversals
-- **Single-leader replication** — WAL-based log shipping over gRPC with automatic leader election (hashicorp/raft), follower Applier, and exponential backoff reconnect; WAL group commit (batched fsync) for high write throughput
+- **Raft replication** — every write is a Raft log entry (hashicorp/raft), acknowledged once a majority stored it; acknowledged writes survive the loss of any minority of nodes, including the leader. Atomic transactions and Cypher writes, linearizable / read-your-writes / stale reads, snapshots, runtime membership changes, and `-migrate-to-raft` for existing data
 - **Transparent write forwarding** — followers automatically forward writes to the leader via HTTP; clients can connect to any node
 - **Health check endpoint** — `GET /api/health` returns role-aware status (leader/follower/standalone) for load balancer integration
 - **Cluster status endpoint** — `GET /api/cluster` exposes node ID, role, leader ID, and cluster topology
 - **Cluster dashboard** — React UI page showing per-node stats, role indicators, replication progress bars, and health status with 5-second auto-refresh; aggregator endpoint proxies to all peers
-- **Graceful shutdown** — `SIGTERM`/`SIGINT` signal handler with ordered teardown: HTTP drain (10 s) → Raft/gRPC stop → WAL flush → bbolt close; safe for Kubernetes pod termination and `Ctrl+C`
+- **Graceful shutdown** — `SIGTERM`/`SIGINT` signal handler with ordered teardown: HTTP drain (10 s) → Raft stop → bbolt close; safe for Kubernetes pod termination and `Ctrl+C`
 - **Management UI** — built-in web console with a Cypher query editor, interactive graph visualization (cytoscape.js), index management, and a node/edge explorer
 
 ## Installation
@@ -311,7 +311,7 @@ constraints := db.ListUniqueConstraints() // []UniqueConstraint{{Label:"Person",
 err = db.DropUniqueConstraint("Person", "email")
 ```
 
-Unique constraints are enforced during `AddNodeWithLabels`, `UpdateNode`, `SetNodeProps`, and `AddLabel`. Deleting a node frees its slot. Constraints are persisted in the `unique_meta` bucket and replicated via WAL.
+Unique constraints are enforced during `AddNodeWithLabels`, `UpdateNode`, `SetNodeProps`, and `AddLabel`. Deleting a node frees its slot. Constraints are persisted in the `unique_meta` bucket and replicated to every node; in a cluster, uniqueness is checked inside the Raft state machine, so all nodes reach the same decision.
 
 ### Cypher MERGE (Upsert)
 
@@ -641,135 +641,65 @@ if report.OK() {
 
 ## Replication
 
-GraphDB supports **single-leader replication** with automatic failover. One node accepts all writes (the leader), while multiple read replicas (followers) serve read queries for horizontal read scaling.
+GoraphDB runs as a single-leader cluster replicated with **Raft**
+([hashicorp/raft](https://github.com/hashicorp/raft)). The Raft log *is* the
+replicated write-ahead log: every write is a Raft entry, acknowledged only after
+a majority of nodes stored it and the leader applied it. **Acknowledged writes
+survive the loss of any minority of nodes, including the leader**, and a node
+can only become leader if it has every committed write. Design and rationale:
+[`docs/design/0001-raft-replicated-writes.md`](docs/design/0001-raft-replicated-writes.md).
 
-### Architecture
+Standalone mode (no cluster flags) is unchanged: no Raft, direct bbolt writes,
+optional sharding.
+
+### How it works
 
 ```
-┌─────────────────────────────────────────────────────────────────┐
-│                      Replication Cluster                        │
-│                                                                 │
-│  ┌──────────────┐   gRPC StreamWAL   ┌──────────────┐          │
-│  │    Leader     │ ────────────────► │  Follower 1   │          │
-│  │              │                    │              │          │
-│  │  Writes ──► WAL ──────────────► │  Applier ──► DB│          │
-│  │              │                    └──────────────┘          │
-│  │              │   gRPC StreamWAL   ┌──────────────┐          │
-│  │              │ ────────────────► │  Follower 2   │          │
-│  │              │                    │              │          │
-│  │              │                    │  Applier ──► DB│          │
-│  └──────┬───────┘                    └──────────────┘          │
-│         │                                                       │
-│         │ Raft (leader election only)                           │
-│         └──────── heartbeats ──────── all nodes                 │
-│                                                                 │
-│  Query Router:                                                  │
-│    MATCH  → any node (local)                                    │
-│    CREATE → leader (forwarded via HTTP if received by follower) │
-└─────────────────────────────────────────────────────────────────┘
+ client ─► any node ─(follower: HTTP forward)─► leader
+                                               │ validate, build one command
+                                               │ (IDs from leader-reserved blocks)
+                                               ▼
+                                         raft.Apply(cmd)
+                                               │ replicate to followers' Raft logs,
+                                               │ commit once a majority stored it
+                 ┌─────────────────────────────┼─────────────────────────────┐
+                 ▼                             ▼                             ▼
+          state machine (n1)            state machine (n2)            state machine (n3)
+          apply in log order,           same entries, same            same entries, same
+          one bbolt tx per batch        order, same decisions         order, same decisions
+                 │
+                 ▼
+ leader replies (X-Graphdb-Index) once its own state machine applied the entry
 ```
+
+- **One log, one order.** Every node applies the same committed entries in the
+  same order through the same deterministic state machine, so every node
+  reaches the same state. Validation (missing nodes, unique constraints) runs
+  inside the state machine, so a rejected command is a no-op everywhere.
+- **Exactly once.** The applied Raft index is stored in the same bbolt
+  transaction as the data, so replay after a crash skips entries already applied.
+- **One bbolt file per node.** Raft mode requires `ShardCount = 1`; a
+  committed batch of entries is applied in one bbolt transaction (one fsync per
+  batch), and Raft batches concurrent proposals.
+- **Snapshots.** Each node periodically snapshots its database file and Raft
+  truncates the log behind it. New, wiped or far-behind nodes receive the
+  snapshot, then the log tail.
 
 ### Components
 
 | Component | File(s) | Purpose |
 |---|---|---|
-| **WAL** | `wal.go`, `wal_entry.go` | Append-only log of all committed mutations. Segmented (64 MB), CRC32 checksums, msgpack encoding. Monotonic LSN for ordering. |
-| **Applier** | `applier.go` | Replays WAL entries on followers. Deterministic (uses leader's IDs), idempotent (skips duplicate LSNs), sequential. |
-| **Log Shipping** | `replication/server.go`, `replication/client.go` | gRPC server-streaming RPC. Leader streams WAL entries; follower applies them via the Applier. Auto-reconnect with exponential backoff. |
-| **Leader Election** | `replication/election.go` | hashicorp/raft integration for automatic leader election and failover. Raft is used only for election — data flows through the WAL pipeline. |
-| **Cluster Manager** | `replication/cluster.go` | Orchestrates Raft election, gRPC replication server/client, and role changes. Manages peer addresses and dynamic leader discovery. |
-| **Query Router** | `replication/router.go` | Routes reads locally, forwards writes to the leader via HTTP. Integrates with election for dynamic leader discovery. |
-| **Health & Status** | `server/server.go` | `GET /api/health` (LB readiness) and `GET /api/cluster` (topology introspection) endpoints. |
+| **Write path** | `raft_write.go` | In Raft mode every public write method builds a command and proposes it instead of writing bbolt directly. |
+| **Atomic batches** | `raft_batch.go` | A transaction or a Cypher write query is buffered (with read-your-writes overlay) and proposed as **one** multi-op command at commit. |
+| **State machine** | `raft_fsm.go`, `replication/raft_mode.go` | Applies committed entries in log order on every node; atomic per command, exactly once, deterministic. Hands results back to the proposer. |
+| **Snapshots** | `raft_snapshot.go` | Snapshot = bbolt file at an applied index; restore swaps it in on new or lagging nodes. |
+| **Cluster manager** | `replication/cluster.go`, `replication/election.go` | Starts Raft (TCP transport, `raft-boltdb` log and stable store in `<db>/raft`), tracks the leader and roles. |
+| **Read consistency** | `replication/read_consistency.go`, `server/consistency.go` | `leader` (linearizable), `read-your-writes`, `stale`. |
+| **Membership** | `replication/membership.go`, `server/membership.go` | Join / remove nodes at runtime; joining nodes get a snapshot. |
+| **Write forwarding** | `replication/router.go` | Followers forward writes to the leader over HTTP; clients can talk to any node. |
+| **Migration** | `raft_migrate.go` | `-migrate-to-raft` converts a standalone, sharded or WAL-mode database. |
 
-### Configuration
-
-```go
-// Leader node
-leader, _ := graphdb.Open("./data", graphdb.Options{
-    ShardCount: 4,
-    EnableWAL:  true,
-    Role:       "leader",
-})
-
-// Follower node
-follower, _ := graphdb.Open("./data-replica", graphdb.Options{
-    ShardCount: 4,
-    Role:       "follower",  // rejects all direct writes
-})
-```
-
-### Roles
-
-- **`""` or `"standalone"`** — default, no replication. WAL is optional.
-- **`"leader"`** — accepts writes, records to WAL, ships entries to followers.
-- **`"follower"`** — read-only. All public write methods return `ErrReadOnlyReplica`. Only the internal Applier can write.
-
-Roles can be changed at runtime via `db.SetRole("leader")` — used by the Raft election callback when leadership changes.
-
-### WAL Format
-
-```
-┌──────────┬──────────────────┬──────────┐
-│ 4B length│ msgpack WALEntry  │ 4B CRC32 │  ← one frame
-└──────────┴──────────────────┴──────────┘
-```
-
-- **Segment files**: `wal-0000000000.log`, `wal-0000000001.log`, …
-- **Rotation**: new segment at 64 MB
-- **18 operation types**: AddNode, AddNodeBatch, UpdateNode, SetNodeProps, DeleteNode, AddEdge, AddEdgeBatch, DeleteEdge, UpdateEdge, AddNodeWithLabels, AddLabel, RemoveLabel, CreateIndex, DropIndex, CreateCompositeIndex, DropCompositeIndex, CreateUniqueConstraint, DropUniqueConstraint
-- **Tailing**: WALReader supports live tailing — returns `io.EOF` at the end of the active segment, resumes on next call when new data is appended
-- **Group commit**: Background goroutine batches `fsync` calls (2 ms interval by default); writes are buffered to the OS immediately but fsynced in groups, eliminating per-write fsync serialization that otherwise caps throughput at ~80 ops/s
-
-### Write Forwarding
-
-When a follower's Router receives a write request:
-1. The local DB rejects it with `ErrReadOnlyReplica`
-2. The Router serializes the operation as JSON
-3. The operation is forwarded to the leader's `/api/write` HTTP endpoint
-4. The leader executes it locally and returns the result
-5. The mutation flows back to followers via the WAL → gRPC pipeline
-
-### Running a Cluster (deprecated WAL mode)
-
-The commands below run the deprecated `-replication wal` mode; for the
-default Raft mode see [Raft Replication Mode](#raft-replication-mode-default).
-Start a 3-node WAL cluster using the `graphdb-ui` binary:
-
-```bash
-# Node 1 — will bootstrap as leader
-go run ./cmd/graphdb-ui/ -db ./data1 \
-  -node-id node1 -raft-addr 127.0.0.1:9001 -grpc-addr 127.0.0.1:9101 -replication wal \
-  -bootstrap \
-  -peers "node1@127.0.0.1:9001@127.0.0.1:9101@127.0.0.1:7474,node2@127.0.0.1:9002@127.0.0.1:9102@127.0.0.1:7475,node3@127.0.0.1:9003@127.0.0.1:9103@127.0.0.1:7476" \
-  -addr 127.0.0.1:7474
-
-# Node 2 — follower
-go run ./cmd/graphdb-ui/ -db ./data2 \
-  -node-id node2 -raft-addr 127.0.0.1:9002 -grpc-addr 127.0.0.1:9102 -replication wal \
-  -bootstrap \
-  -peers "node1@127.0.0.1:9001@127.0.0.1:9101@127.0.0.1:7474,node2@127.0.0.1:9002@127.0.0.1:9102@127.0.0.1:7475,node3@127.0.0.1:9003@127.0.0.1:9103@127.0.0.1:7476" \
-  -addr 127.0.0.1:7475
-
-# Node 3 — follower
-go run ./cmd/graphdb-ui/ -db ./data3 \
-  -node-id node3 -raft-addr 127.0.0.1:9003 -grpc-addr 127.0.0.1:9103 -replication wal \
-  -bootstrap \
-  -peers "node1@127.0.0.1:9001@127.0.0.1:9101@127.0.0.1:7474,node2@127.0.0.1:9002@127.0.0.1:9102@127.0.0.1:7475,node3@127.0.0.1:9003@127.0.0.1:9103@127.0.0.1:7476" \
-  -addr 127.0.0.1:7476
-```
-
-Peer format: `id@raft_addr@grpc_addr@http_addr` (comma-separated).
-
-Clients can connect to **any node** — reads are served locally, writes are transparently forwarded to the leader.
-
-### Raft Replication Mode (default)
-
-Every write is a Raft log entry and is acknowledged only after a majority of
-nodes stored it, so **acknowledged writes survive the loss of any minority of
-nodes, including the leader** (design:
-[`docs/design/0001-raft-replicated-writes.md`](docs/design/0001-raft-replicated-writes.md)).
-The older `-replication wal` mode (asynchronous WAL shipping, sections above)
-is deprecated: writes acknowledged but not yet shipped are lost on failover.
+### Running a cluster
 
 ```bash
 # Three nodes, formed together (each lists the others; peer format
@@ -796,7 +726,9 @@ go run ./cmd/graphdb-ui/ -db ./data4 -addr 127.0.0.1:7477 -node-id node4 -raft-a
 | `-raft-rebuild` | | off | Discard this node's database file and rebuild it from the cluster. Done automatically if the file is unreadable. |
 | `-migrate-to-raft DIR` | | — | Convert an existing database (see below) and exit. |
 
-**Writes.** The leader turns each request into one command (IDs come from
+### Writes
+
+The leader turns each request into one command (IDs come from
 blocks reserved through the log), Raft replicates it, and every node's state
 machine applies committed entries in order, with the applied log index
 stored in the same bbolt transaction. Validation (missing nodes, unique
@@ -810,7 +742,7 @@ wrapping `ErrTxConflict` and applies nothing. `DeleteNode` removes the node's
 edges in the same step. Write responses carry `X-Graphdb-Index`, the log
 index of the write.
 
-**Reads.**
+### Reads
 
 | Mode | Served by | Guarantee |
 |---|---|---|
@@ -818,16 +750,18 @@ index of the write.
 | `read-your-writes` | any node | The node first waits until it applied `X-Graphdb-Min-Index` (send the highest `X-Graphdb-Index` you received). The Go SDK does this automatically with `goraphdb.WithReadConsistency(goraphdb.ReadYourWrites)`. |
 | `stale` | any node | No wait; may lag the leader by the replication delay. |
 
-**Snapshots and membership.** Each node snapshots its database periodically
+### Snapshots and membership
+
+Each node snapshots its database periodically
 and Raft deletes the log entries the snapshot covers. A node that is new,
 wiped, or too far behind receives the snapshot and then the log tail. Members:
 `GET /api/cluster/members`, `POST /api/cluster/join`
 (`{"node_id","raft_addr","http_addr"}`), `DELETE /api/cluster/members/{id}`;
 `POST /api/cluster/snapshot` snapshots now.
 
-**Migrating from `-replication wal` or a standalone database.** Raft mode
-needs every byte of data in the log or a snapshot, so a cluster will not start
-on a database that holds data written outside Raft. Convert it once:
+### Migrating to Raft
+
+Raft mode needs every byte of data in the log or a snapshot, so a cluster will not start on a database that holds data written outside Raft. Convert a standalone, sharded or `-replication wal` database once:
 
 ```bash
 # 1. Stop the old cluster. On the node with the most recent data:
@@ -840,6 +774,55 @@ graphdb-ui -migrate-to-raft ./old-data -db ./data1 -node-id node1 -raft-addr 10.
 
 `GET /api/cluster/checksum` returns a hash of the replicated state — nodes at
 the same applied index return the same hash.
+
+### Embedding a cluster in Go
+
+The `graphdb-ui` binary wires all of this up. To run a cluster node inside your
+own process, open a single-shard database and start the cluster manager in Raft
+mode:
+
+```go
+db, _ := graphdb.Open("./data1", graphdb.Options{ShardCount: 1})
+
+cluster, err := replication.StartCluster(db, replication.ClusterConfig{
+    Replication:  replication.ReplicationRaft,
+    NodeID:       "node1",
+    RaftBindAddr: "10.0.0.1:9001",
+    RaftDataDir:  "./data1/raft",
+    HTTPAddr:     "http://10.0.0.1:7474", // used for write forwarding
+    Bootstrap:    true,
+    Peers: []replication.ClusterPeer{
+        {ID: "node1", RaftAddr: "10.0.0.1:9001", HTTPAddr: "http://10.0.0.1:7474"},
+        {ID: "node2", RaftAddr: "10.0.0.2:9001", HTTPAddr: "http://10.0.0.2:7474"},
+        {ID: "node3", RaftAddr: "10.0.0.3:9001", HTTPAddr: "http://10.0.0.3:7474"},
+    },
+})
+if err != nil {
+    log.Fatal(err)
+}
+defer cluster.Close()
+
+// Writes on the leader return after a majority committed them.
+// On a follower they fail with graphdb.ErrReadOnlyReplica; serve the HTTP API
+// (server.New + SetRouter(cluster.Router())) to forward them automatically.
+```
+
+`ClusterConfig.Replication` defaults to the legacy `"wal"` mode when left empty,
+so set it explicitly. Remote clients can use the Go SDK (`sdk/goraphdb`) against
+any node; it supports per-client read consistency
+(`goraphdb.WithReadConsistency(goraphdb.ReadYourWrites)`) and write durability.
+
+### Legacy WAL mode (deprecated)
+
+Before Raft carried the data, Raft only elected a leader and data travelled on
+a separate asynchronous pipeline: leader WAL → gRPC `StreamWAL` → follower
+applier. In that mode a write is acknowledged after the leader's local commit,
+so **writes acknowledged but not yet shipped are lost on failover**, and a
+lagging node can win an election. It is still available with
+`-replication wal` (each node also needs `-grpc-addr`; peers use
+`id@raft_addr@grpc_addr@http_addr`) and with the `Options.Role` /
+`Options.EnableWAL` fields in the Go API, but new deployments should use Raft,
+and existing ones should convert with `-migrate-to-raft` (above).
 
 ### Observability Endpoints
 
@@ -870,8 +853,8 @@ the same applied index return the same hash.
 │   /api/stats · /api/health · /api/cluster · /api/write       │
 ├──────────────────────────────────────────────────────────────┤
 │                     Replication Layer                         │
-│   WAL · gRPC Log Shipping · Applier · Raft Election          │
-│   Query Router · Write Forwarding · Role Management          │
+│   Raft log · state machine · snapshots · membership          │
+│   Read consistency · write forwarding · leader tracking      │
 ├──────────────────────────────────────────────────────────────┤
 │                        Public API                            │
 │   Node/Edge CRUD · Labels · Transactions (Begin/Commit)      │
@@ -967,10 +950,13 @@ npm run deploy                              # build + deploy to goraphdb.com (Cl
 
 | Page | What it does |
 |---|---|
-| **Query Editor** | Write and run Cypher queries with syntax highlighting. Results are shown as a table or as an interactive graph. Includes example queries and keeps a history of past queries. Press `Ctrl+Enter` to execute. |
-| **Dashboard** | See your database at a glance — total nodes, edges, shard count, disk usage, and which indexes are active. Quick links to other pages. |
-| **Index Management** | Create, drop, or rebuild property indexes through the UI. Each index is shown with its type (B+tree) and status. |
-| **Graph Explorer** | Browse all nodes in a paginated list. Click any node to see its properties and a visual graph of its direct connections. Click nodes in the graph to navigate and explore further. |
+| **Query** (`/query`) | Cypher editor with syntax highlighting (`⌘/Ctrl+Enter` to run). Results as a table, an interactive graph (hover to highlight neighbors, click to inspect properties, zoom/fit controls) or raw JSON. Example queries and history. |
+| **Explorer** (`/explorer`) | Paginated node list; click a node to see its properties and its neighborhood as a graph. |
+| **Indexes** (`/indexes`) | Create, drop and rebuild property indexes. |
+| **Overview** (`/dashboard`) | Node, relationship and shard counts, disk size, active indexes and cluster role. |
+| **Cluster** (`/cluster`) | Per-node role, health, stats and replication progress, refreshed automatically. |
+| **Metrics** (`/monitoring`) | Live query, cache, slow-query and error charts from the node's metrics. (The Prometheus endpoint itself is `/metrics`.) |
+| **Slow queries** (`/slow-queries`) | Queries over the slow-query threshold, with duration and row counts. |
 
 ### REST API
 
@@ -1155,8 +1141,12 @@ go test -bench=. -benchmem # benchmarks
 - [x] **Prometheus Metrics** — atomic counters with Prometheus text exposition
 
 ### Phase 2 — Replication & Reliability
-- [x] **Single-Leader Replication** — WAL → gRPC log shipping → follower Applier pipeline with 18 operation types
-- [x] **Leader Election** — hashicorp/raft integration for automatic failover with dynamic role switching
+- [x] **Raft-Replicated Writes** — every mutation is a Raft log entry applied by a deterministic state machine on every node; majority-acknowledged writes ([design 0001](docs/design/0001-raft-replicated-writes.md))
+- [x] **Atomic Transactions & Cypher Writes in a Cluster** — one multi-op Raft command per `Tx` or write query; all-or-nothing on every node
+- [x] **Read Consistency Modes** — `leader` (linearizable), `read-your-writes`, `stale`, per request via header
+- [x] **Snapshots, Membership & Migration** — log compaction, InstallSnapshot for new nodes, join/remove at runtime, `-migrate-to-raft`
+- [x] ~~**Async WAL Log Shipping**~~ — WAL → gRPC → follower applier; superseded by Raft-replicated writes, kept as deprecated `-replication wal`
+- [x] **Leader Election** — hashicorp/raft; only nodes with every committed write can be elected
 - [x] **Query Router** — read/write routing with HTTP write forwarding from followers to leader
 - [x] **Read-Only Replicas** — `writeGuard` on all public write methods, `ErrReadOnlyReplica` sentinel
 - [x] **Health Check Endpoint** — `GET /api/health` with role-aware responses for load balancer routing
@@ -1166,7 +1156,7 @@ go test -bench=. -benchmem # benchmarks
 - [ ] **Authentication & TLS** — user/password auth and encrypted connections for network-exposed deployments
 
 ### Phase 3 — Distributed Cluster
-- [x] **gRPC Inter-Node Protocol** — `StreamWAL` server-streaming RPC for replication with auto-reconnect
+- [x] ~~**gRPC Inter-Node Protocol**~~ — `StreamWAL` RPC of the deprecated WAL mode; Raft mode uses the Raft TCP transport
 - [ ] **Cluster Membership** — node discovery and health checking via gossip protocol (`hashicorp/memberlist`)
 - [ ] **Shard Placement Manager** — catalog of shard→node assignments, stored in its own Raft group
 - [ ] **Distributed Query Coordinator** — route Cypher queries to the correct node(s), scatter-gather for cross-shard queries, merge results
@@ -1178,9 +1168,9 @@ go test -bench=. -benchmem # benchmarks
 - [ ] **Range Indexes** — B+tree range scans for numerical/date properties (`WHERE n.age > 25` without full scan)
 - [ ] **Graph Partitioning** — smarter shard placement (METIS/Fennel) to minimize cross-shard edges
 - [x] **Bloom Filters** — in-memory probabilistic filter for fast `HasEdge()` checks (~1.5% FPR, zero false negatives); rebuilt from `adj_out` on startup; ~1 byte per edge
-- [x] **Unique Constraints** — `CreateUniqueConstraint(label, property)` with O(1) lookup via `idx_unique` bucket; enforced on all write paths; WAL-replicated; Cypher `MERGE` uses constraints for efficient upsert
+- [x] **Unique Constraints** — `CreateUniqueConstraint(label, property)` with O(1) lookup via `idx_unique` bucket; enforced on all write paths and inside the Raft state machine; Cypher `MERGE` uses constraints for efficient upsert
 - [x] **Query Timeout & Cancellation** — context-based cancellation for long-running queries
-- [x] **Graceful Shutdown** — SIGTERM/SIGINT handler with ordered teardown: HTTP drain (10s) → Raft/gRPC stop → WAL flush → bbolt close
+- [x] **Graceful Shutdown** — SIGTERM/SIGINT handler with ordered teardown: HTTP drain (10s) → Raft stop → bbolt close
 - [x] **WAL Group Commit** — batched fsync with background goroutine (2ms interval); eliminates per-write serialization bottleneck
 - [x] **Cypher SET/DELETE** — `MATCH...SET`, `MATCH...DELETE`, `MERGE ON CREATE SET / ON MATCH SET`
 - [ ] **Connection Pooling & Rate Limiting** — protect against runaway queries in multi-tenant setups
