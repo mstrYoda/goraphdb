@@ -224,6 +224,44 @@ func notExpr(inner Expression) Expression {
 }
 
 // ---------------------------------------------------------------------------
+// WITH queries — narrow "rank then expand" two-stage shape
+// ---------------------------------------------------------------------------
+
+// WithClause is the single WITH stage this AST supports.
+//
+//	WITH <var>, COUNT(<expr>) AS <alias> [ORDER BY <items>] [LIMIT <n>]
+type WithClause struct {
+	CarryVar   string     // variable carried into stage 2 (e.g. "e")
+	CountArg   Expression // argument to COUNT(...)
+	CountAlias string     // AS alias for the count
+	OrderBy    []OrderItem
+	Limit      int
+}
+
+// CypherWithQuery is the top-level AST node for the two-stage "rank then
+// expand" query shape:
+//
+//	MATCH <pattern1> [WHERE <expr>]
+//	WITH <var>, COUNT(<expr>) AS <alias> [ORDER BY <items>] [LIMIT <n>]
+//	MATCH <pattern2> [WHERE <expr>]
+//	RETURN <items> [ORDER BY <items>] [SKIP <n>] [LIMIT <n>]
+//
+// pattern2 must be a single-hop pattern whose first node's variable equals
+// WithClause.CarryVar. This is deliberately not general Cypher WITH: exactly
+// one WITH stage, exactly one carried variable, exactly one COUNT.
+type CypherWithQuery struct {
+	Stage1Match MatchClause
+	Stage1Where *Expression
+	With        WithClause
+	Stage2Match MatchClause
+	Stage2Where *Expression
+	Return      ReturnClause
+	OrderBy     []OrderItem
+	Skip        int
+	Limit       int
+}
+
+// ---------------------------------------------------------------------------
 // Write queries — CREATE
 // ---------------------------------------------------------------------------
 
