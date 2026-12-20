@@ -406,9 +406,10 @@ type StorageSpec struct {
 //   - gRPC:  WAL streaming from leader to followers
 //
 // These map to the CLI flags in cmd/graphdb-ui/main.go:
-//   -addr      → HTTP port
-//   -raft-addr → Raft port
-//   -grpc-addr → gRPC port
+//
+//	-addr      → HTTP port
+//	-raft-addr → Raft port
+//	-grpc-addr → gRPC port
 type PortSpec struct {
 	// HTTP is the port for the GoraphDB HTTP API.
 	// Serves: REST API, Cypher queries, health checks (/api/health),

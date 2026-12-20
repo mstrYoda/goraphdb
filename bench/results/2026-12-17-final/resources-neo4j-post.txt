@@ -1,0 +1,9 @@
+backend=neo4j
+phase=post-bench
+timestamp=2026-12-17T07:25:19Z
+container=graphbench-neo4j-1
+image=neo4j:5.26-community
+mem_limit=4294967296
+nano_cpus=4000000000
+--- docker stats (post-bench) ---
+2.597GiB / 4GiB | 64.92% | 1.04% | 140MB / 371MB

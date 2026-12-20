@@ -11,6 +11,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/vmihailenco/msgpack/v5"
 )
 
 // ---------------------------------------------------------------------------
@@ -20,10 +22,19 @@ import (
 // doJSON performs an HTTP request with JSON body and decodes the JSON response
 // into dst. If dst is nil, the response body is discarded.
 func (c *Client) doJSON(ctx context.Context, method, path string, body, dst any) error {
+	return c.doWithAccept(ctx, method, path, body, dst, "application/json", false)
+}
+
+// doMsgpack performs an HTTP request and decodes a msgpack response into dst.
+func (c *Client) doMsgpack(ctx context.Context, method, path string, body, dst any) error {
+	return c.doWithAccept(ctx, method, path, body, dst, "application/x-msgpack", true)
+}
+
+func (c *Client) doWithAccept(ctx context.Context, method, path string, body, dst any, accept string, binary bool) error {
 	ctx, cancel := c.withTimeout(ctx)
 	defer cancel()
 
-	resp, err := c.doRawInner(ctx, method, path, body)
+	resp, err := c.doRawInnerAccept(ctx, method, path, body, accept)
 	if err != nil {
 		return err
 	}
@@ -34,6 +45,12 @@ func (c *Client) doJSON(ctx context.Context, method, path string, body, dst any)
 	}
 
 	if dst != nil {
+		if binary {
+			if err := msgpack.NewDecoder(resp.Body).Decode(dst); err != nil {
+				return fmt.Errorf("goraphdb: failed to decode msgpack response: %w", err)
+			}
+			return nil
+		}
 		if err := json.NewDecoder(resp.Body).Decode(dst); err != nil {
 			return fmt.Errorf("goraphdb: failed to decode response: %w", err)
 		}
@@ -59,6 +76,10 @@ func (c *Client) doRaw(ctx context.Context, method, path string, body any) (*htt
 
 // doRawInner is the core HTTP executor without timeout wrapping.
 func (c *Client) doRawInner(ctx context.Context, method, path string, body any) (*http.Response, error) {
+	return c.doRawInnerAccept(ctx, method, path, body, "application/json")
+}
+
+func (c *Client) doRawInnerAccept(ctx context.Context, method, path string, body any, accept string) (*http.Response, error) {
 	url := c.baseURL + path
 
 	var bodyReader io.Reader
@@ -79,7 +100,7 @@ func (c *Client) doRawInner(ctx context.Context, method, path string, body any) 
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}
-	req.Header.Set("Accept", "application/json")
+	req.Header.Set("Accept", accept)
 	req.Header.Set("User-Agent", c.cfg.userAgent)
 
 	// Set custom headers.

@@ -19,12 +19,72 @@ import (
 //	    fmt.Println(row["n.name"])
 //	}
 func (c *Client) Query(ctx context.Context, cypher string) (*CypherResult, error) {
+	if c.cfg.binaryQueries {
+		return c.QueryBinary(ctx, cypher)
+	}
+	return c.queryCypher(ctx, cypher, false)
+}
+
+// QueryBinary executes a Cypher query and decodes the compact msgpack response
+// from /api/cypher/binary.
+func (c *Client) QueryBinary(ctx context.Context, cypher string) (*CypherResult, error) {
 	body := map[string]string{"query": cypher}
 	var result CypherResult
-	if err := c.doJSON(ctx, http.MethodPost, "/api/cypher", body, &result); err != nil {
+	if err := c.doMsgpack(ctx, http.MethodPost, "/api/cypher/binary", body, &result); err != nil {
 		return nil, err
 	}
 	return &result, nil
+}
+
+// QueryWithGraph is like Query but opts into the server-computed visualization
+// graph payload (nodes + edges between returned nodes).
+func (c *Client) QueryWithGraph(ctx context.Context, cypher string) (*CypherResult, error) {
+	if c.cfg.binaryQueries {
+		body := map[string]string{"query": cypher}
+		var result CypherResult
+		if err := c.doMsgpack(ctx, http.MethodPost, "/api/cypher/binary?graph=true", body, &result); err != nil {
+			return nil, err
+		}
+		return &result, nil
+	}
+	return c.queryCypher(ctx, cypher, true)
+}
+
+func (c *Client) queryCypher(ctx context.Context, cypher string, includeGraph bool) (*CypherResult, error) {
+	path := "/api/cypher"
+	if includeGraph {
+		path += "?graph=true"
+	}
+	body := map[string]string{"query": cypher}
+	var result CypherResult
+	if err := c.doJSON(ctx, http.MethodPost, path, body, &result); err != nil {
+		return nil, err
+	}
+	return &result, nil
+}
+
+// QueryBatch executes multiple Cypher statements in one batch request.
+// Standalone servers commit all mutations atomically in a single transaction;
+// statements execute against the state at the start of the batch.
+func (c *Client) QueryBatch(ctx context.Context, queries []string) ([]*CypherResult, error) {
+	body := map[string]any{"queries": queries}
+	var out struct {
+		Results []CypherResult `json:"results" msgpack:"results"`
+	}
+	var err error
+	if c.cfg.binaryQueries {
+		err = c.doMsgpack(ctx, http.MethodPost, "/api/cypher/batch", body, &out)
+	} else {
+		err = c.doJSON(ctx, http.MethodPost, "/api/cypher/batch", body, &out)
+	}
+	if err != nil {
+		return nil, err
+	}
+	results := make([]*CypherResult, len(out.Results))
+	for i := range out.Results {
+		results[i] = &out.Results[i]
+	}
+	return results, nil
 }
 
 // QueryStream executes a Cypher query and returns a streaming RowIterator.

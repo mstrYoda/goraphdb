@@ -29,32 +29,32 @@ import (
 
 // BenchConfig holds all CLI-driven configuration for the benchmark.
 type BenchConfig struct {
-	Targets      []string
-	WriteTarget  string        // explicit leader target for writes (auto-detected if empty)
-	Duration     time.Duration
-	Writers      int
-	Readers      int
-	SeedNodes    int
-	SeedEdges    int
-	Warmup       time.Duration
-	Cooldown     time.Duration
-	RepProbe     bool // whether to run replication lag probing
-	NoIndexes    bool // skip index creation to test unindexed performance
+	Targets     []string
+	WriteTarget string // explicit leader target for writes (auto-detected if empty)
+	Duration    time.Duration
+	Writers     int
+	Readers     int
+	SeedNodes   int
+	SeedEdges   int
+	Warmup      time.Duration
+	Cooldown    time.Duration
+	RepProbe    bool // whether to run replication lag probing
+	NoIndexes   bool // skip index creation to test unindexed performance
 }
 
 func main() {
 	var (
-		targetsStr    = flag.String("targets", "http://127.0.0.1:7474", "Comma-separated list of GoraphDB HTTP endpoints")
+		targetsStr     = flag.String("targets", "http://127.0.0.1:7474", "Comma-separated list of GoraphDB HTTP endpoints")
 		writeTargetStr = flag.String("write-target", "", "Explicit leader endpoint for writes (auto-detected from cluster if empty)")
-		duration      = flag.Duration("duration", 30*time.Second, "Benchmark duration (e.g. 30s, 1m, 5m)")
-		writers       = flag.Int("writers", 8, "Number of concurrent write goroutines")
-		readers       = flag.Int("readers", 16, "Number of concurrent read goroutines")
-		seedNodeCount = flag.Int("seed-nodes", 200, "Number of nodes to create during warmup")
-		seedEdgeCount = flag.Int("seed-edges", 100, "Number of edges to create during warmup")
-		warmup        = flag.Duration("warmup", 5*time.Second, "Warmup duration before collecting stats")
-		cooldown      = flag.Duration("cooldown", 2*time.Second, "Cooldown duration after stopping writers")
-		noRepProbe    = flag.Bool("no-rep-probe", false, "Disable replication lag probing")
-		noIndexes     = flag.Bool("no-indexes", false, "Skip index creation (test unindexed performance)")
+		duration       = flag.Duration("duration", 30*time.Second, "Benchmark duration (e.g. 30s, 1m, 5m)")
+		writers        = flag.Int("writers", 8, "Number of concurrent write goroutines")
+		readers        = flag.Int("readers", 16, "Number of concurrent read goroutines")
+		seedNodeCount  = flag.Int("seed-nodes", 200, "Number of nodes to create during warmup")
+		seedEdgeCount  = flag.Int("seed-edges", 100, "Number of edges to create during warmup")
+		warmup         = flag.Duration("warmup", 5*time.Second, "Warmup duration before collecting stats")
+		cooldown       = flag.Duration("cooldown", 2*time.Second, "Cooldown duration after stopping writers")
+		noRepProbe     = flag.Bool("no-rep-probe", false, "Disable replication lag probing")
+		noIndexes      = flag.Bool("no-indexes", false, "Skip index creation (test unindexed performance)")
 	)
 	flag.Parse()
 

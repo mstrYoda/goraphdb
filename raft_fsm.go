@@ -133,6 +133,7 @@ var (
 	metaRaftPeerPrefix = "raft_peer:" // + member ID → HTTP address
 
 	schemaIndexPrefix     = "idx\x00"
+	schemaRangePrefix     = "ridx\x00"
 	schemaCompositePrefix = "cidx\x00"
 	schemaMarker          = []byte("schema_v1")
 )
@@ -849,22 +850,16 @@ func (f *fsmApply) createIndex(prop string) error {
 	if err := sb.Put([]byte(schemaIndexPrefix+prop), nil); err != nil {
 		return err
 	}
-	idx := f.tx.Bucket(bucketIdxProp)
-	err = f.tx.Bucket(bucketNodes).ForEach(func(k, v []byte) error {
-		props, err := decodeProps(v)
-		if err != nil {
-			return nil // corrupted entry: skipped identically on every node
-		}
-		val, ok := props[prop]
-		if !ok {
-			return nil
-		}
-		return idx.Put(encodeIndexKey(fmt.Sprintf("%s:%v", prop, val), uint64(decodeNodeID(k))), nil)
-	})
-	if err != nil {
+	if err := sb.Put([]byte(schemaRangePrefix+prop), nil); err != nil {
 		return err
 	}
-	f.afterCommit = append(f.afterCommit, func() { f.db.indexedProps.Store(prop, true) })
+	if err := buildPropertyIndexInTx(f.tx, prop); err != nil {
+		return err
+	}
+	f.afterCommit = append(f.afterCommit, func() {
+		f.db.indexedProps.Store(prop, true)
+		f.db.rangeIndexedProps.Store(prop, true)
+	})
 	return nil
 }
 
@@ -876,10 +871,19 @@ func (f *fsmApply) dropIndex(prop string) error {
 	if err := sb.Delete([]byte(schemaIndexPrefix + prop)); err != nil {
 		return err
 	}
+	if err := sb.Delete([]byte(schemaRangePrefix + prop)); err != nil {
+		return err
+	}
 	if err := deletePrefix(f.tx.Bucket(bucketIdxProp), []byte(prop+":")); err != nil {
 		return err
 	}
-	f.afterCommit = append(f.afterCommit, func() { f.db.indexedProps.Delete(prop) })
+	if err := deletePrefix(f.tx.Bucket(bucketIdxRange), rangeKeyPrefix(prop)); err != nil {
+		return err
+	}
+	f.afterCommit = append(f.afterCommit, func() {
+		f.db.indexedProps.Delete(prop)
+		f.db.rangeIndexedProps.Delete(prop)
+	})
 	return nil
 }
 
@@ -1052,6 +1056,8 @@ func (db *DB) discoverSchema() {
 			switch {
 			case len(key) > len(schemaIndexPrefix) && key[:len(schemaIndexPrefix)] == schemaIndexPrefix:
 				db.indexedProps.Store(key[len(schemaIndexPrefix):], true)
+			case len(key) > len(schemaRangePrefix) && key[:len(schemaRangePrefix)] == schemaRangePrefix:
+				db.rangeIndexedProps.Store(key[len(schemaRangePrefix):], true)
 			case len(key) > len(schemaCompositePrefix) && key[:len(schemaCompositePrefix)] == schemaCompositePrefix:
 				var props []string
 				for _, p := range bytes.Split([]byte(key[len(schemaCompositePrefix):]), []byte{0}) {
@@ -1109,7 +1115,7 @@ func (db *DB) StateChecksum() (applied uint64, sum string, err error) {
 func (s *shard) isEmptyOfIndexes() bool {
 	empty := true
 	_ = s.view(func(tx *bolt.Tx) error {
-		for _, name := range [][]byte{bucketIdxProp, bucketIdxComposite} {
+		for _, name := range [][]byte{bucketIdxProp, bucketIdxRange, bucketIdxComposite} {
 			if k, _ := tx.Bucket(name).Cursor().First(); k != nil {
 				empty = false
 			}

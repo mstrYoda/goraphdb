@@ -1,0 +1,9 @@
+backend=goraphdb
+phase=post-bench
+timestamp=2026-12-17T23:41:22Z
+container=graphbench-goraphdb-1
+image=graphbench-goraphdb:local
+mem_limit=4294967296
+nano_cpus=4000000000
+--- docker stats (post-bench) ---
+48.79MiB / 4GiB | 1.19% | 0.00% | 155MB / 877MB

@@ -26,10 +26,19 @@ type cypherWriter interface {
 }
 
 func (db *DB) newCypherWriter(ctx context.Context) cypherWriter {
+	if b, ok := ctx.Value(sharedCypherBatchKey{}).(*batchCypherWriter); ok && b != nil {
+		return sharedBatchCypherWriter{b: b}
+	}
 	if db.RaftMode() {
 		return raftCypherWriter{newRaftBatch(db, ctx)}
 	}
-	return &directCypherWriter{w: db.Writer(ctx), db: db, gone: map[NodeID]bool{}, goneEdges: map[EdgeID]bool{}}
+	// Single-shard standalone writes are buffered and committed atomically in
+	// one bbolt transaction. Multi-shard and replication-WAL modes retain the
+	// sequential direct writer (WAL ordering and cross-shard routing).
+	if len(db.shards) == 1 && db.wal == nil {
+		return db.newBatchCypherWriter(ctx)
+	}
+	return &directCypherWriter{w: db.Writer(ctx), db: db}
 }
 
 type raftCypherWriter struct{ b *raftBatch }
@@ -68,11 +77,9 @@ func (d *directCypherWriter) addNode(labels []string, props Props) (*Node, error
 	if err != nil {
 		return nil, err
 	}
-	n, err := d.db.getNode(id)
-	if err != nil {
-		return nil, err
-	}
-	return cloneNode(n), nil
+	// Avoid a redundant storage/cache read: we already know the exact node
+	// that was just committed; return an isolated copy for query bindings.
+	return cloneNode(&Node{ID: id, Labels: labels, Props: props}), nil
 }
 
 func (d *directCypherWriter) addEdge(from, to NodeID, label string, props Props) (*Edge, error) {
@@ -97,9 +104,17 @@ func (d *directCypherWriter) deleteNode(id NodeID) error {
 	if err := d.w.DeleteNode(id); err != nil {
 		return err
 	}
+	if d.gone == nil {
+		d.gone = make(map[NodeID]bool)
+	}
 	d.gone[id] = true
-	for _, e := range edges {
-		d.goneEdges[e.ID] = true
+	if len(edges) > 0 {
+		if d.goneEdges == nil {
+			d.goneEdges = make(map[EdgeID]bool)
+		}
+		for _, e := range edges {
+			d.goneEdges[e.ID] = true
+		}
 	}
 	return nil
 }
@@ -110,6 +125,9 @@ func (d *directCypherWriter) deleteEdge(id EdgeID) error {
 	}
 	if err := d.w.DeleteEdge(id); err != nil {
 		return fmt.Errorf("delete edge %d: %w", id, err)
+	}
+	if d.goneEdges == nil {
+		d.goneEdges = make(map[EdgeID]bool)
 	}
 	d.goneEdges[id] = true
 	return nil

@@ -39,6 +39,8 @@ import (
 type parser struct {
 	tokens []Token
 	pos    int
+	write  *CypherWrite // non-nil when a MATCH ... CREATE query was parsed
+	merge  *CypherMerge // non-nil when a MATCH ... MERGE query was parsed
 }
 
 // parsedCypher holds the result of parsing — either a read, write, or merge query.
@@ -77,6 +79,12 @@ func parseCypher(input string) (*parsedCypher, error) {
 	if err != nil {
 		return nil, err
 	}
+	if p.write != nil {
+		return &parsedCypher{write: p.write}, nil
+	}
+	if p.merge != nil {
+		return &parsedCypher{merge: p.merge}, nil
+	}
 	return &parsedCypher{read: q}, nil
 }
 
@@ -113,6 +121,33 @@ func (p *parser) is(kind TokenKind) bool {
 	return p.cur().Kind == kind
 }
 
+// isSoftKeyword reports whether k is a keyword that was added later and must
+// remain usable as a variable/property/label/alias identifier for backward
+// compatibility (e.g. {ends: ...}, n.starts, AS with).
+func isSoftKeyword(k TokenKind) bool {
+	switch k {
+	case tokDistinct, tokWith, tokUnwind, tokContains, tokStarts, tokEnds,
+		tokAll, tokUnion, tokCase, tokWhen, tokThen, tokElse, tokEnd:
+		return true
+	}
+	return false
+}
+
+func isNameToken(k TokenKind) bool {
+	return k == tokIdent || isSoftKeyword(k)
+}
+
+// expectName consumes an identifier or soft keyword token.
+func (p *parser) expectName() (Token, error) {
+	t := p.cur()
+	if !isNameToken(t.Kind) {
+		return t, fmt.Errorf("cypher parser: expected IDENT but got %s at position %d",
+			tokenKindName(t.Kind), t.Pos)
+	}
+	p.pos++
+	return t, nil
+}
+
 // match consumes the current token if it matches the kind, returning true.
 func (p *parser) match(kind TokenKind) bool {
 	if p.is(kind) {
@@ -136,65 +171,178 @@ func (p *parser) parseQuery() (*CypherQuery, error) {
 		q.Explain = ExplainProfile
 	}
 
-	// MATCH
-	if _, err := p.expect(tokMatch); err != nil {
-		return nil, err
-	}
-	pat, err := p.parsePattern()
-	if err != nil {
-		return nil, err
-	}
-	q.Match = MatchClause{Pattern: pat}
-
-	// WHERE (optional)
-	if p.is(tokWhere) {
-		p.advance()
-		expr, err := p.parseExpr()
+	if p.is(tokUnwind) {
+		// UNWIND ... AS x RETURN ... — list row source.
+		un, err := p.parseUnwindClause()
 		if err != nil {
 			return nil, err
 		}
-		q.Where = &expr
-	}
-
-	// OPTIONAL MATCH (optional)
-	if p.is(tokOptional) {
-		p.advance()
+		q.Unwind = un
+	} else {
+		// MATCH
 		if _, err := p.expect(tokMatch); err != nil {
-			return nil, fmt.Errorf("cypher parser: expected MATCH after OPTIONAL")
+			return nil, err
 		}
-		optPat, err := p.parsePattern()
+		matchClause, err := p.parseMatchClause()
 		if err != nil {
 			return nil, err
 		}
-		q.OptionalMatch = &MatchClause{Pattern: optPat}
+		q.Match = matchClause
 
-		// Optional WHERE for the OPTIONAL MATCH.
+		// WHERE (optional)
 		if p.is(tokWhere) {
 			p.advance()
 			expr, err := p.parseExpr()
 			if err != nil {
 				return nil, err
 			}
-			q.OptionalWhere = &expr
+			q.Where = &expr
+		}
+
+		// Additional MATCH ... [WHERE ...] clauses sharing variables.
+		for p.is(tokMatch) {
+			p.advance() // consume MATCH
+			mc, err := p.parseMatchClause()
+			if err != nil {
+				return nil, err
+			}
+			var stageWhere *Expression
+			if p.is(tokWhere) {
+				p.advance()
+				expr, err := p.parseExpr()
+				if err != nil {
+					return nil, err
+				}
+				stageWhere = &expr
+			}
+			q.ExtraMatches = append(q.ExtraMatches, MatchStage{Match: mc, Where: stageWhere})
+		}
+
+		// OPTIONAL MATCH (optional)
+		if p.is(tokOptional) {
+			p.advance()
+			if _, err := p.expect(tokMatch); err != nil {
+				return nil, fmt.Errorf("cypher parser: expected MATCH after OPTIONAL")
+			}
+			optPat, err := p.parsePattern()
+			if err != nil {
+				return nil, err
+			}
+			q.OptionalMatch = &MatchClause{Pattern: optPat}
+
+			// Optional WHERE for the OPTIONAL MATCH.
+			if p.is(tokWhere) {
+				p.advance()
+				expr, err := p.parseExpr()
+				if err != nil {
+					return nil, err
+				}
+				q.OptionalWhere = &expr
+			}
+		}
+
+		// SET (optional) — MATCH ... WHERE ... SET n.prop = val
+		if p.is(tokSet) {
+			items, err := p.parseSetClause()
+			if err != nil {
+				return nil, err
+			}
+			q.Set = items
+		}
+
+		// DELETE (optional) — MATCH ... WHERE ... DELETE n
+		if p.is(tokDelete) {
+			vars, err := p.parseDeleteClause()
+			if err != nil {
+				return nil, err
+			}
+			q.Delete = vars
+		}
+
+		// WITH (optional) — intermediate projection/aggregation stage(s).
+		if p.is(tokWith) {
+			wc, err := p.parseWithClause()
+			if err != nil {
+				return nil, err
+			}
+			q.With = wc
+
+			// Optional UNWIND after WITH (e.g. WITH collect(...) AS xs UNWIND xs AS x).
+			if p.is(tokUnwind) {
+				un, err := p.parseUnwindClause()
+				if err != nil {
+					return nil, err
+				}
+				q.Unwind = un
+			}
+
+			// Additional chained WITH stages, e.g.
+			// WITH p.city AS city WITH city, count(*) AS n WHERE n > 1 ...
+			for p.is(tokWith) {
+				if q.Unwind != nil {
+					return nil, fmt.Errorf("cypher parser: WITH after UNWIND is not supported")
+				}
+				next, err := p.parseWithClause()
+				if err != nil {
+					return nil, err
+				}
+				q.ExtraWiths = append(q.ExtraWiths, next)
+			}
+			if q.Unwind == nil && p.is(tokUnwind) {
+				un, err := p.parseUnwindClause()
+				if err != nil {
+					return nil, err
+				}
+				q.Unwind = un
+			}
 		}
 	}
 
-	// SET (optional) — MATCH ... WHERE ... SET n.prop = val
-	if p.is(tokSet) {
-		items, err := p.parseSetClause()
+	// MATCH ... [MATCH ...] MERGE ... [RETURN ...]
+	if p.is(tokMerge) {
+		if q.OptionalMatch != nil || len(q.Set) > 0 || len(q.Delete) > 0 || q.With != nil || len(q.ExtraWiths) > 0 || q.Unwind != nil {
+			return nil, fmt.Errorf("cypher parser: MERGE after OPTIONAL/SET/DELETE/WITH/UNWIND is not supported")
+		}
+		p.advance() // consume MERGE
+		m, err := p.parseMergeBody(q)
 		if err != nil {
 			return nil, err
 		}
-		q.Set = items
+		p.merge = m
+		return q, nil
 	}
 
-	// DELETE (optional) — MATCH ... WHERE ... DELETE n
-	if p.is(tokDelete) {
-		vars, err := p.parseDeleteClause()
-		if err != nil {
-			return nil, err
+	// MATCH ... [MATCH ...] CREATE ... [RETURN ...] — write query whose
+	// CREATE patterns may reference variables bound by the MATCH clauses.
+	if p.is(tokCreate) {
+		if q.OptionalMatch != nil || len(q.Set) > 0 || len(q.Delete) > 0 || q.With != nil || q.Unwind != nil {
+			return nil, fmt.Errorf("cypher parser: CREATE after OPTIONAL/SET/DELETE/WITH/UNWIND is not supported")
 		}
-		q.Delete = vars
+		p.advance() // consume CREATE
+		w := &CypherWrite{Match: q, Explain: q.Explain}
+		for {
+			cp, err := p.parseCreatePattern()
+			if err != nil {
+				return nil, err
+			}
+			w.Creates = append(w.Creates, cp)
+			if !p.match(tokComma) {
+				break
+			}
+		}
+		if p.is(tokReturn) {
+			ret, err := p.parseReturnClause()
+			if err != nil {
+				return nil, err
+			}
+			w.Return = &ret
+		}
+		if !p.is(tokEOF) {
+			return nil, fmt.Errorf("cypher parser: unexpected token %s at position %d after CREATE",
+				tokenKindName(p.cur().Kind), p.cur().Pos)
+		}
+		p.write = w
+		return q, nil
 	}
 
 	// RETURN
@@ -239,6 +387,19 @@ func (p *parser) parseQuery() (*CypherQuery, error) {
 		q.Limit = n
 	}
 
+	// UNION [ALL] branch chain.
+	if p.is(tokUnion) {
+		p.advance()
+		all := p.match(tokAll)
+		next, err := p.parseQuery()
+		if err != nil {
+			return nil, err
+		}
+		q.UnionAll = all
+		q.UnionNext = next
+		return q, nil
+	}
+
 	// Should be at EOF now.
 	if !p.is(tokEOF) {
 		return nil, fmt.Errorf("cypher parser: unexpected token %s at position %d",
@@ -246,6 +407,65 @@ func (p *parser) parseQuery() (*CypherQuery, error) {
 	}
 
 	return q, nil
+}
+
+// parseMatchClause parses one or more comma-separated MATCH parts:
+//
+//	MATCH (a:Person {name: "A"}), (b:Person {name: "B"}),
+//	      p = shortestPath((a)-[:FOLLOWS*..5]->(b))
+func (p *parser) parseMatchClause() (MatchClause, error) {
+	mc := MatchClause{}
+	first, err := p.parseMatchPart()
+	if err != nil {
+		return mc, err
+	}
+	mc.Pattern = first.Pattern
+	parts := []MatchPart{first}
+	for p.match(tokComma) {
+		part, err := p.parseMatchPart()
+		if err != nil {
+			return mc, err
+		}
+		parts = append(parts, part)
+	}
+	if len(parts) > 1 || first.PathVar != "" {
+		mc.Parts = parts
+	}
+	return mc, nil
+}
+
+// parseMatchPart parses a pattern or a path assignment:
+//
+//	pattern
+//	var = shortestPath(pattern)
+func (p *parser) parseMatchPart() (MatchPart, error) {
+	// Path assignment: IDENT '=' shortestPath '(' pattern ')'
+	if isNameToken(p.cur().Kind) && p.pos+1 < len(p.tokens) && p.tokens[p.pos+1].Kind == tokEq {
+		varName := p.advance().Text
+		p.advance() // '='
+		if p.cur().Kind != tokIdent || !strings.EqualFold(p.cur().Text, "shortestPath") {
+			return MatchPart{}, fmt.Errorf("cypher parser: expected shortestPath(...) after %s = at position %d",
+				varName, p.cur().Pos)
+		}
+		p.advance() // shortestPath
+		if _, err := p.expect(tokLParen); err != nil {
+			return MatchPart{}, err
+		}
+		pat, err := p.parsePattern()
+		if err != nil {
+			return MatchPart{}, err
+		}
+		if _, err := p.expect(tokRParen); err != nil {
+			return MatchPart{}, err
+		}
+		return MatchPart{Pattern: pat, PathVar: varName, IsShortestPath: true}, nil
+	}
+
+	pat, err := p.parsePattern()
+	if err != nil {
+		return MatchPart{}, err
+	}
+	return MatchPart{Pattern: pat}, nil
 }
 
 // ---------------- pattern -------------------------------------------------
@@ -287,14 +507,14 @@ func (p *parser) parseNodePattern() (NodePattern, error) {
 	}
 
 	// Optional variable name.
-	if p.is(tokIdent) {
+	if isNameToken(p.cur().Kind) {
 		np.Variable = p.advance().Text
 	}
 
 	// Optional labels: :Label1:Label2
 	for p.is(tokColon) {
 		p.advance() // consume ':'
-		if !p.is(tokIdent) {
+		if !isNameToken(p.cur().Kind) {
 			return np, fmt.Errorf("cypher parser: expected label name after ':' at position %d", p.cur().Pos)
 		}
 		np.Labels = append(np.Labels, p.advance().Text)
@@ -323,7 +543,7 @@ func (p *parser) parsePropMap() (map[string]any, error) {
 
 	for !p.is(tokRBrace) && !p.is(tokEOF) {
 		// key
-		keyTok, err := p.expect(tokIdent)
+		keyTok, err := p.expectName()
 		if err != nil {
 			return nil, fmt.Errorf("cypher parser: expected property key, got %s", tokenKindName(p.cur().Kind))
 		}
@@ -417,14 +637,14 @@ func (p *parser) parseRelPattern() (RelPattern, error) {
 	}
 
 	// Optional variable: [r ...]
-	if p.is(tokIdent) {
+	if isNameToken(p.cur().Kind) {
 		rp.Variable = p.advance().Text
 	}
 
 	// Optional label: [:FOLLOWS ...]
 	if p.is(tokColon) {
 		p.advance()
-		labelTok, err := p.expect(tokIdent)
+		labelTok, err := p.expectName()
 		if err != nil {
 			return rp, fmt.Errorf("cypher parser: expected relationship label after ':'")
 		}
@@ -454,6 +674,16 @@ func (p *parser) parseRelPattern() (RelPattern, error) {
 				rp.MaxHops = n
 			}
 		}
+	}
+
+	// Optional relationship property map: [:LABEL {k: v}]
+	if p.is(tokLBrace) {
+		p.advance()
+		props, err := p.parsePropMap()
+		if err != nil {
+			return rp, err
+		}
+		rp.Props = props
 	}
 
 	if _, err := p.expect(tokRBracket); err != nil {
@@ -492,6 +722,12 @@ func (p *parser) parseReturnClause() (ReturnClause, error) {
 		return rc, err
 	}
 
+	// Optional DISTINCT: RETURN DISTINCT items.
+	if p.is(tokDistinct) {
+		p.advance()
+		rc.Distinct = true
+	}
+
 	for {
 		item, err := p.parseReturnItem()
 		if err != nil {
@@ -507,17 +743,103 @@ func (p *parser) parseReturnClause() (ReturnClause, error) {
 	return rc, nil
 }
 
+// parseWithClause parses:
+//
+//	WITH [DISTINCT] item [, item]* [WHERE expr] [ORDER BY items] [SKIP n] [LIMIT n]
+func (p *parser) parseWithClause() (*WithClause, error) {
+	wc := &WithClause{}
+
+	if _, err := p.expect(tokWith); err != nil {
+		return nil, err
+	}
+	if p.is(tokDistinct) {
+		p.advance()
+		wc.Distinct = true
+	}
+
+	for {
+		item, err := p.parseReturnItem()
+		if err != nil {
+			return nil, err
+		}
+		wc.Items = append(wc.Items, item)
+		if !p.match(tokComma) {
+			break
+		}
+	}
+
+	// Trailing clauses may appear in any order before RETURN/UNWIND.
+	for {
+		switch p.cur().Kind {
+		case tokWhere:
+			p.advance()
+			expr, err := p.parseExpr()
+			if err != nil {
+				return nil, err
+			}
+			wc.Where = &expr
+		case tokOrder:
+			p.advance()
+			if _, err := p.expect(tokBy); err != nil {
+				return nil, err
+			}
+			items, err := p.parseOrderItems()
+			if err != nil {
+				return nil, err
+			}
+			wc.OrderBy = items
+		case tokSkip:
+			p.advance()
+			tok, err := p.expect(tokInt)
+			if err != nil {
+				return nil, fmt.Errorf("cypher parser: SKIP requires an integer")
+			}
+			n, _ := strconv.Atoi(tok.Text)
+			wc.Skip = n
+		case tokLimit:
+			p.advance()
+			tok, err := p.expect(tokInt)
+			if err != nil {
+				return nil, fmt.Errorf("cypher parser: LIMIT requires an integer")
+			}
+			n, _ := strconv.Atoi(tok.Text)
+			wc.Limit = n
+		default:
+			return wc, nil
+		}
+	}
+}
+
+// parseUnwindClause parses: UNWIND expr AS variable
+func (p *parser) parseUnwindClause() (*UnwindClause, error) {
+	if _, err := p.expect(tokUnwind); err != nil {
+		return nil, err
+	}
+	expr, err := p.parseExpr()
+	if err != nil {
+		return nil, err
+	}
+	if _, err := p.expect(tokAs); err != nil {
+		return nil, fmt.Errorf("cypher parser: UNWIND requires AS <variable>")
+	}
+	varTok, err := p.expectName()
+	if err != nil {
+		return nil, fmt.Errorf("cypher parser: UNWIND requires a variable name after AS")
+	}
+	return &UnwindClause{Expr: expr, Variable: varTok.Text}, nil
+}
+
 func (p *parser) parseReturnItem() (ReturnItem, error) {
 	expr, err := p.parseExpr()
 	if err != nil {
 		return ReturnItem{}, err
 	}
-	ri := ReturnItem{Expr: expr}
+	ri := ReturnItem{Expr: expr, columnName: exprName(expr)}
 
 	// Optional: AS alias
 	if p.is(tokAs) {
 		p.advance()
-		aliasTok, err := p.expect(tokIdent)
+		aliasTok, err := p.expectName()
 		if err != nil {
 			return ri, fmt.Errorf("cypher parser: expected alias after AS")
 		}
@@ -621,6 +943,31 @@ func (p *parser) parseComparison() (Expression, error) {
 		return Expression{}, err
 	}
 
+	// String predicates: CONTAINS, STARTS WITH, ENDS WITH.
+	switch p.cur().Kind {
+	case tokContains:
+		p.advance()
+		right, err := p.parsePrimary()
+		if err != nil {
+			return Expression{}, err
+		}
+		return compExpr(left, OpContains, right), nil
+	case tokStarts, tokEnds:
+		op := OpStartsWith
+		if p.cur().Kind == tokEnds {
+			op = OpEndsWith
+		}
+		p.advance()
+		if _, err := p.expect(tokWith); err != nil {
+			return Expression{}, fmt.Errorf("cypher parser: expected WITH after %s", tokenKindName(p.tokens[p.pos-1].Kind))
+		}
+		right, err := p.parsePrimary()
+		if err != nil {
+			return Expression{}, err
+		}
+		return compExpr(left, op, right), nil
+	}
+
 	var op CompOp
 	switch p.cur().Kind {
 	case tokEq:
@@ -657,15 +1004,20 @@ func (p *parser) parseComparison() (Expression, error) {
 func (p *parser) parsePrimary() (Expression, error) {
 	t := p.cur()
 
+	// CASE expression.
+	if t.Kind == tokCase {
+		return p.parseCaseExpr()
+	}
+
 	// Identifier-led expressions.
-	if t.Kind == tokIdent || t.Kind == tokType {
+	if isNameToken(t.Kind) || t.Kind == tokType {
 		name := t.Text
 		p.advance()
 
 		// ident '.' ident → property access
 		if p.is(tokDot) {
 			p.advance()
-			propTok, err := p.expect(tokIdent)
+			propTok, err := p.expectName()
 			if err != nil {
 				return Expression{}, fmt.Errorf("cypher parser: expected property name after '.'")
 			}
@@ -675,6 +1027,15 @@ func (p *parser) parsePrimary() (Expression, error) {
 		// ident '(' expr ')' → function call
 		if p.is(tokLParen) {
 			p.advance()
+			// count(*) — aggregate over all rows.
+			if p.is(tokStar) {
+				p.advance()
+				if _, err := p.expect(tokRParen); err != nil {
+					return Expression{}, err
+				}
+				return funcCallExpr(name, Expression{Kind: ExprStar}), nil
+			}
+			distinct := p.match(tokDistinct)
 			var args []Expression
 			if !p.is(tokRParen) {
 				arg, err := p.parseExpr()
@@ -693,7 +1054,9 @@ func (p *parser) parsePrimary() (Expression, error) {
 			if _, err := p.expect(tokRParen); err != nil {
 				return Expression{}, err
 			}
-			return funcCallExpr(name, args...), nil
+			call := funcCallExpr(name, args...)
+			call.FuncDistinct = distinct
+			return call, nil
 		}
 
 		// plain ident → variable reference
@@ -704,6 +1067,28 @@ func (p *parser) parsePrimary() (Expression, error) {
 	if t.Kind == tokParam {
 		p.advance()
 		return Expression{Kind: ExprParam, ParamName: t.Text}, nil
+	}
+
+	// List literal: [expr, expr, ...]
+	if t.Kind == tokLBracket {
+		p.advance()
+		var items []Expression
+		if !p.is(tokRBracket) {
+			for {
+				item, err := p.parseExpr()
+				if err != nil {
+					return Expression{}, err
+				}
+				items = append(items, item)
+				if !p.match(tokComma) {
+					break
+				}
+			}
+		}
+		if _, err := p.expect(tokRBracket); err != nil {
+			return Expression{}, err
+		}
+		return Expression{Kind: ExprList, Operands: items}, nil
 	}
 
 	// Literal values.
@@ -732,6 +1117,54 @@ func (p *parser) parsePrimary() (Expression, error) {
 
 	return Expression{}, fmt.Errorf("cypher parser: unexpected token %s at position %d",
 		tokenKindName(t.Kind), t.Pos)
+}
+
+// parseCaseExpr parses both forms of CASE:
+//
+//	CASE WHEN cond THEN value ... [ELSE value] END
+//	CASE expr WHEN value THEN value ... [ELSE value] END
+func (p *parser) parseCaseExpr() (Expression, error) {
+	if _, err := p.expect(tokCase); err != nil {
+		return Expression{}, err
+	}
+	expr := Expression{Kind: ExprCase}
+	if !p.is(tokWhen) {
+		operand, err := p.parseExpr()
+		if err != nil {
+			return Expression{}, err
+		}
+		expr.CaseOperand = &operand
+	}
+	for p.is(tokWhen) {
+		p.advance()
+		when, err := p.parseExpr()
+		if err != nil {
+			return Expression{}, err
+		}
+		if _, err := p.expect(tokThen); err != nil {
+			return Expression{}, fmt.Errorf("cypher parser: CASE WHEN requires THEN")
+		}
+		then, err := p.parseExpr()
+		if err != nil {
+			return Expression{}, err
+		}
+		expr.CaseWhens = append(expr.CaseWhens, CaseWhen{When: when, Then: then})
+	}
+	if len(expr.CaseWhens) == 0 {
+		return Expression{}, fmt.Errorf("cypher parser: CASE requires at least one WHEN clause")
+	}
+	if p.is(tokElse) {
+		p.advance()
+		elseExpr, err := p.parseExpr()
+		if err != nil {
+			return Expression{}, err
+		}
+		expr.CaseElse = &elseExpr
+	}
+	if _, err := p.expect(tokEnd); err != nil {
+		return Expression{}, fmt.Errorf("cypher parser: CASE expression requires END")
+	}
+	return expr, nil
 }
 
 // ---------------- CREATE ---------------------------------------------------
@@ -783,33 +1216,58 @@ func (p *parser) parseCreateQuery() (*CypherWrite, error) {
 	return w, nil
 }
 
-// parseMergeQuery parses:
+// parseMergeQuery parses a standalone MERGE query:
 //
-//	MERGE (n:Label {props}) [RETURN returnItems]
-//
-// MERGE is an upsert operation: it matches an existing node or creates a new one.
-// The node pattern MUST have at least one label for the lookup.
+//	MERGE (n:Label {props}) [ON CREATE SET ...] [ON MATCH SET ...] [RETURN ...]
+//	MERGE (a)-[r:TYPE {props}]->(b) ...
 func (p *parser) parseMergeQuery() (*CypherMerge, error) {
-	m := &CypherMerge{}
-
 	if _, err := p.expect(tokMerge); err != nil {
 		return nil, err
 	}
+	return p.parseMergeBody(nil)
+}
 
-	// Parse the single node pattern.
+// parseMergeBody parses the MERGE pattern, ON CREATE/ON MATCH SET clauses,
+// optional RETURN, and trailing EOF. When match is non-nil the MERGE runs
+// over the bindings produced by that preceding MATCH query.
+func (p *parser) parseMergeBody(match *CypherQuery) (*CypherMerge, error) {
+	m := &CypherMerge{Match: match}
+
+	// Parse the node pattern first. If a relationship pattern follows it,
+	// this is a relationship MERGE.
 	node, err := p.parseNodePattern()
 	if err != nil {
 		return nil, fmt.Errorf("cypher parser: MERGE requires a node pattern: %w", err)
 	}
 
-	if len(node.Labels) == 0 {
-		return nil, fmt.Errorf("cypher parser: MERGE node must have at least one label at position %d", p.cur().Pos)
-	}
-
-	m.Pattern = MergePattern{
-		Variable: node.Variable,
-		Labels:   node.Labels,
-		Props:    node.Props,
+	if p.is(tokDash) || p.is(tokLArrow) {
+		rp, err := p.parseRelPattern()
+		if err != nil {
+			return nil, err
+		}
+		if rp.VarLength {
+			return nil, fmt.Errorf("cypher parser: variable-length MERGE relationship is not supported")
+		}
+		if rp.Label == "" {
+			return nil, fmt.Errorf("cypher parser: MERGE relationship requires a label")
+		}
+		toNode, err := p.parseNodePattern()
+		if err != nil {
+			return nil, err
+		}
+		if p.is(tokDash) || p.is(tokLArrow) {
+			return nil, fmt.Errorf("cypher parser: MERGE supports a single relationship pattern")
+		}
+		m.Relationship = &MergeRelPattern{From: node, Rel: rp, To: toNode}
+	} else {
+		if len(node.Labels) == 0 {
+			return nil, fmt.Errorf("cypher parser: MERGE node must have at least one label at position %d", p.cur().Pos)
+		}
+		m.Pattern = MergePattern{
+			Variable: node.Variable,
+			Labels:   node.Labels,
+			Props:    node.Props,
+		}
 	}
 
 	// Optional ON CREATE SET / ON MATCH SET clauses (may appear in any order).
@@ -932,7 +1390,7 @@ func (p *parser) parseSetItems() ([]SetItem, error) {
 // parseSetItem parses a single property assignment: n.prop = expr
 func (p *parser) parseSetItem() (SetItem, error) {
 	// Variable name.
-	varTok, err := p.expect(tokIdent)
+	varTok, err := p.expectName()
 	if err != nil {
 		return SetItem{}, fmt.Errorf("cypher parser: SET expects a variable name, got %s at position %d",
 			tokenKindName(p.cur().Kind), p.cur().Pos)
@@ -942,7 +1400,7 @@ func (p *parser) parseSetItem() (SetItem, error) {
 		return SetItem{}, fmt.Errorf("cypher parser: SET expects variable.property, missing '.' at position %d", p.cur().Pos)
 	}
 
-	propTok, err := p.expect(tokIdent)
+	propTok, err := p.expectName()
 	if err != nil {
 		return SetItem{}, fmt.Errorf("cypher parser: SET expects a property name after '.', got %s at position %d",
 			tokenKindName(p.cur().Kind), p.cur().Pos)
@@ -980,7 +1438,7 @@ func (p *parser) parseDeleteClause() ([]string, error) {
 
 	var vars []string
 	for {
-		tok, err := p.expect(tokIdent)
+		tok, err := p.expectName()
 		if err != nil {
 			return nil, fmt.Errorf("cypher parser: DELETE expects a variable name, got %s at position %d",
 				tokenKindName(p.cur().Kind), p.cur().Pos)

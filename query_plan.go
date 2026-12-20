@@ -39,9 +39,9 @@ type PlanNode struct {
 
 // QueryPlan is returned by EXPLAIN and PROFILE queries.
 type QueryPlan struct {
-	Root    *PlanNode      // the plan tree root
-	Profile bool           // true if this is a PROFILE (has actual timing/row data)
-	Result  *CypherResult  // non-nil only for PROFILE (the actual query result)
+	Root    *PlanNode     // the plan tree root
+	Profile bool          // true if this is a PROFILE (has actual timing/row data)
+	Result  *CypherResult // non-nil only for PROFILE (the actual query result)
 }
 
 // String returns a human-readable multi-line representation of the plan.

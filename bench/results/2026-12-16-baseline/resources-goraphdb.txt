@@ -1,0 +1,11 @@
+backend=goraphdb
+phase=idle
+timestamp=2026-12-16T20:40:38Z
+container=graphbench-goraphdb-1
+image=graphbench-goraphdb:local
+mem_limit=4294967296
+nano_cpus=4000000000
+--- docker stats (idle) ---
+8.059MiB / 4GiB | 0.20% | 0.00% | 62.2MB / 16.4kB
+--- disk usage ---
+273018906	/data

@@ -155,7 +155,7 @@ func (r *GoraphDBClusterReconciler) reconcileHeadlessService(ctx context.Context
 			// they're healthy (chicken-and-egg: Raft needs peers to elect
 			// a leader, but the health check requires a leader to return "ok").
 			PublishNotReadyAddresses: true,
-			Ports:                   r.headlessServicePorts(cluster),
+			Ports:                    r.headlessServicePorts(cluster),
 		}
 		return nil
 	})

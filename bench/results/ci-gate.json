@@ -1,0 +1,52 @@
+{
+  "checks": {
+    "filter_scan_limit": {
+      "latency_ms": 0.011,
+      "rows": 5,
+      "label_scans_delta": 0,
+      "label_nodes_visited": 0
+    },
+    "fixed_chain": {
+      "latency_ms": 0.029,
+      "rows": 1,
+      "label_scans_delta": 0,
+      "label_nodes_visited": 0
+    },
+    "label_scan_limit": {
+      "latency_ms": 0.009,
+      "rows": 10,
+      "label_scans_delta": 1,
+      "label_nodes_visited": 10
+    },
+    "order_limit": {
+      "latency_ms": 0.012,
+      "rows": 5,
+      "label_scans_delta": 0,
+      "label_nodes_visited": 0
+    },
+    "point_inline": {
+      "latency_ms": 0.194,
+      "rows": 1,
+      "label_scans_delta": 0,
+      "label_nodes_visited": 0
+    },
+    "point_where": {
+      "latency_ms": 0.009,
+      "rows": 1,
+      "label_scans_delta": 0,
+      "label_nodes_visited": 0
+    },
+    "range_where": {
+      "latency_ms": 0.033,
+      "rows": 5,
+      "label_scans_delta": 0,
+      "label_nodes_visited": 0
+    }
+  },
+  "dataset": {
+    "edges": 2,
+    "movie_nodes": 1,
+    "person_nodes": 10000
+  },
+  "timestamp": "2026-12-20T20:16:43Z"
+}

@@ -79,15 +79,15 @@ func (r *GoraphDBClusterReconciler) isClusterBootstrapped(ctx context.Context, c
 // Design decision: we start all pods simultaneously rather than
 // sequentially adding them one at a time. This is because:
 //
-//   1. Hashicorp Raft requires a quorum to elect a leader.
-//      With 3 nodes, quorum=2, so at least 2 must be running.
+//  1. Hashicorp Raft requires a quorum to elect a leader.
+//     With 3 nodes, quorum=2, so at least 2 must be running.
 //
-//   2. StatefulSet's OrderedReady policy already ensures ordered startup:
-//      pod-0 starts first, then pod-1 (after pod-0 is ready), etc.
+//  2. StatefulSet's OrderedReady policy already ensures ordered startup:
+//     pod-0 starts first, then pod-1 (after pod-0 is ready), etc.
 //
-//   3. All nodes pass -bootstrap, so they form the initial Raft cluster
-//      together. This matches GoraphDB's documented 3-node example in
-//      cmd/graphdb-ui/main.go where all nodes start with -bootstrap.
+//  3. All nodes pass -bootstrap, so they form the initial Raft cluster
+//     together. This matches GoraphDB's documented 3-node example in
+//     cmd/graphdb-ui/main.go where all nodes start with -bootstrap.
 //
 // The full desired replica count is returned for bootstrap.
 func getBootstrapPodCount(cluster *goraphdbv1alpha1.GoraphDBCluster) int32 {

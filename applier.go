@@ -874,22 +874,7 @@ func (a *Applier) applyCreateIndex(payload []byte) error {
 	// Build the index on the follower (same logic as leader).
 	for _, s := range a.db.shards {
 		err := s.writeUpdate(context.Background(), func(tx *bolt.Tx) error {
-			idxBucket := tx.Bucket(bucketIdxProp)
-			nodesBucket := tx.Bucket(bucketNodes)
-			return nodesBucket.ForEach(func(k, v []byte) error {
-				props, err := decodeProps(v)
-				if err != nil {
-					return nil
-				}
-				val, ok := props[p.PropName]
-				if !ok {
-					return nil
-				}
-				idxKeyStr := fmt.Sprintf("%s:%v", p.PropName, val)
-				nodeID := decodeNodeID(k)
-				idxKey := encodeIndexKey(idxKeyStr, uint64(nodeID))
-				return idxBucket.Put(idxKey, nil)
-			})
+			return buildPropertyIndexInTx(tx, p.PropName)
 		})
 		if err != nil {
 			return err
@@ -898,7 +883,11 @@ func (a *Applier) applyCreateIndex(payload []byte) error {
 	if err := a.db.putSchema(schemaIndexPrefix+p.PropName, true); err != nil {
 		return err
 	}
+	if err := a.db.putSchema(schemaRangePrefix+p.PropName, true); err != nil {
+		return err
+	}
 	a.db.indexedProps.Store(p.PropName, true)
+	a.db.rangeIndexedProps.Store(p.PropName, true)
 	return nil
 }
 
@@ -924,6 +913,23 @@ func (a *Applier) applyDropIndex(payload []byte) error {
 					return err
 				}
 			}
+
+			rangeBucket := tx.Bucket(bucketIdxRange)
+			if rangeBucket != nil {
+				rprefix := rangeKeyPrefix(p.PropName)
+				rc := rangeBucket.Cursor()
+				var rangeKeys [][]byte
+				for k, _ := rc.Seek(rprefix); k != nil && hasPrefix(k, rprefix); k, _ = rc.Next() {
+					keyCopy := make([]byte, len(k))
+					copy(keyCopy, k)
+					rangeKeys = append(rangeKeys, keyCopy)
+				}
+				for _, k := range rangeKeys {
+					if err := rangeBucket.Delete(k); err != nil {
+						return err
+					}
+				}
+			}
 			return nil
 		})
 		if err != nil {
@@ -933,7 +939,11 @@ func (a *Applier) applyDropIndex(payload []byte) error {
 	if err := a.db.putSchema(schemaIndexPrefix+p.PropName, false); err != nil {
 		return err
 	}
+	if err := a.db.putSchema(schemaRangePrefix+p.PropName, false); err != nil {
+		return err
+	}
 	a.db.indexedProps.Delete(p.PropName)
+	a.db.rangeIndexedProps.Delete(p.PropName)
 	return nil
 }
 
@@ -983,7 +993,12 @@ func (a *Applier) applyCreateUniqueConstraint(payload []byte) error {
 		return nil // already exists
 	}
 
-	// Build unique index from existing data.
+	// Build unique index from existing data, grouped by shard and committed in
+	// bounded batches (same shape as leader-side CreateUniqueConstraint).
+	type uniqueIndexWrite struct {
+		key, val []byte
+	}
+	perShard := make([][]uniqueIndexWrite, len(a.db.shards))
 	seen := make(map[string]NodeID)
 	for _, s := range a.db.shards {
 		err := s.view(func(tx *bolt.Tx) error {
@@ -1009,7 +1024,16 @@ func (a *Applier) applyCreateUniqueConstraint(payload []byte) error {
 					continue
 				}
 				valStr := fmt.Sprintf("%v", val)
+				if existingID, dup := seen[valStr]; dup {
+					return fmt.Errorf("%w: label=%s property=%s value=%q (nodes %d and %d)",
+						ErrUniqueConstraintViolation, p.Label, p.Property, valStr, existingID, nodeID)
+				}
 				seen[valStr] = nodeID
+				shardIdx := int(uint64(nodeID) % uint64(len(a.db.shards)))
+				perShard[shardIdx] = append(perShard[shardIdx], uniqueIndexWrite{
+					key: encodeUniqueKey(p.Label, p.Property, valStr),
+					val: encodeNodeID(nodeID),
+				})
 			}
 			return nil
 		})
@@ -1018,14 +1042,27 @@ func (a *Applier) applyCreateUniqueConstraint(payload []byte) error {
 		}
 	}
 
-	for valStr, nodeID := range seen {
-		target := a.db.shardFor(nodeID)
-		err := target.writeUpdate(context.Background(), func(tx *bolt.Tx) error {
-			idxKey := encodeUniqueKey(p.Label, p.Property, valStr)
-			return tx.Bucket(bucketIdxUnique).Put(idxKey, encodeNodeID(nodeID))
-		})
-		if err != nil {
-			return err
+	const uniqueConstraintBatchSize = 10000
+	for shardIdx, entries := range perShard {
+		target := a.db.shards[shardIdx]
+		for start := 0; start < len(entries); start += uniqueConstraintBatchSize {
+			end := start + uniqueConstraintBatchSize
+			if end > len(entries) {
+				end = len(entries)
+			}
+			batch := entries[start:end]
+			err := target.writeUpdate(context.Background(), func(tx *bolt.Tx) error {
+				idx := tx.Bucket(bucketIdxUnique)
+				for _, e := range batch {
+					if err := idx.Put(e.key, e.val); err != nil {
+						return err
+					}
+				}
+				return nil
+			})
+			if err != nil {
+				return err
+			}
 		}
 	}
 

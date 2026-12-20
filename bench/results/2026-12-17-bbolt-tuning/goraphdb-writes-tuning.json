@@ -1,0 +1,119 @@
+{
+  "backend": "goraphdb",
+  "timestamp": "2026-12-17T08:35:59Z",
+  "warmup_sec": 1,
+  "duration_sec": 5,
+  "concurrency": 16,
+  "reads": [],
+  "writes": [
+    {
+      "id": "create_node",
+      "status": "ok",
+      "validation_rows": 1,
+      "latency": {
+        "ops": 731,
+        "ops_per_sec": 146.1655,
+        "mean_ms": 6.8406,
+        "min_ms": 3.961,
+        "p50_ms": 6.581,
+        "p90_ms": 9.05,
+        "p95_ms": 9.537,
+        "p99_ms": 10.681,
+        "max_ms": 12.192
+      },
+      "throughput": {
+        "ops": 12115,
+        "ops_per_sec": 2419.8146,
+        "mean_ms": 6.611,
+        "min_ms": 2.756,
+        "p50_ms": 6.409,
+        "p90_ms": 8.641,
+        "p95_ms": 9.35,
+        "p99_ms": 11.176,
+        "max_ms": 14.628
+      }
+    },
+    {
+      "id": "set_prop",
+      "status": "ok",
+      "validation_rows": 1,
+      "latency": {
+        "ops": 690,
+        "ops_per_sec": 137.7915,
+        "mean_ms": 7.2565,
+        "min_ms": 4.218,
+        "p50_ms": 7.059,
+        "p90_ms": 9.408,
+        "p95_ms": 9.841,
+        "p99_ms": 10.446,
+        "max_ms": 22.935
+      },
+      "throughput": {
+        "ops": 9500,
+        "ops_per_sec": 1899.236,
+        "mean_ms": 8.4233,
+        "min_ms": 3.654,
+        "p50_ms": 8.298,
+        "p90_ms": 10.941,
+        "p95_ms": 11.864,
+        "p99_ms": 14.822,
+        "max_ms": 22.641
+      }
+    },
+    {
+      "id": "merge_upsert",
+      "status": "ok",
+      "validation_rows": 1,
+      "latency": {
+        "ops": 690,
+        "ops_per_sec": 137.7398,
+        "mean_ms": 7.2591,
+        "min_ms": 4.14,
+        "p50_ms": 7.02,
+        "p90_ms": 9.469,
+        "p95_ms": 10.008,
+        "p99_ms": 12.11,
+        "max_ms": 23.323
+      },
+      "throughput": {
+        "ops": 8952,
+        "ops_per_sec": 1789.0693,
+        "mean_ms": 8.9421,
+        "min_ms": 3.433,
+        "p50_ms": 8.776,
+        "p90_ms": 11.384,
+        "p95_ms": 12.155,
+        "p99_ms": 13.988,
+        "max_ms": 22.698
+      }
+    },
+    {
+      "id": "create_edge",
+      "status": "ok",
+      "validation_rows": 1,
+      "latency": {
+        "ops": 696,
+        "ops_per_sec": 139.0884,
+        "mean_ms": 7.1888,
+        "min_ms": 4.151,
+        "p50_ms": 6.976,
+        "p90_ms": 9.408,
+        "p95_ms": 9.807,
+        "p99_ms": 11.26,
+        "max_ms": 13.763
+      },
+      "throughput": {
+        "ops": 10984,
+        "ops_per_sec": 2196.1239,
+        "mean_ms": 7.2845,
+        "min_ms": 3.115,
+        "p50_ms": 7.071,
+        "p90_ms": 9.488,
+        "p95_ms": 10.242,
+        "p99_ms": 13.013,
+        "max_ms": 17.881
+      }
+    }
+  ],
+  "features": []
+}

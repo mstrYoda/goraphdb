@@ -16,13 +16,13 @@ import (
 type OpType string
 
 const (
-	OpCreateNode  OpType = "CreateNode"
-	OpCreateEdge  OpType = "CreateEdge"
-	OpMergeNode   OpType = "MergeNode"
-	OpUpdateNode  OpType = "UpdateNode"
-	OpPointRead   OpType = "PointRead"
-	OpLabelScan   OpType = "LabelScan"
-	OpTraversal   OpType = "Traversal"
+	OpCreateNode    OpType = "CreateNode"
+	OpCreateEdge    OpType = "CreateEdge"
+	OpMergeNode     OpType = "MergeNode"
+	OpUpdateNode    OpType = "UpdateNode"
+	OpPointRead     OpType = "PointRead"
+	OpLabelScan     OpType = "LabelScan"
+	OpTraversal     OpType = "Traversal"
 	OpNeighborhood  OpType = "Neighborhood"
 	OpIndexedLookup OpType = "IndexedLookup"
 	OpCanaryWrite   OpType = "CanaryWrite"

@@ -189,10 +189,10 @@ func (r *GoraphDBClusterReconciler) buildPodSpec(cluster *goraphdbv1alpha1.Gorap
 					Port: intOrString(httpPort),
 				},
 			},
-			InitialDelaySeconds: 30,   // Wait for DB to open and load shards
-			PeriodSeconds:       10,   // Check every 10s
-			TimeoutSeconds:      5,    // 5s timeout for the HTTP call
-			FailureThreshold:    6,    // 6 failures = 60s before restart
+			InitialDelaySeconds: 30, // Wait for DB to open and load shards
+			PeriodSeconds:       10, // Check every 10s
+			TimeoutSeconds:      5,  // 5s timeout for the HTTP call
+			FailureThreshold:    6,  // 6 failures = 60s before restart
 			SuccessThreshold:    1,
 		},
 
@@ -206,10 +206,10 @@ func (r *GoraphDBClusterReconciler) buildPodSpec(cluster *goraphdbv1alpha1.Gorap
 					Port: intOrString(httpPort),
 				},
 			},
-			InitialDelaySeconds: 10,   // Shorter delay — readiness is less critical than liveness
-			PeriodSeconds:       5,    // Check every 5s for faster failover
+			InitialDelaySeconds: 10, // Shorter delay — readiness is less critical than liveness
+			PeriodSeconds:       5,  // Check every 5s for faster failover
 			TimeoutSeconds:      3,
-			FailureThreshold:    3,    // 3 failures = 15s before removal from endpoints
+			FailureThreshold:    3, // 3 failures = 15s before removal from endpoints
 			SuccessThreshold:    1,
 		},
 
@@ -229,7 +229,7 @@ func (r *GoraphDBClusterReconciler) buildPodSpec(cluster *goraphdbv1alpha1.Gorap
 			InitialDelaySeconds: 5,
 			PeriodSeconds:       5,
 			TimeoutSeconds:      3,
-			FailureThreshold:    60,   // 60 * 5s = 5 minutes max startup time
+			FailureThreshold:    60, // 60 * 5s = 5 minutes max startup time
 			SuccessThreshold:    1,
 		},
 	}
@@ -401,9 +401,9 @@ func (r *GoraphDBClusterReconciler) buildVolumeClaimTemplates(cluster *goraphdbv
 				Labels: commonLabels(cluster),
 			},
 			Spec: corev1.PersistentVolumeClaimSpec{
-			AccessModes: []corev1.PersistentVolumeAccessMode{
-				corev1.ReadWriteMany,
-			},
+				AccessModes: []corev1.PersistentVolumeAccessMode{
+					corev1.ReadWriteMany,
+				},
 				Resources: corev1.VolumeResourceRequirements{
 					Requests: corev1.ResourceList{
 						corev1.ResourceStorage: cluster.Spec.Storage.DataSize,

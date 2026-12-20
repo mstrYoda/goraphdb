@@ -43,7 +43,9 @@ type CacheStats struct {
 const defaultQueryCacheCapacity = 10_000
 
 // queryCache is a bounded LRU cache keyed by query string.
-// Thread-safe via a single mutex (ASTs are tiny, contention is minimal).
+// Reads use a lock-free sync.Map fast path; the mutex-guarded LRU is only
+// touched on cache misses/inserts/evictions so concurrent queries do not
+// contend on a single cache lock.
 type queryCache struct {
 	mu       sync.Mutex
 	items    map[string]*queryCacheEntry
@@ -52,13 +54,20 @@ type queryCache struct {
 	capacity int
 	hits     atomic.Uint64
 	misses   atomic.Uint64
+	fast     sync.Map // map[string]*cachedAST
+}
+
+type cachedAST struct {
+	read  *CypherQuery
+	write *CypherWrite
 }
 
 type queryCacheEntry struct {
-	key  string
-	ast  *CypherQuery
-	prev *queryCacheEntry
-	next *queryCacheEntry
+	key   string
+	ast   *CypherQuery
+	write *CypherWrite
+	prev  *queryCacheEntry
+	next  *queryCacheEntry
 }
 
 func newQueryCache(capacity int) queryCache {
@@ -71,13 +80,24 @@ func newQueryCache(capacity int) queryCache {
 	}
 }
 
-// get returns the cached AST for the query string, or nil if not cached.
+// get returns the cached read AST for the query string, or nil if not cached.
 func (c *queryCache) get(query string) *CypherQuery {
+	if v, ok := c.fast.Load(query); ok {
+		pair := v.(*cachedAST)
+		if pair.read != nil {
+			c.hits.Add(1)
+			return pair.read
+		}
+	}
+	return c.getSlow(query)
+}
+
+func (c *queryCache) getSlow(query string) *CypherQuery {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
 	entry, ok := c.items[query]
-	if !ok {
+	if !ok || entry.ast == nil {
 		c.misses.Add(1)
 		return nil
 	}
@@ -86,19 +106,95 @@ func (c *queryCache) get(query string) *CypherQuery {
 	return entry.ast
 }
 
-// put stores an AST in the cache, evicting the LRU entry if full.
+// getAny returns either a cached read or write AST in one lookup.
+func (c *queryCache) getAny(query string) (*CypherQuery, *CypherWrite) {
+	if v, ok := c.fast.Load(query); ok {
+		pair := v.(*cachedAST)
+		c.hits.Add(1)
+		return pair.read, pair.write
+	}
+	return c.getAnySlow(query)
+}
+
+func (c *queryCache) getAnySlow(query string) (*CypherQuery, *CypherWrite) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	entry, ok := c.items[query]
+	if !ok {
+		c.misses.Add(1)
+		return nil, nil
+	}
+	c.hits.Add(1)
+	c.moveToFront(entry)
+	return entry.ast, entry.write
+}
+
+// getWrite returns the cached write AST for the query string, or nil.
+func (c *queryCache) getWrite(query string) *CypherWrite {
+	if v, ok := c.fast.Load(query); ok {
+		pair := v.(*cachedAST)
+		if pair.write != nil {
+			c.hits.Add(1)
+			return pair.write
+		}
+	}
+	return c.getWriteSlow(query)
+}
+
+func (c *queryCache) getWriteSlow(query string) *CypherWrite {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	entry, ok := c.items[query]
+	if !ok || entry.write == nil {
+		c.misses.Add(1)
+		return nil
+	}
+	c.hits.Add(1)
+	c.moveToFront(entry)
+	return entry.write
+}
+
+// put stores a read AST in the cache, evicting the LRU entry if full.
 func (c *queryCache) put(query string, ast *CypherQuery) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
 	if entry, ok := c.items[query]; ok {
 		entry.ast = ast
+		entry.write = nil
+		c.fast.Store(query, &cachedAST{read: ast})
 		c.moveToFront(entry)
 		return
 	}
 
 	entry := &queryCacheEntry{key: query, ast: ast}
 	c.items[query] = entry
+	c.fast.Store(query, &cachedAST{read: ast})
+	c.pushFront(entry)
+
+	if len(c.items) > c.capacity {
+		c.evictLRU()
+	}
+}
+
+// putWrite stores a write AST in the cache, evicting the LRU entry if full.
+func (c *queryCache) putWrite(query string, w *CypherWrite) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	if entry, ok := c.items[query]; ok {
+		entry.ast = nil
+		entry.write = w
+		c.fast.Store(query, &cachedAST{write: w})
+		c.moveToFront(entry)
+		return
+	}
+
+	entry := &queryCacheEntry{key: query, write: w}
+	c.items[query] = entry
+	c.fast.Store(query, &cachedAST{write: w})
 	c.pushFront(entry)
 
 	if len(c.items) > c.capacity {
@@ -162,6 +258,7 @@ func (c *queryCache) evictLRU() {
 	victim := c.tail
 	c.removeEntry(victim)
 	delete(c.items, victim.key)
+	c.fast.Delete(victim.key)
 }
 
 // PrepareCypher parses a Cypher query string and returns a PreparedQuery
@@ -224,11 +321,11 @@ func (db *DB) ExecutePreparedWithParams(ctx context.Context, pq *PreparedQuery, 
 		}
 
 		// Deep-copy and resolve parameters so the cached AST is not mutated.
-		resolved := *pq.ast
-		if err := resolveParams(&resolved, params); err != nil {
+		resolved := cloneCypherQuery(pq.ast)
+		if err := resolveParams(resolved, params); err != nil {
 			return nil, err
 		}
-		return db.executeCypher(ctx, &resolved)
+		return db.executeCypher(ctx, resolved)
 	})
 }
 

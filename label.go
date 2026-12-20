@@ -2,6 +2,7 @@ package graphdb
 
 import (
 	"context"
+	"errors"
 	"fmt"
 
 	"github.com/vmihailenco/msgpack/v5"
@@ -272,12 +273,50 @@ func (db *DB) GetLabels(id NodeID) ([]string, error) {
 	return labels, err
 }
 
+// countByLabel counts label-index entries without decoding node properties or
+// labels. Used by aggregate count() fast paths (count(*) / count(var)).
+func (db *DB) countByLabel(ctx context.Context, label string) (int64, error) {
+	if db.isClosed() {
+		return 0, fmt.Errorf("graphdb: database is closed")
+	}
+	prefix := encodeLabelIndexPrefix(label)
+	var total int64
+	for _, s := range db.shards {
+		err := s.view(func(tx *bolt.Tx) error {
+			b := tx.Bucket(bucketIdxNodeLabel)
+			if b == nil {
+				return nil
+			}
+			c := b.Cursor()
+			for k, _ := c.Seek(prefix); k != nil && hasPrefix(k, prefix); k, _ = c.Next() {
+				if ctx != nil {
+					if err := ctx.Err(); err != nil {
+						return errContextDone
+					}
+				}
+				if len(k) >= len(prefix)+8 {
+					total++
+				}
+			}
+			return nil
+		})
+		if errors.Is(err, errContextDone) && ctx != nil {
+			return 0, ctx.Err()
+		}
+		if err != nil {
+			return 0, err
+		}
+	}
+	return total, nil
+}
+
 // FindByLabel returns all nodes that have the given label.
 // Uses the idx_node_label index for O(matches) performance.
 func (db *DB) FindByLabel(label string) ([]*Node, error) {
 	if db.isClosed() {
 		return nil, fmt.Errorf("graphdb: database is closed")
 	}
+	db.labelScans.Add(1)
 
 	prefix := encodeLabelIndexPrefix(label)
 	var nodes []*Node
@@ -287,6 +326,8 @@ func (db *DB) FindByLabel(label string) ([]*Node, error) {
 			idxBucket := tx.Bucket(bucketIdxNodeLabel)
 			nodeBucket := tx.Bucket(bucketNodes)
 			labelBucket := tx.Bucket(bucketNodeLabels)
+			nodeLookup := newOrderedNodeLookup(nodeBucket)
+			labelLookup := newOrderedNodeLookup(labelBucket)
 
 			c := idxBucket.Cursor()
 			for k, _ := c.Seek(prefix); k != nil && hasPrefix(k, prefix); k, _ = c.Next() {
@@ -296,7 +337,7 @@ func (db *DB) FindByLabel(label string) ([]*Node, error) {
 				}
 				nodeID := decodeNodeID(nodeIDBytes)
 
-				data := nodeBucket.Get(encodeNodeID(nodeID))
+				data := nodeLookup.get(nodeID)
 				if data == nil {
 					continue
 				}
@@ -306,7 +347,7 @@ func (db *DB) FindByLabel(label string) ([]*Node, error) {
 				}
 
 				var labels []string
-				if ldata := labelBucket.Get(encodeNodeID(nodeID)); ldata != nil {
+				if ldata := labelLookup.get(nodeID); ldata != nil {
 					_ = msgpack.Unmarshal(ldata, &labels)
 				}
 
@@ -320,6 +361,128 @@ func (db *DB) FindByLabel(label string) ([]*Node, error) {
 	}
 
 	return nodes, nil
+}
+
+// forEachByLabel streams all nodes that have the given label through fn,
+// decoding one node at a time. Unlike FindByLabel it does not materialize
+// the whole label, so callers can stop early (LIMIT push-down) by returning
+// a non-nil error from fn such as errLimitReached.
+func (db *DB) forEachByLabel(ctx context.Context, label string, fn func(*Node) error) error {
+	return db.forEachByLabelSelective(ctx, label, true, true, fn)
+}
+
+// forEachByLabelSelective streams label members and only decodes the fields
+// the caller needs (e.g. aggregation/projection over scalar properties skips
+// decoding the per-node label list).
+func (db *DB) forEachByLabelSelective(ctx context.Context, label string, needProps, needLabels bool, fn func(*Node) error) error {
+	return db.forEachByLabelProjected(ctx, label, needProps, needLabels, nil, fn)
+}
+
+// forEachByLabelProjected is forEachByLabelSelective with an optional property
+// projection: when projectProps is non-nil and needProps is true, only those
+// property keys are decoded. The caller must pass every property key any
+// expression in the query can observe. A nil projectProps means decode all
+// properties.
+func (db *DB) forEachByLabelProjected(ctx context.Context, label string, needProps, needLabels bool, projectProps map[string]bool, fn func(*Node) error) error {
+	return db.forEachByLabelProjectedMode(ctx, label, needProps, needLabels, projectProps, false, fn)
+}
+
+// forEachByLabelProjectedReuse streams label members through one reusable Node
+// and Props map. The callback must consume n synchronously and must not retain
+// the pointer. It is used by streaming aggregation/distinct/scalar-top-K scans
+// that project the node to scalar values before storing anything.
+func (db *DB) forEachByLabelProjectedReuse(ctx context.Context, label string, needProps, needLabels bool, projectProps map[string]bool, fn func(*Node) error) error {
+	return db.forEachByLabelProjectedMode(ctx, label, needProps, needLabels, projectProps, true, fn)
+}
+
+func (db *DB) forEachByLabelProjectedMode(ctx context.Context, label string, needProps, needLabels bool, projectProps map[string]bool, reuse bool, fn func(*Node) error) error {
+	if db.isClosed() {
+		return fmt.Errorf("graphdb: database is closed")
+	}
+
+	prefix := encodeLabelIndexPrefix(label)
+	db.labelScans.Add(1)
+	canReuse := reuse && needProps && projectProps != nil && !needLabels
+
+	for _, s := range db.shards {
+		err := s.view(func(tx *bolt.Tx) error {
+			idxBucket := tx.Bucket(bucketIdxNodeLabel)
+			nodeBucket := tx.Bucket(bucketNodes)
+			labelBucket := tx.Bucket(bucketNodeLabels)
+			nodeLookup := newOrderedNodeLookup(nodeBucket)
+			labelLookup := newOrderedNodeLookup(labelBucket)
+			var visited uint64
+			defer func() {
+				if visited > 0 {
+					db.labelNodesVisited.Add(visited)
+				}
+			}()
+			var reuseNode Node
+			var reuseProps Props
+
+			c := idxBucket.Cursor()
+			for k, _ := c.Seek(prefix); k != nil && hasPrefix(k, prefix); k, _ = c.Next() {
+				if ctx != nil && visited&0x3ff == 0 {
+					if err := ctx.Err(); err != nil {
+						return errContextDone
+					}
+				}
+				nodeIDBytes := k[len(prefix):]
+				if len(nodeIDBytes) < 8 {
+					continue
+				}
+				nodeID := decodeNodeID(nodeIDBytes)
+
+				data := nodeLookup.get(nodeID)
+				if data == nil {
+					continue
+				}
+				var n *Node
+				if canReuse {
+					props, err := decodePropsSelectiveInto(data, projectProps, reuseProps)
+					if err != nil {
+						continue
+					}
+					reuseProps = props
+					reuseNode = Node{ID: nodeID, Props: props}
+					n = &reuseNode
+				} else {
+					n = &Node{ID: nodeID}
+					if needProps {
+						var props Props
+						var err error
+						if projectProps != nil {
+							props, err = decodePropsSelective(data, projectProps)
+						} else {
+							props, err = decodeProps(data)
+						}
+						if err != nil {
+							continue
+						}
+						n.Props = props
+					}
+					if needLabels {
+						if ldata := labelLookup.get(nodeID); ldata != nil {
+							_ = msgpack.Unmarshal(ldata, &n.Labels)
+						}
+					}
+				}
+
+				visited++
+				if err := fn(n); err != nil {
+					return err
+				}
+			}
+			return nil
+		})
+		if err != nil {
+			if errors.Is(err, errContextDone) && ctx != nil {
+				return ctx.Err()
+			}
+			return err
+		}
+	}
+	return nil
 }
 
 // HasLabel checks if a node has a specific label.
@@ -348,6 +511,15 @@ func encodeLabelIndexKey(label string, id NodeID) []byte {
 	key[len(b)] = 0x00
 	encodeUint64Into(key[len(b)+1:], uint64(id))
 	return key
+}
+
+func appendLabelIndexKey(dst []byte, label string, id NodeID) []byte {
+	dst = dst[:0]
+	dst = append(dst, label...)
+	dst = append(dst, 0x00)
+	var idb [8]byte
+	putNodeID(idb[:], id)
+	return append(dst, idb[:]...)
 }
 
 // encodeLabelIndexPrefix creates: "Label\x00"

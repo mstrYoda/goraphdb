@@ -22,15 +22,44 @@ const (
 type CypherQuery struct {
 	Explain       ExplainMode // ExplainNone, ExplainOnly, or ExplainProfile
 	Match         MatchClause
-	Where         *Expression  // nil when there is no WHERE
-	OptionalMatch *MatchClause // nil when there is no OPTIONAL MATCH
-	OptionalWhere *Expression  // nil when there is no WHERE after OPTIONAL MATCH
-	Set           []SetItem    // nil when there is no SET
-	Delete        []string     // variable names to delete; nil when no DELETE
-	Return        ReturnClause
-	OrderBy       []OrderItem // nil when there is no ORDER BY
-	Skip          int         // 0 means no skip
-	Limit         int         // 0 means no limit
+	Where         *Expression   // nil when there is no WHERE
+	OptionalMatch *MatchClause  // nil when there is no OPTIONAL MATCH
+	OptionalWhere *Expression   // nil when there is no WHERE after OPTIONAL MATCH
+	Set           []SetItem     // nil when there is no SET
+	Delete        []string      // variable names to delete; nil when no DELETE
+	With          *WithClause   // nil when there is no WITH clause
+	Unwind        *UnwindClause // nil when there is no UNWIND clause
+	ExtraMatches  []MatchStage  // additional MATCH ... [WHERE ...] clauses
+	ExtraWiths    []*WithClause // additional WITH stages after the first
+	// UNION chain: when UnionNext is non-nil this query is one branch and
+	// UnionNext is the following branch. UnionAll is true when the edge to
+	// UnionNext was written UNION ALL (duplicates preserved) rather than UNION.
+	UnionNext *CypherQuery
+	UnionAll  bool
+	Return    ReturnClause
+	OrderBy   []OrderItem // nil when there is no ORDER BY
+	Skip      int         // 0 means no skip
+	Limit     int         // 0 means no limit
+}
+
+// WithClause is an intermediate projection stage:
+//
+//	WITH [DISTINCT] items [WHERE expr] [ORDER BY ...] [SKIP n] [LIMIT n]
+type WithClause struct {
+	Items    []ReturnItem
+	Distinct bool
+	Where    *Expression
+	OrderBy  []OrderItem
+	Skip     int
+	Limit    int
+}
+
+// UnwindClause expands a list expression into one binding row per element:
+//
+//	UNWIND expr AS variable
+type UnwindClause struct {
+	Expr     Expression
+	Variable string
 }
 
 // SetItem represents a single property assignment in a SET clause.
@@ -46,6 +75,30 @@ type SetItem struct {
 // MatchClause holds the pattern that follows the MATCH keyword.
 type MatchClause struct {
 	Pattern Pattern
+	// Parts is populated when MATCH contains comma-separated patterns or
+	// path assignments (e.g. p = shortestPath(...)). When empty, Pattern is
+	// the complete clause.
+	Parts []MatchPart
+}
+
+// MatchStage is one MATCH clause together with its optional WHERE filter.
+type MatchStage struct {
+	Match MatchClause
+	Where *Expression
+}
+
+// MatchPart is one comma-separated element of a MATCH clause.
+type MatchPart struct {
+	Pattern        Pattern
+	PathVar        string // variable bound to the path (p = ...)
+	IsShortestPath bool
+}
+
+// PathValue is the value bound by a path assignment such as
+// p = shortestPath((a)-[:FOLLOWS*..5]->(b)).
+type PathValue struct {
+	Nodes []*Node
+	Edges []*Edge
 }
 
 // ---------------------------------------------------------------------------
@@ -87,11 +140,12 @@ type NodePattern struct {
 //	-[:FOLLOWS]-        → Dir=Both
 type RelPattern struct {
 	Variable  string
-	Label     string    // empty = match any edge label
-	Dir       Direction // Outgoing, Incoming, Both
-	VarLength bool      // true when * is present
-	MinHops   int       // default 1
-	MaxHops   int       // default -1 (unlimited)
+	Label     string         // empty = match any edge label
+	Dir       Direction      // Outgoing, Incoming, Both
+	VarLength bool           // true when * is present
+	MinHops   int            // default 1
+	MaxHops   int            // default -1 (unlimited)
+	Props     map[string]any // inline relationship property constraints
 }
 
 // ---------------------------------------------------------------------------
@@ -100,7 +154,8 @@ type RelPattern struct {
 
 // ReturnClause holds the items after RETURN.
 type ReturnClause struct {
-	Items []ReturnItem
+	Items    []ReturnItem
+	Distinct bool
 }
 
 // ReturnItem is a single expression in the RETURN clause, optionally aliased.
@@ -112,6 +167,10 @@ type ReturnClause struct {
 type ReturnItem struct {
 	Expr  Expression
 	Alias string // "" if no AS
+
+	// columnName caches exprName(Expr) at parse time so repeated query
+	// executions do not allocate column-name strings per row/result.
+	columnName string
 }
 
 // OrderItem is a single expression in ORDER BY.
@@ -137,18 +196,30 @@ const (
 	ExprOr                         // expr OR expr
 	ExprNot                        // NOT expr
 	ExprParam                      // $paramName
+	ExprList                       // [a, b, c]
+	ExprStar                       // * (as in count(*))
+	ExprCase                       // CASE [expr] WHEN ... THEN ... [ELSE ...] END
 )
+
+// CaseWhen is one WHEN/THEN branch of a CASE expression.
+type CaseWhen struct {
+	When Expression
+	Then Expression
+}
 
 // CompOp is a comparison operator.
 type CompOp int
 
 const (
-	OpEq  CompOp = iota // =
-	OpNeq               // <>
-	OpLt                // <
-	OpGt                // >
-	OpLte               // <=
-	OpGte               // >=
+	OpEq         CompOp = iota // =
+	OpNeq                      // <>
+	OpLt                       // <
+	OpGt                       // >
+	OpLte                      // <=
+	OpGte                      // >=
+	OpContains                 // CONTAINS
+	OpStartsWith               // STARTS WITH
+	OpEndsWith                 // ENDS WITH
 )
 
 // Expression is a polymorphic AST node for all expression types.
@@ -167,8 +238,14 @@ type Expression struct {
 	Property string // property key
 
 	// ExprFuncCall
-	FuncName string
-	Args     []Expression
+	FuncName     string
+	Args         []Expression
+	FuncDistinct bool // true for count(DISTINCT x) / collect(DISTINCT x)
+
+	// ExprCase (searched when CaseOperand == nil, simple otherwise)
+	CaseOperand *Expression
+	CaseWhens   []CaseWhen
+	CaseElse    *Expression
 
 	// ExprComparison
 	Left  *Expression
@@ -235,6 +312,8 @@ func notExpr(inner Expression) Expression {
 // Each node may have labels and properties; each relationship has a label,
 // direction, and optional properties.
 type CypherWrite struct {
+	Explain ExplainMode     // EXPLAIN / PROFILE mode
+	Match   *CypherQuery    // optional MATCH clauses binding CREATE endpoints
 	Creates []CreatePattern // one or more comma-separated patterns
 	Return  *ReturnClause   // nil if no RETURN
 }
@@ -268,10 +347,21 @@ type CreatePattern struct {
 // This provides upsert semantics and is typically used with unique constraints
 // to implement "get-or-create" patterns.
 type CypherMerge struct {
-	Pattern     MergePattern  // the node pattern to match or create
-	OnCreateSet []SetItem     // applied when node is created
-	OnMatchSet  []SetItem     // applied when node is matched
-	Return      *ReturnClause // optional RETURN clause
+	Match        *CypherQuery // preceding MATCH clauses (MATCH ... MERGE ...)
+	Pattern      MergePattern // the node pattern to match or create
+	Relationship *MergeRelPattern
+	OnCreateSet  []SetItem     // applied when created
+	OnMatchSet   []SetItem     // applied when matched
+	Return       *ReturnClause // optional RETURN clause
+}
+
+// MergeRelPattern describes a relationship pattern to match or create:
+//
+//	MERGE (a)-[r:TYPE {props}]->(b)
+type MergeRelPattern struct {
+	From NodePattern
+	Rel  RelPattern
+	To   NodePattern
 }
 
 // MergePattern describes a single node to be merged (matched or created).

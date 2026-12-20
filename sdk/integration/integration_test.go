@@ -38,6 +38,11 @@ type testEnv struct {
 // newTestEnv starts a real GoraphDB + HTTP server and returns an SDK client.
 func newTestEnv(t *testing.T) *testEnv {
 	t.Helper()
+	return newTestEnvWithShards(t, 2)
+}
+
+func newTestEnvWithShards(t *testing.T, shards int) *testEnv {
+	t.Helper()
 
 	tmpDir, err := os.MkdirTemp("", "goraphdb-integration-*")
 	if err != nil {
@@ -45,7 +50,7 @@ func newTestEnv(t *testing.T) *testEnv {
 	}
 
 	opts := graphdb.DefaultOptions()
-	opts.ShardCount = 2
+	opts.ShardCount = shards
 	opts.WorkerPoolSize = 4
 	opts.NoSync = true
 
@@ -953,3 +958,56 @@ func itoa(i int) string {
 
 // Ensure the test server satisfies the http.Handler interface at compile time.
 var _ http.Handler = (*server.Server)(nil)
+
+func TestIntegration_CypherBatch(t *testing.T) {
+	env := newTestEnvWithShards(t, 1)
+	ctx := context.Background()
+
+	res, err := env.client.QueryBatch(ctx, []string{
+		`CREATE (a:BatchNode {name: "A"}) RETURN a.name AS name`,
+		`CREATE (b:BatchNode {name: "B"}) RETURN b.name AS name`,
+	})
+	if err != nil {
+		t.Fatalf("QueryBatch: %v", err)
+	}
+	if len(res) != 2 || res[0].Rows[0]["name"] != "A" || res[1].Rows[0]["name"] != "B" {
+		t.Fatalf("QueryBatch results = %+v", res)
+	}
+	// Atomic rollback on failure.
+	if _, err := env.client.QueryBatch(ctx, []string{
+		`CREATE (c:BatchNode {name: "C"}) RETURN c.name AS name`,
+		`THIS IS NOT CYPHER`,
+	}); err == nil {
+		t.Fatal("expected parse error for invalid batch query")
+	}
+	nodes, err := env.client.Query(ctx, `MATCH (n:BatchNode {name: "C"}) RETURN n.name`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(nodes.Rows) != 0 {
+		t.Fatalf("failed batch left partial node: %+v", nodes.Rows)
+	}
+
+	// New Cypher features through binary msgpack queries.
+	bin := newTestEnv(t)
+	bin.client = sdk.New(bin.srv.URL, sdk.WithBinaryQueries())
+	if _, err := bin.client.Query(context.Background(),
+		`CREATE (p:Person {name: "A", age: 30})-[:KNOWS]->(q:Person {name: "B", age: 40})`); err != nil {
+		t.Fatal(err)
+	}
+	feat, err := bin.client.Query(context.Background(),
+		`MATCH (p:Person) RETURN CASE WHEN p.age > 35 THEN "senior" ELSE "junior" END AS bucket, p.name AS name
+		 UNION ALL
+		 MATCH (p:Person) RETURN CASE WHEN p.age > 35 THEN "senior" ELSE "junior" END AS bucket, p.name AS name
+		 ORDER BY name`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(feat.Rows) != 4 {
+		t.Fatalf("binary new feature result = %+v", feat)
+	}
+	distinct, err := bin.client.Query(context.Background(), `MATCH (p:Person) RETURN count(DISTINCT p.name) AS n`)
+	if err != nil || len(distinct.Rows) != 1 || distinct.Rows[0]["n"] != int64(2) {
+		t.Fatalf("binary count distinct = %+v err=%v", distinct, err)
+	}
+}

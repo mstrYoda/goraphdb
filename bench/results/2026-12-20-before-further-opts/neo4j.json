@@ -1,0 +1,558 @@
+{
+  "backend": "neo4j",
+  "timestamp": "2026-12-19T21:12:03Z",
+  "warmup_sec": 1,
+  "duration_sec": 5,
+  "concurrency": 16,
+  "reads": [
+    {
+      "id": "point_name",
+      "status": "ok",
+      "validation_rows": 1,
+      "latency": {
+        "ops": 19366,
+        "ops_per_sec": 3873.0849,
+        "mean_ms": 0.2576,
+        "min_ms": 0.125,
+        "p50_ms": 0.231,
+        "p90_ms": 0.321,
+        "p95_ms": 0.378,
+        "p99_ms": 0.956,
+        "max_ms": 11.845
+      },
+      "throughput": {
+        "ops": 113709,
+        "ops_per_sec": 22740.0318,
+        "mean_ms": 0.703,
+        "min_ms": 0.134,
+        "p50_ms": 0.51,
+        "p90_ms": 0.871,
+        "p95_ms": 1.044,
+        "p99_ms": 2.16,
+        "max_ms": 53.644
+      }
+    },
+    {
+      "id": "point_id",
+      "status": "ok",
+      "validation_rows": 1,
+      "latency": {
+        "ops": 23633,
+        "ops_per_sec": 4726.4107,
+        "mean_ms": 0.211,
+        "min_ms": 0.119,
+        "p50_ms": 0.204,
+        "p90_ms": 0.247,
+        "p95_ms": 0.275,
+        "p99_ms": 0.383,
+        "max_ms": 10.258
+      },
+      "throughput": {
+        "ops": 136830,
+        "ops_per_sec": 27363.6399,
+        "mean_ms": 0.5841,
+        "min_ms": 0.129,
+        "p50_ms": 0.486,
+        "p90_ms": 0.799,
+        "p95_ms": 0.923,
+        "p99_ms": 1.366,
+        "max_ms": 24.227
+      }
+    },
+    {
+      "id": "where_name",
+      "status": "ok",
+      "validation_rows": 1,
+      "latency": {
+        "ops": 23439,
+        "ops_per_sec": 4687.7134,
+        "mean_ms": 0.2128,
+        "min_ms": 0.111,
+        "p50_ms": 0.205,
+        "p90_ms": 0.246,
+        "p95_ms": 0.273,
+        "p99_ms": 0.401,
+        "max_ms": 17.68
+      },
+      "throughput": {
+        "ops": 128996,
+        "ops_per_sec": 25796.8802,
+        "mean_ms": 0.6196,
+        "min_ms": 0.133,
+        "p50_ms": 0.511,
+        "p90_ms": 0.854,
+        "p95_ms": 1.003,
+        "p99_ms": 1.712,
+        "max_ms": 24.012
+      }
+    },
+    {
+      "id": "one_hop",
+      "status": "ok",
+      "validation_rows": 5,
+      "latency": {
+        "ops": 19534,
+        "ops_per_sec": 3906.6973,
+        "mean_ms": 0.2554,
+        "min_ms": 0.136,
+        "p50_ms": 0.238,
+        "p90_ms": 0.303,
+        "p95_ms": 0.344,
+        "p99_ms": 0.493,
+        "max_ms": 32.527
+      },
+      "throughput": {
+        "ops": 123054,
+        "ops_per_sec": 24607.926,
+        "mean_ms": 0.6496,
+        "min_ms": 0.151,
+        "p50_ms": 0.554,
+        "p90_ms": 0.935,
+        "p95_ms": 1.079,
+        "p99_ms": 1.599,
+        "max_ms": 24.796
+      }
+    },
+    {
+      "id": "two_hop",
+      "status": "ok",
+      "validation_rows": 25,
+      "latency": {
+        "ops": 16097,
+        "ops_per_sec": 3219.2383,
+        "mean_ms": 0.3101,
+        "min_ms": 0.197,
+        "p50_ms": 0.298,
+        "p90_ms": 0.357,
+        "p95_ms": 0.412,
+        "p99_ms": 0.548,
+        "max_ms": 11.2
+      },
+      "throughput": {
+        "ops": 84189,
+        "ops_per_sec": 16836.8139,
+        "mean_ms": 0.9497,
+        "min_ms": 0.241,
+        "p50_ms": 0.921,
+        "p90_ms": 1.347,
+        "p95_ms": 1.487,
+        "p99_ms": 1.912,
+        "max_ms": 14.263
+      }
+    },
+    {
+      "id": "three_hop",
+      "status": "ok",
+      "validation_rows": 50,
+      "latency": {
+        "ops": 11574,
+        "ops_per_sec": 2314.7725,
+        "mean_ms": 0.4314,
+        "min_ms": 0.296,
+        "p50_ms": 0.412,
+        "p90_ms": 0.509,
+        "p95_ms": 0.594,
+        "p99_ms": 0.707,
+        "max_ms": 9.393
+      },
+      "throughput": {
+        "ops": 62474,
+        "ops_per_sec": 12492.1646,
+        "mean_ms": 1.2801,
+        "min_ms": 0.375,
+        "p50_ms": 1.153,
+        "p90_ms": 1.898,
+        "p95_ms": 2.138,
+        "p99_ms": 2.79,
+        "max_ms": 10.177
+      }
+    },
+    {
+      "id": "var_len_1_2",
+      "status": "ok",
+      "validation_rows": 30,
+      "latency": {
+        "ops": 14753,
+        "ops_per_sec": 2950.5513,
+        "mean_ms": 0.3384,
+        "min_ms": 0.214,
+        "p50_ms": 0.322,
+        "p90_ms": 0.402,
+        "p95_ms": 0.47,
+        "p99_ms": 0.614,
+        "max_ms": 6.24
+      },
+      "throughput": {
+        "ops": 80255,
+        "ops_per_sec": 16047.4801,
+        "mean_ms": 0.9964,
+        "min_ms": 0.263,
+        "p50_ms": 0.973,
+        "p90_ms": 1.38,
+        "p95_ms": 1.524,
+        "p99_ms": 1.88,
+        "max_ms": 7.379
+      }
+    },
+    {
+      "id": "neighborhood",
+      "status": "ok",
+      "validation_rows": 6,
+      "latency": {
+        "ops": 20707,
+        "ops_per_sec": 4141.2193,
+        "mean_ms": 0.2409,
+        "min_ms": 0.14,
+        "p50_ms": 0.233,
+        "p90_ms": 0.283,
+        "p95_ms": 0.314,
+        "p99_ms": 0.424,
+        "max_ms": 4.824
+      },
+      "throughput": {
+        "ops": 110327,
+        "ops_per_sec": 22062.3137,
+        "mean_ms": 0.7246,
+        "min_ms": 0.162,
+        "p50_ms": 0.63,
+        "p90_ms": 1.069,
+        "p95_ms": 1.241,
+        "p99_ms": 1.925,
+        "max_ms": 32.37
+      }
+    },
+    {
+      "id": "acted_in",
+      "status": "ok",
+      "validation_rows": 1,
+      "latency": {
+        "ops": 21926,
+        "ops_per_sec": 4385.1866,
+        "mean_ms": 0.2275,
+        "min_ms": 0.117,
+        "p50_ms": 0.22,
+        "p90_ms": 0.268,
+        "p95_ms": 0.296,
+        "p99_ms": 0.414,
+        "max_ms": 4.728
+      },
+      "throughput": {
+        "ops": 122897,
+        "ops_per_sec": 24576.8606,
+        "mean_ms": 0.6504,
+        "min_ms": 0.141,
+        "p50_ms": 0.513,
+        "p90_ms": 0.861,
+        "p95_ms": 1.011,
+        "p99_ms": 1.723,
+        "max_ms": 49.516
+      }
+    },
+    {
+      "id": "optional_match",
+      "status": "ok",
+      "validation_rows": 1,
+      "latency": {
+        "ops": 23239,
+        "ops_per_sec": 4647.66,
+        "mean_ms": 0.2146,
+        "min_ms": 0.105,
+        "p50_ms": 0.209,
+        "p90_ms": 0.253,
+        "p95_ms": 0.279,
+        "p99_ms": 0.385,
+        "max_ms": 6.514
+      },
+      "throughput": {
+        "ops": 126311,
+        "ops_per_sec": 25259.9045,
+        "mean_ms": 0.6328,
+        "min_ms": 0.119,
+        "p50_ms": 0.511,
+        "p90_ms": 0.84,
+        "p95_ms": 0.973,
+        "p99_ms": 1.475,
+        "max_ms": 23.759
+      }
+    },
+    {
+      "id": "label_scan",
+      "status": "ok",
+      "validation_rows": 20,
+      "latency": {
+        "ops": 17124,
+        "ops_per_sec": 3424.7173,
+        "mean_ms": 0.2914,
+        "min_ms": 0.172,
+        "p50_ms": 0.278,
+        "p90_ms": 0.335,
+        "p95_ms": 0.379,
+        "p99_ms": 0.528,
+        "max_ms": 5.42
+      },
+      "throughput": {
+        "ops": 95319,
+        "ops_per_sec": 19061.1912,
+        "mean_ms": 0.8388,
+        "min_ms": 0.207,
+        "p50_ms": 0.806,
+        "p90_ms": 1.223,
+        "p95_ms": 1.347,
+        "p99_ms": 1.65,
+        "max_ms": 12.359
+      }
+    },
+    {
+      "id": "filter_scan",
+      "status": "ok",
+      "validation_rows": 20,
+      "latency": {
+        "ops": 17586,
+        "ops_per_sec": 3517.1382,
+        "mean_ms": 0.2838,
+        "min_ms": 0.163,
+        "p50_ms": 0.272,
+        "p90_ms": 0.327,
+        "p95_ms": 0.377,
+        "p99_ms": 0.523,
+        "max_ms": 5.267
+      },
+      "throughput": {
+        "ops": 88222,
+        "ops_per_sec": 17641.9364,
+        "mean_ms": 0.9063,
+        "min_ms": 0.22,
+        "p50_ms": 0.84,
+        "p90_ms": 1.33,
+        "p95_ms": 1.524,
+        "p99_ms": 2.303,
+        "max_ms": 19.882
+      }
+    },
+    {
+      "id": "order_limit",
+      "status": "ok",
+      "validation_rows": 10,
+      "latency": {
+        "ops": 538,
+        "ops_per_sec": 107.4449,
+        "mean_ms": 9.3063,
+        "min_ms": 7.482,
+        "p50_ms": 9.457,
+        "p90_ms": 10.18,
+        "p95_ms": 10.719,
+        "p99_ms": 12.316,
+        "max_ms": 18.528
+      },
+      "throughput": {
+        "ops": 1778,
+        "ops_per_sec": 354.6966,
+        "mean_ms": 45.0652,
+        "min_ms": 7.893,
+        "p50_ms": 21.894,
+        "p90_ms": 84.611,
+        "p95_ms": 87.295,
+        "p99_ms": 93.975,
+        "max_ms": 106.28
+      }
+    }
+  ],
+  "writes": [
+    {
+      "id": "create_node",
+      "status": "ok",
+      "validation_rows": 1,
+      "latency": {
+        "ops": 4868,
+        "ops_per_sec": 973.4469,
+        "mean_ms": 1.0265,
+        "min_ms": 0.688,
+        "p50_ms": 0.977,
+        "p90_ms": 1.177,
+        "p95_ms": 1.323,
+        "p99_ms": 2.031,
+        "max_ms": 8.064
+      },
+      "throughput": {
+        "ops": 39793,
+        "ops_per_sec": 7954.6122,
+        "mean_ms": 2.0104,
+        "min_ms": 1.044,
+        "p50_ms": 1.882,
+        "p90_ms": 2.445,
+        "p95_ms": 2.79,
+        "p99_ms": 3.937,
+        "max_ms": 30.601
+      }
+    },
+    {
+      "id": "set_prop",
+      "status": "ok",
+      "validation_rows": 1,
+      "latency": {
+        "ops": 21761,
+        "ops_per_sec": 4352.0219,
+        "mean_ms": 0.2292,
+        "min_ms": 0.113,
+        "p50_ms": 0.218,
+        "p90_ms": 0.27,
+        "p95_ms": 0.307,
+        "p99_ms": 0.478,
+        "max_ms": 10.52
+      },
+      "throughput": {
+        "ops": 127258,
+        "ops_per_sec": 25448.9298,
+        "mean_ms": 0.6281,
+        "min_ms": 0.134,
+        "p50_ms": 0.514,
+        "p90_ms": 0.848,
+        "p95_ms": 0.977,
+        "p99_ms": 1.434,
+        "max_ms": 23.824
+      }
+    },
+    {
+      "id": "merge_upsert",
+      "status": "ok",
+      "validation_rows": 1,
+      "latency": {
+        "ops": 21823,
+        "ops_per_sec": 4364.5559,
+        "mean_ms": 0.2286,
+        "min_ms": 0.111,
+        "p50_ms": 0.218,
+        "p90_ms": 0.268,
+        "p95_ms": 0.3,
+        "p99_ms": 0.43,
+        "max_ms": 16.69
+      },
+      "throughput": {
+        "ops": 129973,
+        "ops_per_sec": 25991.781,
+        "mean_ms": 0.615,
+        "min_ms": 0.118,
+        "p50_ms": 0.507,
+        "p90_ms": 0.836,
+        "p95_ms": 0.965,
+        "p99_ms": 1.394,
+        "max_ms": 18.502
+      }
+    },
+    {
+      "id": "create_edge",
+      "status": "ok",
+      "validation_rows": 1,
+      "latency": {
+        "ops": 4247,
+        "ops_per_sec": 849.231,
+        "mean_ms": 1.1767,
+        "min_ms": 0.78,
+        "p50_ms": 1.03,
+        "p90_ms": 1.404,
+        "p95_ms": 1.699,
+        "p99_ms": 3.311,
+        "max_ms": 143.984
+      },
+      "throughput": {
+        "ops": 25680,
+        "ops_per_sec": 5134.1025,
+        "mean_ms": 3.1152,
+        "min_ms": 1.075,
+        "p50_ms": 2.098,
+        "p90_ms": 4.937,
+        "p95_ms": 6.244,
+        "p99_ms": 17.252,
+        "max_ms": 159.032
+      }
+    }
+  ],
+  "features": [
+    {
+      "id": "count_nodes",
+      "status": "ok",
+      "rows": 1,
+      "ms": 70.121
+    },
+    {
+      "id": "group_by",
+      "status": "ok",
+      "rows": 10,
+      "ms": 67.924
+    },
+    {
+      "id": "distinct",
+      "status": "ok",
+      "rows": 50,
+      "ms": 36.192
+    },
+    {
+      "id": "with_agg",
+      "status": "ok",
+      "rows": 10,
+      "ms": 48.139
+    },
+    {
+      "id": "unwind",
+      "status": "ok",
+      "rows": 3,
+      "ms": 15.967
+    },
+    {
+      "id": "collect",
+      "status": "ok",
+      "rows": 1,
+      "ms": 26.18
+    },
+    {
+      "id": "shortest_path",
+      "status": "ok",
+      "rows": 1,
+      "ms": 40.357
+    },
+    {
+      "id": "contains",
+      "status": "ok",
+      "rows": 5,
+      "ms": 20.731
+    },
+    {
+      "id": "range_where",
+      "status": "ok",
+      "rows": 20,
+      "ms": 20.743
+    },
+    {
+      "id": "create_path",
+      "status": "ok",
+      "rows": 1,
+      "ms": 21.631
+    },
+    {
+      "id": "merge_create",
+      "status": "ok",
+      "rows": 1,
+      "ms": 20.884
+    },
+    {
+      "id": "update_prop",
+      "status": "ok",
+      "rows": 1,
+      "ms": 23.674
+    },
+    {
+      "id": "delete_node",
+      "status": "ok",
+      "rows": 3162,
+      "ms": 111.16
+    }
+  ],
+  "stress": {
+    "id": "overlapping_set",
+    "workers": 4,
+    "duration_sec": 1,
+    "ops": 2011,
+    "errors": 0,
+    "ops_per_sec": 2000.2041
+  }
+}

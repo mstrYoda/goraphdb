@@ -54,6 +54,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"sort"
 
 	bolt "go.etcd.io/bbolt"
 )
@@ -111,11 +112,13 @@ func (db *DB) CreateUniqueConstraint(label, property string) error {
 	// Phase 1: scan existing nodes to build unique index and check for duplicates.
 	// Collect all (valueStr → nodeID) pairs for nodes with this label+property.
 	seen := make(map[string]NodeID)
+	wanted := map[string]bool{property: true}
 
 	for _, s := range db.shards {
 		err := s.view(func(tx *bolt.Tx) error {
 			lblBucket := tx.Bucket(bucketIdxNodeLabel)
 			nodesBucket := tx.Bucket(bucketNodes)
+			nodeLookup := newOrderedNodeLookup(nodesBucket)
 
 			prefix := encodeLabelIndexPrefix(label)
 			c := lblBucket.Cursor()
@@ -126,11 +129,11 @@ func (db *DB) CreateUniqueConstraint(label, property string) error {
 				}
 				nodeID := decodeNodeID(k[len(prefix):])
 
-				data := nodesBucket.Get(encodeNodeID(nodeID))
+				data := nodeLookup.get(nodeID)
 				if data == nil {
 					continue
 				}
-				props, err := decodeProps(data)
+				props, err := decodePropsSelective(data, wanted)
 				if err != nil {
 					continue
 				}
@@ -140,7 +143,7 @@ func (db *DB) CreateUniqueConstraint(label, property string) error {
 					continue
 				}
 
-				valStr := fmt.Sprintf("%v", val)
+				valStr := valueString(val)
 				if existingID, dup := seen[valStr]; dup {
 					return fmt.Errorf("%w: label=%s property=%s value=%q (nodes %d and %d)",
 						ErrUniqueConstraintViolation, label, property, valStr, existingID, nodeID)
@@ -154,15 +157,46 @@ func (db *DB) CreateUniqueConstraint(label, property string) error {
 		}
 	}
 
-	// Phase 2: write unique index entries into each shard (co-located with node data).
+	// Phase 2: write unique index entries into each shard (co-located with
+	// node data), grouped by shard and committed in bounded batches instead of
+	// one transaction per entry.
+	const uniqueConstraintBatchSize = 10000
+	type uniqueIndexWrite struct {
+		key, val []byte
+	}
+	perShard := make([][]uniqueIndexWrite, len(db.shards))
 	for valStr, nodeID := range seen {
-		target := db.shardFor(nodeID)
-		err := target.writeUpdate(context.Background(), func(tx *bolt.Tx) error {
-			idxKey := encodeUniqueKey(label, property, valStr)
-			return tx.Bucket(bucketIdxUnique).Put(idxKey, encodeNodeID(nodeID))
+		shardIdx := int(uint64(nodeID) % uint64(len(db.shards)))
+		perShard[shardIdx] = append(perShard[shardIdx], uniqueIndexWrite{
+			key: encodeUniqueKey(label, property, valStr),
+			val: encodeNodeID(nodeID),
 		})
-		if err != nil {
-			return fmt.Errorf("graphdb: failed to build unique index: %w", err)
+	}
+	for shardIdx, entries := range perShard {
+		// Write keys in sorted order to avoid random bbolt page churn while
+		// building the unique index in bulk.
+		sort.Slice(entries, func(i, j int) bool {
+			return bytes.Compare(entries[i].key, entries[j].key) < 0
+		})
+		target := db.shards[shardIdx]
+		for start := 0; start < len(entries); start += uniqueConstraintBatchSize {
+			end := start + uniqueConstraintBatchSize
+			if end > len(entries) {
+				end = len(entries)
+			}
+			batch := entries[start:end]
+			err := target.writeUpdate(context.Background(), func(tx *bolt.Tx) error {
+				idx := tx.Bucket(bucketIdxUnique)
+				for _, e := range batch {
+					if err := idx.Put(e.key, e.val); err != nil {
+						return err
+					}
+				}
+				return nil
+			})
+			if err != nil {
+				return fmt.Errorf("graphdb: failed to build unique index: %w", err)
+			}
 		}
 	}
 
@@ -301,7 +335,7 @@ func (db *DB) checkUniqueConstraints(labels []string, props Props, excludeID Nod
 				return true // property not present
 			}
 
-			valStr := fmt.Sprintf("%v", val)
+			valStr := valueString(val)
 			existingID, found := db.lookupUniqueIndex(label, uc.Property, valStr)
 			if found && existingID != excludeID {
 				checkErr = fmt.Errorf("%w: label=%s property=%s value=%q already exists (node %d)",
@@ -344,7 +378,7 @@ func (db *DB) checkUniqueConstraintsInTx(tx *bolt.Tx, labels []string, props Pro
 				return true
 			}
 
-			valStr := fmt.Sprintf("%v", val)
+			valStr := valueString(val)
 			idxKey := encodeUniqueKey(label, uc.Property, valStr)
 
 			existing := idxBucket.Get(idxKey)
@@ -387,7 +421,7 @@ func (db *DB) indexUniqueConstraints(tx *bolt.Tx, nodeID NodeID, labels []string
 			if !ok {
 				return true
 			}
-			valStr := fmt.Sprintf("%v", val)
+			valStr := valueString(val)
 			idxKey := encodeUniqueKey(label, uc.Property, valStr)
 			_ = idxBucket.Put(idxKey, encodeNodeID(nodeID))
 			return true
@@ -418,7 +452,7 @@ func (db *DB) unindexUniqueConstraints(tx *bolt.Tx, nodeID NodeID, labels []stri
 			if !ok {
 				return true
 			}
-			valStr := fmt.Sprintf("%v", val)
+			valStr := valueString(val)
 			idxKey := encodeUniqueKey(label, uc.Property, valStr)
 
 			// Only delete if this node owns the index entry.
@@ -435,7 +469,8 @@ func (db *DB) unindexUniqueConstraints(tx *bolt.Tx, nodeID NodeID, labels []stri
 // lookupUniqueIndex searches all shards for a unique index entry.
 // Returns (nodeID, true) if found, or (0, false) if not.
 func (db *DB) lookupUniqueIndex(label, property, valueStr string) (NodeID, bool) {
-	idxKey := encodeUniqueKey(label, property, valueStr)
+	var keyBuf [96]byte
+	idxKey := appendUniqueKey(keyBuf[:0], label, property, valueStr)
 
 	for _, s := range db.shards {
 		var found bool
@@ -465,16 +500,42 @@ func (db *DB) lookupUniqueIndex(label, property, valueStr string) (NodeID, bool)
 //
 // Returns the node if found, or nil if no node matches.
 func (db *DB) FindByUniqueConstraint(label, property string, value any) (*Node, error) {
+	return db.findByUniqueConstraint(label, property, value, false)
+}
+
+// findByUniqueConstraint supports shared=true for internal scalar-projection
+// query paths that never expose or mutate the returned Node pointer.
+func (db *DB) findByUniqueConstraint(label, property string, value any, shared bool) (*Node, error) {
 	if db.isClosed() {
 		return nil, fmt.Errorf("graphdb: database is closed")
 	}
 
-	valStr := fmt.Sprintf("%v", value)
+	valStr := valueString(value)
+	cache, _ := db.lookupCacheForRead()
+	key := lookupCacheKey{kind: 0, label: label, prop: property, value: valStr}
+	if entry, ok := cache.get(key); ok {
+		if entry.single == 0 {
+			return nil, nil
+		}
+		if shared {
+			return db.getNodeShared(entry.single)
+		}
+		return db.getNode(entry.single)
+	}
 	nodeID, found := db.lookupUniqueIndex(label, property, valStr)
+	if cache.epoch == db.readEpoch.Load() {
+		var single NodeID
+		if found {
+			single = nodeID
+		}
+		cache.put(key, lookupCacheEntry{single: single})
+	}
 	if !found {
 		return nil, nil
 	}
-
+	if shared {
+		return db.getNodeShared(nodeID)
+	}
 	return db.getNode(nodeID)
 }
 
@@ -506,18 +567,18 @@ func (db *DB) discoverUniqueConstraints() {
 // Key encoding helpers
 // ---------------------------------------------------------------------------
 
+// appendUniqueKey appends "Label\x00Property\x00ValueStr" to dst.
+func appendUniqueKey(dst []byte, label, property, valueStr string) []byte {
+	dst = append(dst, label...)
+	dst = append(dst, 0)
+	dst = append(dst, property...)
+	dst = append(dst, 0)
+	return append(dst, valueStr...)
+}
+
 // encodeUniqueKey creates: "Label\x00Property\x00ValueStr"
 func encodeUniqueKey(label, property, valueStr string) []byte {
-	// label + \x00 + property + \x00 + valueStr
-	key := make([]byte, len(label)+1+len(property)+1+len(valueStr))
-	n := copy(key, label)
-	key[n] = 0x00
-	n++
-	n += copy(key[n:], property)
-	key[n] = 0x00
-	n++
-	copy(key[n:], valueStr)
-	return key
+	return appendUniqueKey(make([]byte, 0, len(label)+1+len(property)+1+len(valueStr)), label, property, valueStr)
 }
 
 // encodeUniquePrefix creates: "Label\x00Property\x00" for prefix scanning.

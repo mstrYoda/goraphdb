@@ -1,0 +1,11 @@
+backend=neo4j
+phase=idle
+timestamp=2026-12-20T10:45:03Z
+container=graphbench-neo4j-1
+image=neo4j:5.26-community
+mem_limit=4294967296
+nano_cpus=4000000000
+--- docker stats (idle) ---
+2.342GiB / 4GiB | 58.55% | 1.49% | 178MB / 7.01MB
+--- disk usage ---
+596246695	/data

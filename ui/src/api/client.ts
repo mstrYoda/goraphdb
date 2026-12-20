@@ -33,7 +33,7 @@ export const api = {
 
   // ── Cypher ─────────────────────────────────────────────────────────
   executeCypher: (query: string) =>
-    fetchJSON<CypherResponse>('/cypher', {
+    fetchJSON<CypherResponse>('/cypher?graph=true', {
       method: 'POST',
       body: JSON.stringify({ query }),
     }),

@@ -156,11 +156,11 @@ func (s *Snapshot) CypherWithParams(ctx context.Context, query string, params ma
 
 		ast := parsed.read
 		if len(params) > 0 {
-			resolved := *ast
-			if err := resolveParams(&resolved, params); err != nil {
+			resolved := cloneCypherQuery(ast)
+			if err := resolveParams(resolved, params); err != nil {
 				return nil, err
 			}
-			ast = &resolved
+			ast = resolved
 		}
 
 		return s.db.executeCypher(ctx, ast)

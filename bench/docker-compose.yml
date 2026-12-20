@@ -1,0 +1,73 @@
+name: graphbench
+
+# All three databases are given identical resource limits (4 CPUs, 4 GB RAM)
+# and are benchmarked one at a time on the same host, against the same
+# deterministic dataset (100k Person + 10k Movie nodes, 500k FOLLOWS + 50k
+# ACTED_IN edges), with a host-resident Go driver.
+
+services:
+  goraphdb:
+    build:
+      context: ..
+      dockerfile: bench/Dockerfile.goraphdb
+    image: graphbench-goraphdb:local
+    command: ["-db", "/data", "-addr", ":7474"]
+    ports:
+      - "7474:7474"
+    cpus: 4
+    mem_limit: 4g
+    volumes:
+      - goraphdb_data:/data
+      - ./dataset/out:/dataset:ro
+
+  neo4j:
+    image: neo4j:5.26-community
+    ports:
+      - "7475:7474"
+      - "7476:7687"
+    cpus: 4
+    mem_limit: 4g
+    environment:
+      - NEO4J_AUTH=neo4j/benchpass
+      - NEO4J_server_memory_heap_initial__size=2g
+      - NEO4J_server_memory_heap_max__size=2g
+      - NEO4J_server_memory_pagecache_size=1g
+    volumes:
+      - neo4j_data:/data
+      - ./dataset/out:/dataset:ro
+
+  age:
+    image: apache/age:release_PG17_1.7.0
+    ports:
+      - "5455:5432"
+    cpus: 4
+    mem_limit: 4g
+    environment:
+      - POSTGRES_USER=bench
+      - POSTGRES_PASSWORD=bench
+      - POSTGRES_DB=bench
+    command:
+      - postgres
+      - -c
+      - shared_preload_libraries=age
+      - -c
+      - shared_buffers=1GB
+      - -c
+      - work_mem=64MB
+      - -c
+      - maintenance_work_mem=1GB
+      - -c
+      - effective_cache_size=3GB
+      - -c
+      - max_connections=200
+    volumes:
+      - age_data:/var/lib/postgresql/data
+      - ./dataset/out:/dataset:ro
+
+volumes:
+  goraphdb_data:
+    name: graphbench_goraphdb_data
+  neo4j_data:
+    name: graphbench_neo4j_data
+  age_data:
+    name: graphbench_age_data

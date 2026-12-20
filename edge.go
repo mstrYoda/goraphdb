@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"sort"
 
 	bolt "go.etcd.io/bbolt"
 )
@@ -173,13 +174,31 @@ func (db *DB) AddEdgeBatch(edges []Edge) ([]EdgeID, error) {
 	ids := make([]EdgeID, len(edges))
 
 	if len(db.shards) == 1 {
-		// Single-shard fast path: everything in one transaction.
+		// Single-shard fast path: everything in one transaction. Reuse
+		// encoding/key buffers across the batch; bbolt copies keys/values on
+		// Put, so they can be overwritten by the next edge immediately.
 		s := db.shards[0]
+		var idxKey []byte
+		var edgeIDKey [8]byte
+		var adjKey [16]byte
+		type adjWrite struct {
+			key [16]byte
+			off int
+			len int
+		}
+		outAdj := make([]adjWrite, 0, len(edges))
+		inAdj := make([]adjWrite, 0, len(edges))
 		err := s.writeUpdate(context.Background(), func(tx *bolt.Tx) error {
 			edgeBucket := tx.Bucket(bucketEdges)
 			adjOutBucket := tx.Bucket(bucketAdjOut)
 			adjInBucket := tx.Bucket(bucketAdjIn)
 			idxBucket := tx.Bucket(bucketIdxEdgeTyp)
+			// bbolt stores value slices by reference, so each distinct value
+			// must live in its own region. One arena per batch amortizes the
+			// allocations while keeping every edge/adjacency value disjoint.
+			arena := make([]byte, 0, len(edges)*96)
+			outAdj = outAdj[:0]
+			inAdj = inAdj[:0]
 
 			for i := range edges {
 				id := s.allocEdgeID()
@@ -188,31 +207,57 @@ func (db *DB) AddEdgeBatch(edges []Edge) ([]EdgeID, error) {
 				e := &edges[i]
 				e.ID = id
 
-				edgeData, err := encodeEdge(e)
+				start := len(arena)
+				var err error
+				arena, err = appendEdge(arena, e)
 				if err != nil {
 					return err
 				}
-				if err := edgeBucket.Put(encodeEdgeID(id), edgeData); err != nil {
+				if err := edgeBucket.Put(putEdgeID(edgeIDKey[:], id), arena[start:len(arena)]); err != nil {
 					return err
 				}
 
-				// Outgoing adjacency.
-				if err := adjOutBucket.Put(
-					encodeAdjKey(e.From, id),
-					encodeAdjValue(e.To, e.Label),
-				); err != nil {
-					return err
-				}
+				// Defer adjacency writes so each bucket receives keys in sorted
+				// order: random target IDs in adj_in otherwise cause heavy
+				// bbolt B-tree page churn during batch loads.
+				putNodeID(adjKey[0:8], e.From)
+				putEdgeID(adjKey[8:16], id)
+				start = len(arena)
+				var idb [8]byte
+				arena = append(arena, putNodeID(idb[:], e.To)...)
+				arena = append(arena, e.Label...)
+				outAdj = append(outAdj, adjWrite{key: adjKey, off: start, len: len(arena) - start})
+
 				// Incoming adjacency (same shard).
-				if err := adjInBucket.Put(
-					encodeAdjKey(e.To, id),
-					encodeAdjValue(e.From, e.Label),
-				); err != nil {
-					return err
-				}
+				putNodeID(adjKey[0:8], e.To)
+				putEdgeID(adjKey[8:16], id)
+				start = len(arena)
+				arena = append(arena, putNodeID(idb[:], e.From)...)
+				arena = append(arena, e.Label...)
+				inAdj = append(inAdj, adjWrite{key: adjKey, off: start, len: len(arena) - start})
 
 				// Edge type index.
-				if err := idxBucket.Put(encodeIndexKey(e.Label, uint64(id)), nil); err != nil {
+				idxKey = appendLabelIndexKey(idxKey[:0], e.Label, NodeID(id))
+				if err := idxBucket.Put(idxKey, nil); err != nil {
+					return err
+				}
+			}
+
+			sort.Slice(outAdj, func(i, j int) bool {
+				return bytes.Compare(outAdj[i].key[:], outAdj[j].key[:]) < 0
+			})
+			for i := range outAdj {
+				w := &outAdj[i]
+				if err := adjOutBucket.Put(w.key[:], arena[w.off:w.off+w.len]); err != nil {
+					return err
+				}
+			}
+			sort.Slice(inAdj, func(i, j int) bool {
+				return bytes.Compare(inAdj[i].key[:], inAdj[j].key[:]) < 0
+			})
+			for i := range inAdj {
+				w := &inAdj[i]
+				if err := adjInBucket.Put(w.key[:], arena[w.off:w.off+w.len]); err != nil {
 					return err
 				}
 			}
@@ -224,12 +269,14 @@ func (db *DB) AddEdgeBatch(edges []Edge) ([]EdgeID, error) {
 		}
 		s.edgeCount.Add(uint64(len(edges)))
 		// WAL: log the batch.
-		walEdges := make([]WALBatchEdge, len(edges))
-		for i, e := range edges {
-			walEdges[i] = WALBatchEdge{ID: e.ID, From: e.From, To: e.To, Label: e.Label, Props: e.Props}
-		}
-		if err := db.walAppend(OpAddEdgeBatch, WALAddEdgeBatch{Edges: walEdges}); err != nil {
-			return nil, err
+		if db.wal != nil {
+			walEdges := make([]WALBatchEdge, len(edges))
+			for i, e := range edges {
+				walEdges[i] = WALBatchEdge{ID: e.ID, From: e.From, To: e.To, Label: e.Label, Props: e.Props}
+			}
+			if err := db.walAppend(OpAddEdgeBatch, WALAddEdgeBatch{Edges: walEdges}); err != nil {
+				return nil, err
+			}
 		}
 		// Update bloom filter for all edges in the batch.
 		if db.edgeBloom != nil {
@@ -318,12 +365,14 @@ func (db *DB) AddEdgeBatch(edges []Edge) ([]EdgeID, error) {
 	}
 
 	// WAL: log the batch.
-	walEdges := make([]WALBatchEdge, len(edges))
-	for i, e := range edges {
-		walEdges[i] = WALBatchEdge{ID: e.ID, From: e.From, To: e.To, Label: e.Label, Props: e.Props}
-	}
-	if err := db.walAppend(OpAddEdgeBatch, WALAddEdgeBatch{Edges: walEdges}); err != nil {
-		return nil, err
+	if db.wal != nil {
+		walEdges := make([]WALBatchEdge, len(edges))
+		for i, e := range edges {
+			walEdges[i] = WALBatchEdge{ID: e.ID, From: e.From, To: e.To, Label: e.Label, Props: e.Props}
+		}
+		if err := db.walAppend(OpAddEdgeBatch, WALAddEdgeBatch{Edges: walEdges}); err != nil {
+			return nil, err
+		}
 	}
 
 	// Update bloom filter for all edges in the batch.
@@ -686,6 +735,44 @@ func (db *DB) EdgesByLabel(label string) ([]*Edge, error) {
 	return edges, nil
 }
 
+// getEdgesForNodeTx reads a node's edges from an existing read transaction on
+// a single-shard database (adjacency and edge data are co-located).
+func (db *DB) getEdgesForNodeTx(tx *bolt.Tx, id NodeID, dir Direction) []*Edge {
+	prefix := encodeNodeID(id)
+	edgeBucket := tx.Bucket(bucketEdges)
+	var edges []*Edge
+	collect := func(bucketName []byte) {
+		b := tx.Bucket(bucketName)
+		if b == nil {
+			return
+		}
+		edgeLookup := newOrderedEdgeLookup(edgeBucket)
+		c := b.Cursor()
+		for k, _ := c.Seek(prefix); k != nil && bytes.HasPrefix(k, prefix); k, _ = c.Next() {
+			if len(k) < 16 {
+				continue
+			}
+			_, edgeID := decodeAdjKey(k[:16])
+			data := edgeLookup.get(edgeID)
+			if data == nil {
+				continue
+			}
+			edge, err := decodeEdge(data)
+			if err != nil {
+				continue
+			}
+			edges = append(edges, edge)
+		}
+	}
+	if dir == Outgoing || dir == Both {
+		collect(bucketAdjOut)
+	}
+	if dir == Incoming || dir == Both {
+		collect(bucketAdjIn)
+	}
+	return edges
+}
+
 // verifyNodeExists checks if a node exists.
 func (db *DB) verifyNodeExists(id NodeID) error {
 	s := db.shardFor(id)
@@ -708,6 +795,14 @@ func (db *DB) verifyNodeExists(id NodeID) error {
 // The only exception is that for Incoming edges, we need to fetch the full Edge data
 // from the source shard (since edge data lives with the source node).
 func (db *DB) getEdgesForNode(id NodeID, dir Direction) ([]*Edge, error) {
+	if len(db.shards) == 1 {
+		var edges []*Edge
+		err := db.shards[0].view(func(tx *bolt.Tx) error {
+			edges = db.getEdgesForNodeTx(tx, id, dir)
+			return nil
+		})
+		return edges, err
+	}
 	s := db.shardFor(id)
 	prefix := encodeNodeID(id)
 	var edges []*Edge

@@ -1,0 +1,9 @@
+backend=age
+phase=post-bench
+timestamp=2026-12-16T20:52:15Z
+container=graphbench-age-1
+image=apache/age:release_PG17_1.7.0
+mem_limit=4294967296
+nano_cpus=4000000000
+--- docker stats (post-bench) ---
+182MiB / 4GiB | 4.44% | 0.02% | 86.9MB / 705MB

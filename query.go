@@ -10,12 +10,12 @@ type Query struct {
 	db         *DB
 	startID    *NodeID
 	direction  Direction
-	edgeLabels []string     // follow only these edge labels (empty = all)
-	nodeFilter NodeFilter   // filter nodes in results
-	edgeFilter EdgeFilter   // filter edges during traversal
-	maxDepth   int          // maximum traversal depth
-	limit      int          // max number of results
-	offset     int          // skip first N results
+	edgeLabels []string      // follow only these edge labels (empty = all)
+	nodeFilter NodeFilter    // filter nodes in results
+	edgeFilter EdgeFilter    // filter edges during traversal
+	maxDepth   int           // maximum traversal depth
+	limit      int           // max number of results
+	offset     int           // skip first N results
 	traversal  TraversalType // BFS or DFS
 }
 
@@ -29,10 +29,10 @@ const (
 
 // QueryResult holds the results of a query execution.
 type QueryResult struct {
-	Nodes []*Node           `json:"nodes"`
-	Edges []*Edge           `json:"edges,omitempty"`
+	Nodes []*Node            `json:"nodes"`
+	Edges []*Edge            `json:"edges,omitempty"`
 	Items []*TraversalResult `json:"items,omitempty"`
-	Count int               `json:"count"`
+	Count int                `json:"count"`
 }
 
 // NewQuery creates a new query builder.

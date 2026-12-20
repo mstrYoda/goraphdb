@@ -39,17 +39,23 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"runtime/debug"
 	"strings"
 	"syscall"
 	"time"
 
 	graphdb "github.com/mstrYoda/goraphdb"
+	"github.com/mstrYoda/goraphdb/internal/runtimeutil"
 	"github.com/mstrYoda/goraphdb/replication"
 	"github.com/mstrYoda/goraphdb/server"
 	bolt "go.etcd.io/bbolt"
 )
 
 func main() {
+	if n, changed := runtimeutil.ConfigureContainerCPU(); changed {
+		log.Printf("container CPU quota detected: set GOMAXPROCS=%d", n)
+	}
+
 	// --- Database flags ---
 	dbPath := flag.String("db", "./data.db", "Path to GraphDB database directory")
 	addr := flag.String("addr", ":7474", "HTTP listen address")
@@ -70,24 +76,29 @@ func main() {
 	snapThreshold := flag.Uint64("raft-snapshot-threshold", 8192, "Raft mode: take a snapshot after this many new log entries")
 	snapInterval := flag.Duration("raft-snapshot-interval", 2*time.Minute, "Raft mode: how often to check whether a snapshot is due")
 	trailingLogs := flag.Uint64("raft-trailing-logs", 10240, "Raft mode: log entries kept after a snapshot (lagging followers catch up from the log instead of a snapshot)")
-	storageSync := flag.String("storage-sync", "sync", `bbolt fsync policy: "sync" (fsync every commit) or "nosync" (faster; a power loss can corrupt this node's file, which must then be rebuilt)`)
+	storageSync := flag.String("storage-sync", "strict", `standalone durability profile: "strict"/"sync" (fsync every commit) or "bounded"/"nosync" (background flush every 200ms; may lose recent writes, rebuild after crash with -raft-rebuild)`)
 	readConsistency := flag.String("read-consistency", "leader", `Raft mode default read consistency: "leader" (linearizable; followers proxy reads to the leader), "read-your-writes" (any node, waits for the client's X-Graphdb-Min-Index) or "stale" (any node, no wait). Overridable per request with the X-Graphdb-Read-Consistency header`)
 	writeDurability := flag.String("write-durability", "majority", `Raft mode default write acknowledgement: "majority" or "async" (overridable per request with the X-Graphdb-Write-Durability header)`)
+	gcPercent := flag.Int("gc-percent", 400, "Go GC target percentage (higher trades memory for fewer GC pauses/tail latency; 0 keeps runtime default or GOGC env)")
 
 	flag.Parse()
+
+	if *gcPercent > 0 && os.Getenv("GOGC") == "" {
+		debug.SetGCPercent(*gcPercent)
+	}
 
 	clusterMode := *nodeID != ""
 
 	opts := graphdb.DefaultOptions()
 	opts.ShardCount = *shards
 
-	switch *storageSync {
-	case "sync":
-		opts.NoSync = false
-	case "nosync":
-		opts.NoSync = true
+	switch strings.ToLower(strings.TrimSpace(*storageSync)) {
+	case "strict", "sync":
+		opts.Durability = graphdb.DurabilityStrict
+	case "bounded", "nosync":
+		opts.Durability = graphdb.DurabilityBounded
 	default:
-		log.Fatalf("invalid -storage-sync %q (want sync or nosync)", *storageSync)
+		log.Fatalf("invalid -storage-sync %q (want strict/sync or bounded/nosync)", *storageSync)
 	}
 	durability, err := graphdb.ParseWriteDurability(*writeDurability)
 	if err != nil {
@@ -219,8 +230,11 @@ func main() {
 	//   4. Close database (flush WAL, close bbolt, stop compaction)
 	// -----------------------------------------------------------------------
 	httpServer := &http.Server{
-		Addr:    *addr,
-		Handler: srv,
+		Addr:              *addr,
+		Handler:           srv,
+		ReadHeaderTimeout: 5 * time.Second,
+		IdleTimeout:       120 * time.Second,
+		MaxHeaderBytes:    1 << 20,
 	}
 
 	// Start HTTP server in a goroutine.

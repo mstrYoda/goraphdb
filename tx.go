@@ -232,6 +232,9 @@ func (t *Tx) Commit() error {
 		}
 	}
 
+	if committed > 0 {
+		t.db.bumpReadEpoch()
+	}
 	if firstErr != nil {
 		// Multi-shard commits are not atomic: some shards may have committed.
 		// We cannot know which recorded ops are durable, so nothing is

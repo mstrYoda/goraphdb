@@ -34,6 +34,7 @@ const (
 	HeaderReadConsistency = "X-Graphdb-Read-Consistency"
 	HeaderMinIndex        = "X-Graphdb-Min-Index"
 	HeaderIndex           = "X-Graphdb-Index"
+	HeaderIncludeGraph    = "X-Graphdb-Include-Graph"
 	headerProxied         = "X-Graphdb-Proxied"
 )
 
@@ -139,6 +140,15 @@ func (w *indexWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
 // to the request context, and applies the read consistency mode. It returns
 // false if it already answered the request (error or proxied to the leader).
 func (s *Server) withRequestOptions(w http.ResponseWriter, r *http.Request) (http.ResponseWriter, *http.Request, bool) {
+	rc := s.raftConsistency()
+	// Standalone fast path: no routing/consistency context values or response
+	// writer wrapper are needed when the request carries no Raft headers.
+	if rc == nil && s.router == nil && s.cluster == nil &&
+		r.Header.Get(HeaderWriteDurability) == "" &&
+		r.Header.Get(HeaderReadConsistency) == "" &&
+		r.Header.Get(HeaderMinIndex) == "" {
+		return w, r, true
+	}
 	d, err := graphdb.ParseWriteDurability(r.Header.Get(HeaderWriteDurability))
 	if err != nil {
 		writeError(w, 400, err.Error())
@@ -149,7 +159,6 @@ func (s *Server) withRequestOptions(w http.ResponseWriter, r *http.Request) (htt
 	r = r.WithContext(ctx)
 	w = &indexWriter{ResponseWriter: w, wi: wi}
 
-	rc := s.raftConsistency()
 	if rc == nil || !consistentRead(r) {
 		return w, r, true
 	}

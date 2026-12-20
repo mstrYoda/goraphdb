@@ -18,6 +18,7 @@ import (
 	"time"
 
 	graphdb "github.com/mstrYoda/goraphdb"
+	"github.com/vmihailenco/msgpack/v5"
 )
 
 // ---------------------------------------------------------------------------
@@ -116,7 +117,7 @@ func (s *Server) SetCluster(c ClusterInfoProvider) {
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Access-Control-Allow-Origin", "*")
 	w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS")
-	w.Header().Set("Access-Control-Allow-Headers", "Content-Type, "+HeaderWriteDurability+", "+HeaderReadConsistency+", "+HeaderMinIndex)
+	w.Header().Set("Access-Control-Allow-Headers", "Content-Type, "+HeaderWriteDurability+", "+HeaderReadConsistency+", "+HeaderMinIndex+", "+HeaderIncludeGraph)
 	w.Header().Set("Access-Control-Expose-Headers", HeaderIndex)
 	if r.Method == http.MethodOptions {
 		return
@@ -144,6 +145,8 @@ func (s *Server) routes() {
 
 	// Cypher
 	s.mux.HandleFunc("POST /api/cypher", s.handleCypher)
+	s.mux.HandleFunc("POST /api/cypher/binary", s.handleCypher)
+	s.mux.HandleFunc("POST /api/cypher/batch", s.handleCypherBatch)
 	s.mux.HandleFunc("POST /api/cypher/stream", s.handleCypherStream)
 	s.mux.HandleFunc("POST /api/cypher/prepare", s.handleCypherPrepare)
 	s.mux.HandleFunc("POST /api/cypher/execute", s.handleCypherExecute)
@@ -312,36 +315,123 @@ func (s *Server) handleReIndex(w http.ResponseWriter, r *http.Request) {
 // ---------------------------------------------------------------------------
 
 type cypherResponse struct {
-	Columns    []string         `json:"columns"`
-	Rows       []map[string]any `json:"rows"`
-	Graph      graphData        `json:"graph"`
-	RowCount   int              `json:"rowCount"`
-	ExecTimeMs float64          `json:"execTimeMs"`
+	Columns    []string         `json:"columns" msgpack:"columns"`
+	Rows       []map[string]any `json:"rows" msgpack:"rows"`
+	Graph      *graphData       `json:"graph,omitempty" msgpack:"graph,omitempty"`
+	RowCount   int              `json:"rowCount" msgpack:"rowCount"`
+	ExecTimeMs float64          `json:"execTimeMs" msgpack:"execTimeMs"`
+}
+
+// shouldIncludeGraph reports whether the request opted into the visualization
+// subgraph payload via ?graph=true or X-Graphdb-Include-Graph: true.
+func shouldIncludeGraph(r *http.Request) bool {
+	if r.URL.RawQuery != "" {
+		if v := r.URL.Query().Get("graph"); v != "" {
+			b, err := strconv.ParseBool(v)
+			return err == nil && b
+		}
+	}
+	if v := r.Header.Get(HeaderIncludeGraph); v != "" {
+		b, err := strconv.ParseBool(v)
+		return err == nil && b
+	}
+	return false
+}
+
+// wantsBinaryCypher reports whether the client requested a compact msgpack
+// response via the binary endpoint, ?format=msgpack, or Accept negotiation.
+func wantsBinaryCypher(r *http.Request) bool {
+	if strings.HasSuffix(r.URL.Path, "/cypher/binary") {
+		return true
+	}
+	if r.URL.RawQuery != "" && strings.EqualFold(r.URL.Query().Get("format"), "msgpack") {
+		return true
+	}
+	accept := r.Header.Get("Accept")
+	if accept == "" {
+		return false
+	}
+	accept = strings.ToLower(accept)
+	return strings.Contains(accept, "application/x-msgpack") || strings.Contains(accept, "application/msgpack")
+}
+
+// writeCypherResult writes a Cypher result as JSON (default) or msgpack
+// (?format=msgpack / Accept: application/x-msgpack / /api/cypher/binary).
+// The visualization graph is computed only when the client opts in.
+func (s *Server) writeCypherResult(w http.ResponseWriter, r *http.Request, result *graphdb.CypherResult, elapsed time.Duration) {
+	cols := result.Columns
+	if cols == nil {
+		cols = []string{}
+	}
+	rows := result.Rows
+	if rows == nil {
+		rows = []map[string]any{}
+	}
+
+	var graph *graphData
+	if shouldIncludeGraph(r) {
+		gd := s.extractGraphData(result)
+		graph = &gd
+	}
+
+	execTimeMs := float64(elapsed.Microseconds()) / 1000.0
+	if wantsBinaryCypher(r) {
+		resp := cypherResponse{
+			Columns:    cols,
+			Rows:       rows,
+			Graph:      graph,
+			RowCount:   len(rows),
+			ExecTimeMs: execTimeMs,
+		}
+		w.Header().Set("Content-Type", "application/x-msgpack")
+		w.WriteHeader(http.StatusOK)
+		_ = msgpack.NewEncoder(w).Encode(resp)
+		return
+	}
+	bufPtr := jsonBytesPool.Get().(*[]byte)
+	buf := (*bufPtr)[:0]
+	var err error
+	buf, err = encodeCypherResponseJSON(buf, cols, rows, graph, execTimeMs)
+	if err != nil {
+		*bufPtr = buf[:0]
+		jsonBytesPool.Put(bufPtr)
+		resp := cypherResponse{
+			Columns:    cols,
+			Rows:       rows,
+			Graph:      graph,
+			RowCount:   len(rows),
+			ExecTimeMs: execTimeMs,
+		}
+		writeJSON(w, 200, resp)
+		return
+	}
+	*bufPtr = buf
+	writeCypherJSONResponse(w, bufPtr, buf)
 }
 
 type graphData struct {
-	Nodes []graphNode `json:"nodes"`
-	Edges []graphEdge `json:"edges"`
+	Nodes []graphNode `json:"nodes" msgpack:"nodes"`
+	Edges []graphEdge `json:"edges" msgpack:"edges"`
 }
 
 type graphNode struct {
-	ID    uint64         `json:"id"`
-	Props map[string]any `json:"props"`
-	Label string         `json:"label"` // display label derived from props
+	ID    uint64         `json:"id" msgpack:"id"`
+	Props map[string]any `json:"props" msgpack:"props"`
+	Label string         `json:"label" msgpack:"label"` // display label derived from props
 }
 
 type graphEdge struct {
-	ID    uint64 `json:"id"`
-	From  uint64 `json:"from"`
-	To    uint64 `json:"to"`
-	Label string `json:"label"`
+	ID    uint64 `json:"id" msgpack:"id"`
+	From  uint64 `json:"from" msgpack:"from"`
+	To    uint64 `json:"to" msgpack:"to"`
+	Label string `json:"label" msgpack:"label"`
 }
 
 func (s *Server) handleCypher(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Query string `json:"query"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := decodeJSONRequestBody(r, &req); err != nil {
 		writeError(w, 400, "invalid JSON body")
 		return
 	}
@@ -368,24 +458,129 @@ func (s *Server) handleCypher(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	cols := result.Columns
-	if cols == nil {
-		cols = []string{}
+	s.writeCypherResult(w, r, result, elapsed)
+}
+
+type cypherBatchResponse struct {
+	Results    []cypherResponse `json:"results" msgpack:"results"`
+	RowCount   int              `json:"rowCount" msgpack:"rowCount"`
+	ExecTimeMs float64          `json:"execTimeMs" msgpack:"execTimeMs"`
+}
+
+type batchCypherQuerier interface {
+	CypherBatch(ctx context.Context, queries []string) ([]*graphdb.CypherResult, error)
+}
+
+func (s *Server) handleCypherBatch(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Queries []string `json:"queries"`
 	}
-	rows := result.Rows
-	if rows == nil {
-		rows = []map[string]any{}
+	if err := decodeJSONRequestBody(r, &req); err != nil {
+		writeError(w, 400, "invalid JSON body")
+		return
+	}
+	if len(req.Queries) == 0 {
+		writeError(w, 400, "queries is required")
+		return
+	}
+	for _, q := range req.Queries {
+		if strings.TrimSpace(q) == "" {
+			writeError(w, 400, "query is required")
+			return
+		}
 	}
 
-	graph := s.extractGraphData(result)
+	start := time.Now()
+	var results []*graphdb.CypherResult
+	var err error
+	if s.router != nil {
+		if bq, ok := s.router.(batchCypherQuerier); ok {
+			results, err = bq.CypherBatch(r.Context(), req.Queries)
+		} else {
+			results = make([]*graphdb.CypherResult, 0, len(req.Queries))
+			for _, q := range req.Queries {
+				res, qerr := s.router.Query(r.Context(), q)
+				if qerr != nil {
+					err = qerr
+					break
+				}
+				results = append(results, res)
+			}
+		}
+	} else {
+		results, err = s.db.CypherBatch(r.Context(), req.Queries)
+	}
+	elapsed := time.Since(start)
+	if err != nil {
+		writeError(w, writeErrStatus(err, 400), err.Error())
+		return
+	}
 
-	writeJSON(w, 200, cypherResponse{
-		Columns:    cols,
-		Rows:       rows,
-		Graph:      graph,
-		RowCount:   len(rows),
-		ExecTimeMs: float64(elapsed.Microseconds()) / 1000.0,
-	})
+	execTimeMs := float64(elapsed.Microseconds()) / 1000.0
+	includeGraph := shouldIncludeGraph(r)
+	var graphs []*graphData
+	if includeGraph {
+		graphs = make([]*graphData, len(results))
+		for i, res := range results {
+			gd := s.extractGraphData(res)
+			graphs[i] = &gd
+		}
+	}
+	if wantsBinaryCypher(r) {
+		resp := cypherBatchResponse{
+			Results:    make([]cypherResponse, len(results)),
+			ExecTimeMs: execTimeMs,
+		}
+		for i, res := range results {
+			cols := res.Columns
+			if cols == nil {
+				cols = []string{}
+			}
+			rows := res.Rows
+			if rows == nil {
+				rows = []map[string]any{}
+			}
+			resp.Results[i] = cypherResponse{
+				Columns:    cols,
+				Rows:       rows,
+				RowCount:   len(rows),
+				ExecTimeMs: execTimeMs,
+			}
+			resp.RowCount += len(rows)
+			if includeGraph {
+				resp.Results[i].Graph = graphs[i]
+			}
+		}
+		w.Header().Set("Content-Type", "application/x-msgpack")
+		w.WriteHeader(http.StatusOK)
+		_ = msgpack.NewEncoder(w).Encode(resp)
+		return
+	}
+	bufPtr := jsonBytesPool.Get().(*[]byte)
+	buf := (*bufPtr)[:0]
+	var encErr error
+	buf, encErr = encodeCypherBatchResponseJSON(buf, results, graphs, execTimeMs)
+	if encErr != nil {
+		*bufPtr = buf[:0]
+		jsonBytesPool.Put(bufPtr)
+		resp := cypherBatchResponse{Results: make([]cypherResponse, len(results)), ExecTimeMs: execTimeMs}
+		for i, res := range results {
+			cols := res.Columns
+			if cols == nil {
+				cols = []string{}
+			}
+			rows := res.Rows
+			if rows == nil {
+				rows = []map[string]any{}
+			}
+			resp.Results[i] = cypherResponse{Columns: cols, Rows: rows, Graph: nil, RowCount: len(rows), ExecTimeMs: execTimeMs}
+			resp.RowCount += len(rows)
+		}
+		writeJSON(w, 200, resp)
+		return
+	}
+	*bufPtr = buf
+	writeCypherJSONResponse(w, bufPtr, buf)
 }
 
 // extractGraphData scans Cypher result rows for *Node values, then looks up
@@ -477,7 +672,7 @@ func (s *Server) handleCypherStream(w http.ResponseWriter, r *http.Request) {
 		Query  string         `json:"query"`
 		Params map[string]any `json:"params"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := decodeJSONRequestBody(r, &req); err != nil {
 		writeError(w, 400, "invalid JSON body")
 		return
 	}
@@ -529,7 +724,7 @@ func (s *Server) handleCypherPrepare(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Query string `json:"query"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := decodeJSONRequestBody(r, &req); err != nil {
 		writeError(w, 400, "invalid JSON body")
 		return
 	}
@@ -564,7 +759,7 @@ func (s *Server) handleCypherExecute(w http.ResponseWriter, r *http.Request) {
 		StmtID string         `json:"stmt_id"`
 		Params map[string]any `json:"params"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := decodeJSONRequestBody(r, &req); err != nil {
 		writeError(w, 400, "invalid JSON body")
 		return
 	}
@@ -597,24 +792,7 @@ func (s *Server) handleCypherExecute(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	cols := result.Columns
-	if cols == nil {
-		cols = []string{}
-	}
-	rows := result.Rows
-	if rows == nil {
-		rows = []map[string]any{}
-	}
-
-	graph := s.extractGraphData(result)
-
-	writeJSON(w, 200, cypherResponse{
-		Columns:    cols,
-		Rows:       rows,
-		Graph:      graph,
-		RowCount:   len(rows),
-		ExecTimeMs: float64(elapsed.Microseconds()) / 1000.0,
-	})
+	s.writeCypherResult(w, r, result, elapsed)
 }
 
 func (s *Server) handleCacheStats(w http.ResponseWriter, _ *http.Request) {

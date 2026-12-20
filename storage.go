@@ -7,12 +7,22 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	bolt "go.etcd.io/bbolt"
 )
+
+// Group commit note: concurrent durable writers are coalesced into one bbolt
+// transaction / fsync. Writers arriving while a commit is in flight queue up
+// naturally and are drained together by the next commit. A single active
+// writer commits immediately (no artificial quiet-window sleep: timer wakeups
+// in containers can overshoot by milliseconds); when several writers are
+// actively queued, a short runtime.Gosched spin lets stragglers join the batch
+// before the transaction opens.
+const groupCommitStragglerWait = 200 * time.Microsecond
 
 // ErrWriteQueueFull is returned when the write semaphore is full and the
 // caller's context expires before a slot becomes available. This signals
@@ -30,6 +40,7 @@ var (
 	bucketIdxLabel     = []byte("idx_label")      // node property "label" index (legacy)
 	bucketIdxEdgeTyp   = []byte("idx_edge_type")  // edge label/type index
 	bucketIdxProp      = []byte("idx_prop")       // generic property index
+	bucketIdxRange     = []byte("idx_prop_range") // ordered/range property index
 	bucketNodeLabels   = []byte("node_labels")    // nodeID → msgpack []string (per-node labels)
 	bucketIdxNodeLabel = []byte("idx_node_label") // "Label\x00" + nodeID → nil (label→node index)
 	bucketIdxComposite = []byte("idx_composite")  // composite property index
@@ -54,6 +65,7 @@ var allBuckets = [][]byte{
 	bucketIdxLabel,
 	bucketIdxEdgeTyp,
 	bucketIdxProp,
+	bucketIdxRange,
 	bucketNodeLabels,
 	bucketIdxNodeLabel,
 	bucketIdxComposite,
@@ -74,12 +86,19 @@ type shard struct {
 	// replace it; read through view() or beginRead(), write through writeUpdate.
 	handle atomic.Pointer[bolt.DB]
 	path   string
+	owner  *DB // owning DB (set after Open); used to bump read caches on writes
 
 	// Atomic counters cached in memory for fast ID generation.
 	nextNodeID atomic.Uint64
 	nextEdgeID atomic.Uint64
 	nodeCount  atomic.Uint64
 	edgeCount  atomic.Uint64
+
+	// writeTxnCount counts writeUpdate calls; used by batching regression
+	// tests to prove bulk operations amortize commits.
+	writeTxnCount atomic.Uint64
+	// commitBatchCount counts group-commit bbolt Update calls.
+	commitBatchCount atomic.Uint64
 
 	// writeSem is a bounded semaphore that limits the number of goroutines
 	// waiting to acquire bbolt's single-writer lock. Without this, under
@@ -108,8 +127,26 @@ type shard struct {
 
 	// Background sync for NoSync mode. When per-tx fdatasync is disabled,
 	// a goroutine periodically calls db.Sync() to flush dirty pages to disk.
-	stopSync chan struct{} // closed to signal background sync to stop (nil if NoSync=false)
-	syncDone chan struct{} // closed when background sync goroutine exits
+	stopSync     chan struct{} // closed to signal background sync to stop (nil if NoSync=false)
+	syncDone     chan struct{} // closed when background sync goroutine exits
+	syncInterval time.Duration // bounded-durability flush interval (default 200ms)
+
+	// Group commit queue for standalone (non-serialWrites) updates. Callers
+	// enqueue a callback and wait; commitLoop drains queued callbacks into one
+	// bbolt Update (one commit/fsync) and notifies every waiter afterwards.
+	commitMu       sync.Mutex
+	commitQueue    []*commitRequest
+	commitQueueLen atomic.Int32
+	commitClosed   bool
+	commitWake     chan struct{}
+	commitStop     chan struct{}
+	commitDone     chan struct{}
+}
+
+// commitRequest is one queued write callback awaiting a shared commit.
+type commitRequest struct {
+	fn   func(tx *bolt.Tx) error
+	done chan error
 }
 
 // openShard opens or creates a bbolt database file at the given path.
@@ -125,6 +162,15 @@ func openShard(path string, opts Options) (*shard, error) {
 	boltOpts := &optsCopy
 	boltOpts.NoSync = opts.NoSync
 	boltOpts.ReadOnly = opts.ReadOnly
+	syncInterval := opts.SyncInterval
+	if syncInterval <= 0 {
+		syncInterval = shardSyncInterval
+	}
+	// Safe write-path tuning: skip persisting the freelist on every commit
+	// (bbolt reconstructs it on open) and use the faster hashmap freelist.
+	// Data/meta pages are still fsynced according to NoSync.
+	boltOpts.NoFreelistSync = true
+	boltOpts.FreelistType = bolt.FreelistMapType
 	if opts.MmapSize > 0 {
 		boltOpts.InitialMmapSize = opts.MmapSize
 	}
@@ -148,6 +194,7 @@ func openShard(path string, opts Options) (*shard, error) {
 		writeSem:     make(chan struct{}, queueSize),
 		writeTimeout: opts.WriteTimeout,
 		boltOpts:     boltOpts,
+		syncInterval: syncInterval,
 	}
 	s.handle.Store(db)
 
@@ -162,6 +209,14 @@ func openShard(path string, opts Options) (*shard, error) {
 	if err := s.loadCounters(); err != nil {
 		db.Close()
 		return nil, err
+	}
+
+	// Start the group-commit coordinator for writable shards.
+	if !opts.ReadOnly {
+		s.commitWake = make(chan struct{}, 1)
+		s.commitStop = make(chan struct{})
+		s.commitDone = make(chan struct{})
+		go s.commitLoop()
 	}
 
 	// Start background sync goroutine for NoSync mode.
@@ -348,31 +403,178 @@ func (s *shard) releaseWrite() {
 	<-s.writeSem
 }
 
-// writeUpdate is a convenience wrapper that acquires the write semaphore,
-// executes a bbolt Batch transaction, and releases the semaphore.
+// writeUpdate acquires the write semaphore, queues the callback for group
+// commit (or runs a serial Update when the WAL requires ordered commits), and
+// waits for the shared transaction to commit.
 //
-// With NoSync=true (default), MaxBatchDelay=0 so Batch() fires immediately.
-// Concurrent callers that arrive in the same microsecond window are still
-// naturally grouped into a single transaction. Without NoSync, the default
-// MaxBatchDelay=10ms groups writers to amortize fdatasync across the batch.
+// In durable mode (NoSync=false) all callbacks coalesced into one bbolt
+// Update share a single fsync, and no caller is notified until that fsync
+// completes. In NoSync mode the same batching amortizes transaction overhead
+// while the background sync goroutine handles disk flushes.
 //
-// Caveat: if any function in a batch fails, the entire batch is rolled
-// back and each function is retried individually via Update(). This
-// means fn may be called more than once — all operations inside fn
-// must be idempotent (bbolt Put/Delete are naturally idempotent).
-// Counter increments (nodeCount, edgeCount) should be done AFTER
-// writeUpdate returns successfully, not inside fn.
+// Caveat: if any function in a group fails, the entire group is rolled back
+// and surviving functions are retried; the failing function is re-run alone.
+// This means fn may be called more than once — all operations inside fn must
+// be idempotent (bbolt Put/Delete are naturally idempotent). Counter
+// increments (nodeCount, edgeCount) should be done AFTER writeUpdate returns
+// successfully, not inside fn.
 func (s *shard) writeUpdate(ctx context.Context, fn func(tx *bolt.Tx) error) error {
+	s.writeTxnCount.Add(1)
 	if err := s.acquireWrite(ctx); err != nil {
 		return err
 	}
 	defer s.releaseWrite()
+	var err error
+	if s.serialWrites {
+		s.swapMu.RLock()
+		err = s.bdb().Update(fn)
+		s.swapMu.RUnlock()
+	} else {
+		err = s.enqueueCommit(fn)
+	}
+	if err == nil && s.owner != nil {
+		s.owner.bumpReadEpoch()
+	}
+	return err
+}
+
+// enqueueCommit adds fn to the group-commit queue and waits for its result.
+func (s *shard) enqueueCommit(fn func(tx *bolt.Tx) error) error {
+	req := &commitRequest{fn: fn, done: make(chan error, 1)}
+	s.commitMu.Lock()
+	if s.commitClosed {
+		s.commitMu.Unlock()
+		return fmt.Errorf("graphdb: database is closed")
+	}
+	s.commitQueue = append(s.commitQueue, req)
+	s.commitQueueLen.Add(1)
+	s.commitMu.Unlock()
+	select {
+	case s.commitWake <- struct{}{}:
+	default:
+	}
+	return <-req.done
+}
+
+// commitLoop is the per-shard group-commit coordinator.
+func (s *shard) commitLoop() {
+	defer close(s.commitDone)
+	for {
+		select {
+		case <-s.commitWake:
+			s.waitForStragglers()
+			batch := s.takeCommitQueue()
+			if len(batch) > 0 {
+				s.commitBatch(batch)
+			}
+		case <-s.commitStop:
+			s.drainCommits()
+			return
+		}
+	}
+}
+
+// waitForStragglers briefly yields the processor so writers already active at
+// the same time can enqueue into this commit batch. It uses runtime.Gosched
+// with a monotonic deadline rather than a timer sleep, avoiding container
+// timer overshoot. With a single active writer it returns immediately, keeping
+// sequential write latency minimal.
+func (s *shard) waitForStragglers() {
+	if s.boltOpts != nil && s.boltOpts.NoSync {
+		return
+	}
+	if len(s.writeSem) <= 1 || int(s.commitQueueLen.Load()) >= len(s.writeSem) {
+		return
+	}
+	deadline := time.Now().Add(groupCommitStragglerWait)
+	for {
+		active := len(s.writeSem)
+		if active <= 1 || int(s.commitQueueLen.Load()) >= active {
+			return
+		}
+		if time.Now().After(deadline) {
+			return
+		}
+		runtime.Gosched()
+	}
+}
+
+func (s *shard) takeCommitQueue() []*commitRequest {
+	s.commitMu.Lock()
+	q := s.commitQueue
+	s.commitQueue = nil
+	s.commitQueueLen.Store(0)
+	s.commitMu.Unlock()
+	return q
+}
+
+func (s *shard) drainCommits() {
+	for {
+		batch := s.takeCommitQueue()
+		if len(batch) == 0 {
+			return
+		}
+		s.commitBatch(batch)
+	}
+}
+
+// commitBatch runs all callbacks in one bbolt Update (one fsync) and
+// notifies waiters. A failing callback is removed and retried alone, matching
+// bbolt Batch's failure isolation so other callers in the group still succeed.
+func (s *shard) commitBatch(batch []*commitRequest) {
 	s.swapMu.RLock()
 	defer s.swapMu.RUnlock()
-	if s.serialWrites {
-		return s.bdb().Update(fn)
+	s.commitBatchCount.Add(1)
+
+	remaining := batch
+	var solo []*commitRequest
+	for len(remaining) > 0 {
+		failIdx := -1
+		err := s.bdb().Update(func(tx *bolt.Tx) error {
+			for i, req := range remaining {
+				if callErr := safelyCommitCall(req.fn, tx); callErr != nil {
+					failIdx = i
+					return callErr
+				}
+			}
+			return nil
+		})
+		if failIdx >= 0 {
+			failed := remaining[failIdx]
+			remaining = append(remaining[:failIdx], remaining[failIdx+1:]...)
+			solo = append(solo, failed)
+			continue
+		}
+		if err != nil {
+			for _, req := range remaining {
+				req.done <- err
+			}
+			remaining = nil
+			break
+		}
+		for _, req := range remaining {
+			req.done <- nil
+		}
+		remaining = nil
 	}
-	return s.bdb().Batch(fn)
+
+	// Re-run callbacks that failed inside the group on their own so a
+	// constraint violation or missing node only fails that caller.
+	for _, req := range solo {
+		err := s.bdb().Update(func(tx *bolt.Tx) error {
+			return safelyCommitCall(req.fn, tx)
+		})
+		req.done <- err
+	}
+}
+
+func safelyCommitCall(fn func(tx *bolt.Tx) error, tx *bolt.Tx) (err error) {
+	defer func() {
+		if p := recover(); p != nil {
+			err = fmt.Errorf("graphdb: write callback panicked: %v", p)
+		}
+	}()
+	return fn(tx)
 }
 
 // writeUpdateSingle is like writeUpdate but uses a dedicated bbolt
@@ -384,8 +586,12 @@ func (s *shard) writeUpdateSingle(ctx context.Context, fn func(tx *bolt.Tx) erro
 	}
 	defer s.releaseWrite()
 	s.swapMu.RLock()
-	defer s.swapMu.RUnlock()
-	return s.bdb().Update(fn)
+	err := s.bdb().Update(fn)
+	s.swapMu.RUnlock()
+	if err == nil && s.owner != nil {
+		s.owner.bumpReadEpoch()
+	}
+	return err
 }
 
 // raiseToAtLeast monotonically raises a to v (never lowers it).
@@ -462,7 +668,11 @@ func (s *shard) persistCounters(tx *bolt.Tx) error {
 // when stopSync is closed, performing one final sync before returning.
 func (s *shard) backgroundSync() {
 	defer close(s.syncDone)
-	ticker := time.NewTicker(shardSyncInterval)
+	interval := s.syncInterval
+	if interval <= 0 {
+		interval = shardSyncInterval
+	}
+	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 
 	for {
@@ -485,8 +695,24 @@ func (s *shard) syncFile() {
 	_ = s.bdb().Sync()
 }
 
+// stopCommitLoop stops the group-commit coordinator, flushing queued writes.
+func (s *shard) stopCommitLoop() {
+	if s.commitStop == nil {
+		return
+	}
+	s.commitMu.Lock()
+	s.commitClosed = true
+	s.commitMu.Unlock()
+	close(s.commitStop)
+	<-s.commitDone
+}
+
 // close closes the bbolt database.
 func (s *shard) close() error {
+	// Stop group commit first so all accepted writes finish before the file
+	// is synced/closed.
+	s.stopCommitLoop()
+
 	// Stop background sync goroutine first (if running).
 	// This triggers a final db.Sync() inside the goroutine.
 	if s.stopSync != nil {

@@ -74,8 +74,8 @@ import (
 // healthResponse represents the JSON response from GET /api/health.
 // Maps to the response structure in server/server.go handleHealth().
 type healthResponse struct {
-	Status   string `json:"status"`    // "ok", "readonly", "unavailable"
-	Role     string `json:"role"`      // "leader", "follower", "standalone"
+	Status   string `json:"status"` // "ok", "readonly", "unavailable"
+	Role     string `json:"role"`   // "leader", "follower", "standalone"
 	Readable bool   `json:"readable"`
 	Writable bool   `json:"writable"`
 	NodeID   string `json:"node_id"`   // empty in standalone mode
@@ -85,7 +85,7 @@ type healthResponse struct {
 // clusterResponse represents the JSON response from GET /api/cluster.
 // Maps to the response structure in server/server.go handleClusterStatus().
 type clusterResponse struct {
-	Mode       string `json:"mode"`         // "standalone" or "cluster"
+	Mode       string `json:"mode"` // "standalone" or "cluster"
 	NodeID     string `json:"node_id"`
 	Role       string `json:"role"`
 	LeaderID   string `json:"leader_id"`
@@ -104,7 +104,8 @@ var httpClient = &http.Client{
 // Returns the member status for the CRD status update.
 //
 // The pod's HTTP address is constructed from the headless Service DNS:
-//   http://{pod-name}.{headless-svc}.{namespace}.svc.cluster.local:{http-port}
+//
+//	http://{pod-name}.{headless-svc}.{namespace}.svc.cluster.local:{http-port}
 //
 // This works because the headless Service has publishNotReadyAddresses: true,
 // so DNS resolves even for pods that haven't passed readiness yet.

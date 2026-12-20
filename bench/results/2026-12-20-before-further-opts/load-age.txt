@@ -1,0 +1,28 @@
+loaded 100000 Person nodes
+loaded 10000 Movie nodes
+loaded 500000 FOLLOWS edges
+loaded 50000 ACTED_IN edges
+{
+  "acted_in": 50000,
+  "backend": "age",
+  "copy_acted_ms": 230.116,
+  "copy_follows_ms": 2340.805,
+  "copy_movies_ms": 53.202,
+  "copy_persons_ms": 520.595,
+  "follows": 500000,
+  "indexes_ms": 687.297,
+  "labels_created": {
+    "ACTED_IN": 7,
+    "Event": 5,
+    "FOLLOWS": 6,
+    "Movie": 4,
+    "Person": 3,
+    "_ag_label_edge": 2,
+    "_ag_label_vertex": 1
+  },
+  "movies": 10000,
+  "persons": 100000,
+  "sequences_ms": 35.877,
+  "total_ms": 3895.239
+}
+{"wall_ms": 4046}

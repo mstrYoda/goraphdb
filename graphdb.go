@@ -31,15 +31,24 @@ type DB struct {
 	log               *slog.Logger   // structured logger for all operations
 	mu                sync.Mutex     // only used in Close() to prevent double-close
 	closed            atomic.Bool    // atomic flag — checked by every operation without locking
+	follower          atomic.Bool    // cached role flag: checked by every write without locking
 	indexedProps      sync.Map       // map[string]bool — tracks which property names have secondary indexes
+	rangeIndexedProps sync.Map       // map[string]bool — properties whose ordered/range index entries are built
 	compositeIndexes  sync.Map       // map[string]compositeIndexDef — tracks composite indexes
 	uniqueConstraints sync.Map       // map[string]UniqueConstraint — tracks unique constraints
+	labelScans        atomic.Uint64  // number of full label materializations (planner regression guard)
+	labelNodesVisited atomic.Uint64  // nodes visited by streaming label scans
 	edgeBloom         *bloomFilter   // probabilistic edge-existence filter (avoids disk I/O for HasEdge)
 	metrics           *Metrics       // operational counters (Prometheus-compatible)
 	slowLog           *slowQueryLog  // ring buffer of recent slow queries
 	governor          *queryGovernor // enforces per-query resource limits (row cap, default timeout)
 	compactQuit       chan struct{}  // closed in Close() to stop background compaction goroutine
 	wal               *WAL           // write-ahead log for replication (nil if disabled)
+
+	// readEpoch increments after every committed data/schema mutation. Point
+	// lookup caches are keyed by epoch, so any write invalidates them lazily.
+	readEpoch   atomic.Uint64
+	lookupCache atomic.Pointer[lookupCache]
 
 	// writeOrder serializes "commit to bbolt + append to WAL" for every
 	// replicated mutation, so WAL order == commit order. Without it two
@@ -52,6 +61,29 @@ type DB struct {
 
 // Open creates or opens a graph database at the given directory path.
 // The directory will be created if it doesn't exist.
+// resolveDurability applies Options.Durability (when set) to opts.NoSync and
+// normalizes SyncInterval. The legacy empty profile keeps opts.NoSync intact.
+func resolveDurability(opts *Options) (bool, error) {
+	profile, err := ParseDurabilityProfile(string(opts.Durability))
+	if err != nil {
+		return false, err
+	}
+	noSync := opts.NoSync
+	switch profile {
+	case DurabilityStrict:
+		noSync = false
+	case DurabilityBounded:
+		noSync = true
+	case DurabilityLegacy:
+		// legacy behavior: use opts.NoSync as-is
+	}
+	if opts.SyncInterval <= 0 {
+		opts.SyncInterval = shardSyncInterval
+	}
+	opts.Durability = profile
+	return noSync, nil
+}
+
 func Open(dir string, opts Options) (*DB, error) {
 	if opts.ShardCount <= 0 {
 		opts.ShardCount = 1
@@ -62,6 +94,11 @@ func Open(dir string, opts Options) (*DB, error) {
 	if opts.CacheBudget <= 0 {
 		opts.CacheBudget = 128 * 1024 * 1024 // 128MB
 	}
+	noSync, err := resolveDurability(&opts)
+	if err != nil {
+		return nil, err
+	}
+	opts.NoSync = noSync
 
 	logger := opts.Logger
 	if logger == nil {
@@ -76,6 +113,7 @@ func Open(dir string, opts Options) (*DB, error) {
 		ncache: newNodeCache(opts.CacheBudget),
 		log:    logger,
 	}
+	db.follower.Store(opts.Role == "follower")
 
 	// Open all shards.
 	for i := 0; i < opts.ShardCount; i++ {
@@ -89,6 +127,7 @@ func Open(dir string, opts Options) (*DB, error) {
 			return nil, err
 		}
 		db.shards[i] = s
+		s.owner = db
 	}
 
 	// IDs are allocated from the primary shard's counters but stored in
@@ -264,11 +303,9 @@ func (db *DB) Close() error {
 var ErrReadOnlyReplica = fmt.Errorf("graphdb: this is a read-only replica")
 
 // isFollower returns true if this DB instance is configured as a follower.
-// Thread-safe — reads are protected by db.mu since SetRole can change the role.
+// Lock-free: the role is mirrored into an atomic flag by Open and SetRole.
 func (db *DB) isFollower() bool {
-	db.mu.Lock()
-	defer db.mu.Unlock()
-	return db.opts.Role == "follower"
+	return db.follower.Load()
 }
 
 // writeGuard returns ErrReadOnlyReplica if the DB is a follower.
@@ -336,6 +373,7 @@ func (db *DB) SetRole(role string) {
 	db.mu.Lock()
 	old := db.opts.Role
 	db.opts.Role = role
+	db.follower.Store(role == "follower")
 	db.mu.Unlock()
 	db.log.Info("role changed", "old", old, "new", role)
 }

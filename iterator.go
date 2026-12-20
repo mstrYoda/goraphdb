@@ -101,14 +101,14 @@ func (db *DB) CypherStreamWithParams(ctx context.Context, query string, params m
 			db.cache.put(query, ast)
 		}
 
-		resolved := *ast
+		resolved := cloneCypherQuery(ast)
 		if len(params) > 0 {
-			if err := resolveParams(&resolved, params); err != nil {
+			if err := resolveParams(resolved, params); err != nil {
 				cancel()
 				return nil, err
 			}
 		}
-		return db.buildIterator(ctx, &resolved)
+		return db.buildIterator(ctx, resolved)
 	})
 }
 
@@ -124,8 +124,10 @@ func (db *DB) buildIterator(ctx context.Context, q *CypherQuery) (RowIterator, e
 		return newSliceIterator(result.Columns, result.Rows), nil
 	}
 
-	// OPTIONAL MATCH — fall back to materialized (complex join logic).
-	if q.OptionalMatch != nil {
+	// OPTIONAL MATCH, row pipelines, multi-part/multi-stage MATCH and SKIP
+	// fall back to materialized execution so they share full engine semantics.
+	if q.OptionalMatch != nil || q.hasRowPipeline() || q.Skip > 0 ||
+		len(q.Match.Parts) > 0 || len(q.ExtraMatches) > 0 || q.With != nil || q.Unwind != nil {
 		result, err := db.executeCypherNormal(ctx, q)
 		if err != nil {
 			return nil, err
@@ -137,7 +139,7 @@ func (db *DB) buildIterator(ctx context.Context, q *CypherQuery) (RowIterator, e
 
 	switch {
 	case len(pat.Nodes) == 1 && len(pat.Rels) == 0:
-		return db.buildNodeMatchIterator(q)
+		return db.buildNodeMatchIterator(ctx, q)
 
 	case len(pat.Nodes) == 2 && len(pat.Rels) == 1:
 		// For pattern matches, fall back to materialized for now.
@@ -149,8 +151,12 @@ func (db *DB) buildIterator(ctx context.Context, q *CypherQuery) (RowIterator, e
 		return newSliceIterator(result.Columns, result.Rows), nil
 
 	default:
-		return nil, fmt.Errorf("cypher stream: unsupported pattern with %d nodes and %d relationships",
-			len(pat.Nodes), len(pat.Rels))
+		// Fixed chains and other executor-supported shapes materialize.
+		result, err := db.executeCypherNormal(ctx, q)
+		if err != nil {
+			return nil, err
+		}
+		return newSliceIterator(result.Columns, result.Rows), nil
 	}
 }
 
@@ -159,8 +165,8 @@ func (db *DB) buildIterator(ctx context.Context, q *CypherQuery) (RowIterator, e
 // ---------------------------------------------------------------------------
 
 // buildNodeMatchIterator creates a lazy iterator for MATCH (n) patterns.
-// If ORDER BY is present, it must materialize and sort first.
-func (db *DB) buildNodeMatchIterator(q *CypherQuery) (RowIterator, error) {
+// If ORDER BY or a row pipeline is present, it must materialize first.
+func (db *DB) buildNodeMatchIterator(ctx context.Context, q *CypherQuery) (RowIterator, error) {
 	nodePat := q.Match.Pattern.Nodes[0]
 	varName := nodePat.Variable
 	if varName == "" {
@@ -172,9 +178,9 @@ func (db *DB) buildNodeMatchIterator(q *CypherQuery) (RowIterator, error) {
 		columns[i] = returnItemName(item)
 	}
 
-	// If ORDER BY is present, we must materialize to sort.
-	if len(q.OrderBy) > 0 {
-		result, err := db.executeCypherNormal(context.Background(), q) // no ctx needed — already materialized
+	// If ORDER BY or row pipeline is present, materialize through the full engine.
+	if len(q.OrderBy) > 0 || q.hasRowPipeline() || q.Skip > 0 {
+		result, err := db.executeCypherNormal(ctx, q)
 		if err != nil {
 			return nil, err
 		}
@@ -206,26 +212,14 @@ type nodeScanIterator struct {
 	curTx    *bolt.Tx
 }
 
-func (db *DB) newNodeScanIterator(q *CypherQuery, nodePat NodePattern, varName string, columns []string) (*nodeScanIterator, error) {
-	it := &nodeScanIterator{
-		db:      db,
-		q:       q,
-		nodePat: nodePat,
-		varName: varName,
-		columns: columns,
-		limit:   q.Limit,
-		txs:     make([]*bolt.Tx, len(db.shards)),
-	}
-
-	// Try to use index-backed candidates first.
-	// If we have candidates, use a sliceIterator instead of scanning.
+func (db *DB) newNodeScanIterator(q *CypherQuery, nodePat NodePattern, varName string, columns []string) (RowIterator, error) {
+	// Use index-first candidates when an index handles the pattern; otherwise
+	// stream bbolt node buckets lazily.
 	candidates, err := db.resolveNodeCandidates(q, nodePat, varName)
 	if err != nil {
 		return nil, err
 	}
 	if candidates != nil {
-		// We got pre-resolved candidates — project and return a slice iterator.
-		// But first filter by WHERE and apply LIMIT.
 		var rows []map[string]any
 		for _, n := range candidates {
 			if q.Where != nil {
@@ -249,12 +243,21 @@ func (db *DB) newNodeScanIterator(q *CypherQuery, nodePat NodePattern, varName s
 				row[colName] = val
 			}
 			rows = append(rows, row)
-			if it.limit > 0 && len(rows) >= it.limit {
+			if q.Limit > 0 && len(rows) >= q.Limit {
 				break
 			}
 		}
-		// Return a slice iterator — no bbolt txs to hold open.
-		return nil, errUseFallback
+		return newSliceIterator(columns, rows), nil
+	}
+
+	it := &nodeScanIterator{
+		db:      db,
+		q:       q,
+		nodePat: nodePat,
+		varName: varName,
+		columns: columns,
+		limit:   q.Limit,
+		txs:     make([]*bolt.Tx, len(db.shards)),
 	}
 
 	// Open read transactions for scanning.
@@ -400,70 +403,12 @@ func (it *nodeScanIterator) Close() {
 // ---------------------------------------------------------------------------
 
 func (db *DB) resolveNodeCandidates(q *CypherQuery, nodePat NodePattern, varName string) ([]*Node, error) {
-	// Label index.
-	if len(nodePat.Labels) > 0 {
-		candidates, err := db.FindByLabel(nodePat.Labels[0])
-		if err != nil {
-			return nil, err
-		}
-		var filtered []*Node
-		for _, n := range candidates {
-			if !matchLabels(n.Labels, nodePat.Labels) {
-				continue
-			}
-			if !matchProps(n.Props, nodePat.Props) {
-				continue
-			}
-			filtered = append(filtered, n)
-		}
-		return filtered, nil
+	if nodes, handled, err := db.indexedNodeCandidates(nodePat, q.Where, varName); handled {
+		return nodes, err
 	}
-
-	// Composite index.
-	if len(nodePat.Props) >= 2 {
-		propNames := make([]string, 0, len(nodePat.Props))
-		for k := range nodePat.Props {
-			propNames = append(propNames, k)
-		}
-		if db.HasCompositeIndex(propNames...) {
-			filters := make(map[string]any, len(nodePat.Props))
-			for k, v := range nodePat.Props {
-				filters[k] = v
-			}
-			return db.FindByCompositeIndex(filters)
-		}
-	}
-
-	// Single-property index.
-	if len(nodePat.Props) > 0 {
-		for key, val := range nodePat.Props {
-			if db.HasIndex(key) {
-				candidates, err := db.FindByProperty(key, val)
-				if err != nil {
-					return nil, err
-				}
-				// Filter remaining props.
-				var filtered []*Node
-				for _, n := range candidates {
-					if matchProps(n.Props, nodePat.Props) {
-						filtered = append(filtered, n)
-					}
-				}
-				return filtered, nil
-			}
-		}
-	}
-
-	// WHERE equality index.
-	if q.Where != nil && len(nodePat.Props) == 0 {
-		if prop, val, ok := extractWhereEquality(q.Where, varName); ok {
-			if db.HasIndex(prop) {
-				return db.FindByProperty(prop, val)
-			}
-		}
-	}
-
-	return nil, nil // no index available — full scan
+	// No index applies: return nil so the iterator streams nodes lazily and
+	// evaluates labels/properties/WHERE per node.
+	return nil, nil
 }
 
 // ---------------------------------------------------------------------------

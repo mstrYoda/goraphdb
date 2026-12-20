@@ -301,14 +301,14 @@ exec /usr/local/bin/graphdb-ui \
   -bootstrap \
   -peers "${PEERS}"
 `,
-		cluster.Name,   // [1] CLUSTER_NAME
-		httpPort,       // [2] HTTP port
-		raftPort,       // [3] Raft port
-		grpcPort,       // [4] gRPC port
-		headlessSvc,    // [5] headless service name
+		cluster.Name,      // [1] CLUSTER_NAME
+		httpPort,          // [2] HTTP port
+		raftPort,          // [3] Raft port
+		grpcPort,          // [4] gRPC port
+		headlessSvc,       // [5] headless service name
 		cluster.Namespace, // [6] namespace (will be injected at runtime via downward API if needed)
-		replicas,       // [7] total replicas
-		shards,         // [8] shard count
+		replicas,          // [7] total replicas
+		shards,            // [8] shard count
 	)
 }
 

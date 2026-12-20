@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log/slog"
+	"strings"
 	"time"
 )
 
@@ -118,7 +119,17 @@ type Options struct {
 	// Default: 128MB.
 	CacheBudget int64
 	// NoSync disables fsync after each commit for faster writes (risk of data loss on crash).
+	// Kept for backward compatibility; DurabilityProfile, when set, takes precedence.
 	NoSync bool
+	// Durability selects an explicit standalone durability profile:
+	//   ""        — legacy behavior: follow NoSync
+	//   "strict"  — fsync every commit (equivalent to NoSync=false)
+	//   "bounded" — skip per-commit fsync and flush dirty pages every SyncInterval
+	//               (at most SyncInterval of committed writes may be lost)
+	Durability DurabilityProfile
+	// SyncInterval is the background flush interval for bounded durability.
+	// Default: 200ms.
+	SyncInterval time.Duration
 	// ReadOnly opens the database in read-only mode.
 	ReadOnly bool
 	// MmapSize is the initial mmap size for the database file in bytes.
@@ -201,6 +212,34 @@ func DefaultOptions() Options {
 		NoSync:             true,
 		ReadOnly:           false,
 		MmapSize:           256 * 1024 * 1024, // 256MB initial mmap
+	}
+}
+
+// DurabilityProfile selects the standalone write durability policy.
+type DurabilityProfile string
+
+const (
+	// DurabilityLegacy (empty) follows the legacy NoSync boolean.
+	DurabilityLegacy DurabilityProfile = ""
+	// DurabilityStrict fsyncs every committed transaction.
+	DurabilityStrict DurabilityProfile = "strict"
+	// DurabilityBounded skips per-commit fsync and flushes dirty pages every
+	// SyncInterval, bounding possible loss on an unclean shutdown.
+	DurabilityBounded DurabilityProfile = "bounded"
+)
+
+// ParseDurabilityProfile parses a durability profile string. It accepts
+// ""/"default"/"legacy", "strict"/"sync", and "bounded"/"nosync".
+func ParseDurabilityProfile(s string) (DurabilityProfile, error) {
+	switch strings.ToLower(strings.TrimSpace(s)) {
+	case "", "default", "legacy":
+		return DurabilityLegacy, nil
+	case "strict", "sync":
+		return DurabilityStrict, nil
+	case "bounded", "nosync":
+		return DurabilityBounded, nil
+	default:
+		return "", fmt.Errorf("graphdb: unknown durability profile %q (want strict or bounded)", s)
 	}
 }
 

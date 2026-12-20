@@ -16,6 +16,9 @@ type clientConfig struct {
 	readConsistency string
 	writeDurability string
 
+	// binaryQueries requests msgpack Cypher responses and decodes them.
+	binaryQueries bool
+
 	// Retry policy.
 	maxRetries    int
 	retryBackoff  time.Duration
@@ -144,4 +147,11 @@ func WithReadConsistency(mode string) Option {
 // client (X-Graphdb-Write-Durability).
 func WithWriteDurability(mode string) Option {
 	return func(cfg *clientConfig) { cfg.writeDurability = mode }
+}
+
+// WithBinaryQueries makes Query/QueryWithGraph use the compact msgpack
+// /api/cypher/binary endpoint by default. The default remains JSON for
+// backward compatibility.
+func WithBinaryQueries() Option {
+	return func(cfg *clientConfig) { cfg.binaryQueries = true }
 }

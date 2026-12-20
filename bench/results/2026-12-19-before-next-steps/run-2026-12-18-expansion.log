@@ -1,0 +1,159 @@
+==> building bench binaries
+==> building goraphdb image
+ Image graphbench-goraphdb:local Building 
+#1 [internal] load local bake definitions
+#1 reading from stdin 581B done
+#1 DONE 0.0s
+
+#2 [internal] load build definition from Dockerfile.goraphdb
+#2 transferring dockerfile: 729B done
+#2 DONE 0.0s
+
+#3 [internal] load metadata for docker.io/library/golang:1.24-alpine
+#3 DONE 0.0s
+
+#4 [internal] load metadata for gcr.io/distroless/static:nonroot
+#4 DONE 0.5s
+
+#5 [internal] load .dockerignore
+#5 transferring context: 126B done
+#5 DONE 0.0s
+
+#6 [stage-1 1/4] FROM gcr.io/distroless/static:nonroot@sha256:8ce6dd87e9823c5b48dcfb2c8604714ccb351ce59607327bcc4957448da279b5
+#6 DONE 0.0s
+
+#7 [build 1/6] FROM docker.io/library/golang:1.24-alpine
+#7 DONE 0.0s
+
+#8 [internal] load build context
+#8 transferring context: 28.64MB 0.1s done
+#8 DONE 0.1s
+
+#9 [build 2/6] WORKDIR /src
+#9 CACHED
+
+#10 [build 3/6] COPY go.mod go.sum ./
+#10 CACHED
+
+#11 [build 4/6] RUN go mod download
+#11 CACHED
+
+#12 [build 5/6] COPY . .
+#12 DONE 0.2s
+
+#13 [build 6/6] RUN CGO_ENABLED=0 go build -trimpath -o /out/graphdb-ui ./cmd/graphdb-ui  && cd bench && go mod download && CGO_ENABLED=0 go build -trimpath -o /out/loader ./loaders/goraphdb  && mkdir -p /out/data && chown 65532:65532 /out/data
+#13 DONE 6.2s
+
+#6 [stage-1 1/4] FROM gcr.io/distroless/static:nonroot@sha256:8ce6dd87e9823c5b48dcfb2c8604714ccb351ce59607327bcc4957448da279b5
+#6 CACHED
+
+#14 [stage-1 2/4] COPY --from=build /out/graphdb-ui /usr/local/bin/graphdb-ui
+#14 DONE 0.0s
+
+#15 [stage-1 3/4] COPY --from=build /out/loader /usr/local/bin/loader
+#15 DONE 0.0s
+
+#16 [stage-1 4/4] COPY --from=build --chown=65532:65532 /out/data /data
+#16 DONE 0.0s
+
+#17 exporting to image
+#17 exporting layers 0.0s done
+#17 writing image sha256:429c1d3199230b3182f3eb511bbe04341b04d2c61d93d4e2b43f7b89cf714159 done
+#17 naming to docker.io/library/graphbench-goraphdb:local done
+#17 DONE 0.1s
+
+#18 resolving provenance for metadata file
+#18 DONE 0.0s
+ Image graphbench-goraphdb:local Built 
+
+################ goraphdb ################
+==> loading dataset (public Go API: Tx.AddNodeWithLabels + AddEdgeBatch + indexes)
+ Volume graphbench_goraphdb_data Creating 
+ Volume graphbench_goraphdb_data Creating 
+ Volume graphbench_goraphdb_data Created 
+ Volume graphbench_goraphdb_data Created 
+ Container graphbench-goraphdb-run-d7db3ce89809 Creating 
+ Container graphbench-goraphdb-run-d7db3ce89809 Created 
+2026/12/17 23:37:38 INFO bloom filter initialized edges=0 bloom_bits=10048 bloom_memory_bytes=1256
+2026/12/17 23:37:38 INFO database opened dir=/data shards=1 workers=8 cache_budget_bytes=134217728
+loaded 100000 Person nodes
+loaded 10000 Movie nodes
+loaded 500000 FOLLOWS edges
+loaded 50000 ACTED_IN edges
+2026/12/17 23:37:42 INFO unique constraint created label=Person property=name
+unique constraint built in 232.4 ms
+{
+  "acted_in": 50000,
+  "backend": "goraphdb",
+  "edges_loaded": 550000,
+  "follows": 500000,
+  "indexes_ms": 2439.23,
+  "movies": 10000,
+  "nodes_loaded": 110000,
+  "open_ms": 6.353,
+  "persons": 100000,
+  "total_ms": 6077.914,
+  "unique_index_ms": 232.432
+}
+2026/12/17 23:37:44 INFO database closed
+==> starting goraphdb
+ Container graphbench-goraphdb-1 Creating 
+ Container graphbench-goraphdb-1 Created 
+ Container graphbench-goraphdb-1 Starting 
+ Container graphbench-goraphdb-1 Started 
+backend=goraphdb
+phase=idle
+timestamp=2026-12-17T23:37:46Z
+container=graphbench-goraphdb-1
+image=graphbench-goraphdb:local
+mem_limit=4294967296
+nano_cpus=4000000000
+--- docker stats (idle) ---
+10.3MiB / 4GiB | 0.25% | 0.00% | 77.1MB / 12.3kB
+--- disk usage ---
+269352986	/data
+==> running benchmark
+[goraphdb] reads
+  point_name       rows=1   lat p50=0.096   ms p99=0.253   ms  thr   35277.7/s p99=3.685   ms
+  point_id         rows=1   lat p50=0.090   ms p99=0.254   ms  thr   33042.7/s p99=3.686   ms
+  where_name       rows=1   lat p50=0.089   ms p99=0.235   ms  thr   34276.9/s p99=3.617   ms
+  one_hop          rows=5   lat p50=0.095   ms p99=0.383   ms  thr   25044.1/s p99=4.556   ms
+  two_hop          rows=25  lat p50=0.131   ms p99=2.727   ms  thr   14292.3/s p99=6.393   ms
+  three_hop        rows=50  lat p50=0.244   ms p99=3.659   ms  thr    8916.9/s p99=9.302   ms
+  var_len_1_2      rows=30  lat p50=0.133   ms p99=2.619   ms  thr   13976.6/s p99=6.455   ms
+  neighborhood     rows=6   lat p50=0.100   ms p99=0.381   ms  thr   24576.6/s p99=4.496   ms
+  acted_in         rows=1   lat p50=0.092   ms p99=0.276   ms  thr   31513.9/s p99=3.835   ms
+  optional_match   rows=1   lat p50=0.095   ms p99=0.324   ms  thr   26856.6/s p99=4.392   ms
+  label_scan       rows=20  lat p50=0.104   ms p99=1.242   ms  thr   19103.7/s p99=5.075   ms
+  filter_scan      rows=20  lat p50=0.132   ms p99=2.840   ms  thr   14122.7/s p99=6.290   ms
+  order_limit      rows=10  lat p50=28.992  ms p99=49.526  ms  thr      62.8/s p99=428.797 ms
+[goraphdb] writes
+  create_node      rows=1   lat p50=6.056   ms p99=9.936   ms  thr    2459.9/s p99=11.539  ms
+  set_prop         rows=1   lat p50=6.078   ms p99=10.793  ms  thr    2035.3/s p99=12.746  ms
+  merge_upsert     rows=1   lat p50=6.176   ms p99=9.704   ms  thr    2076.5/s p99=12.810  ms
+  create_edge      rows=1   lat p50=5.961   ms p99=9.606   ms  thr    2125.7/s p99=14.061  ms
+[goraphdb] features
+  count_nodes      ok         rows=1       6.26ms 
+  group_by         ok         rows=10     30.29ms 
+  distinct         ok         rows=50     22.06ms 
+  with_agg         ok         rows=10      5.29ms 
+  unwind           ok         rows=3       0.27ms 
+  collect          ok         rows=1       1.13ms 
+  shortest_path    ok         rows=1       0.58ms 
+  contains         ok         rows=5       0.24ms 
+  range_where      ok         rows=20      0.26ms 
+  create_path      ok         rows=1       5.52ms 
+  merge_create     ok         rows=1       6.07ms 
+  update_prop      ok         rows=1       7.99ms 
+  delete_node      ok         rows=914    33.94ms 
+[goraphdb] stress overlapping_set: ops=608 errors=0 (607/s) 
+wrote results/goraphdb.json
+backend=goraphdb
+phase=post-bench
+timestamp=2026-12-17T23:41:22Z
+container=graphbench-goraphdb-1
+image=graphbench-goraphdb:local
+mem_limit=4294967296
+nano_cpus=4000000000
+--- docker stats (post-bench) ---
+48.79MiB / 4GiB | 1.19% | 0.00% | 155MB / 877MB

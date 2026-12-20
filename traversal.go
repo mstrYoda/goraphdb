@@ -1,8 +1,10 @@
 package graphdb
 
 import (
-	"container/list"
 	"fmt"
+	"strings"
+
+	bolt "go.etcd.io/bbolt"
 )
 
 // BFS performs a breadth-first search starting from the given node.
@@ -28,101 +30,226 @@ func (db *DB) BFS(startID NodeID, maxDepth int, direction Direction, edgeFilter 
 	if db.isClosed() {
 		return fmt.Errorf("graphdb: database is closed")
 	}
+	if len(db.shards) == 1 {
+		return db.shards[0].view(func(tx *bolt.Tx) error {
+			return db.bfsInTx(tx, startID, maxDepth, direction, edgeFilter, visitor)
+		})
+	}
+	return db.bfsMultiShard(startID, maxDepth, direction, edgeFilter, visitor)
+}
 
-	startNode, err := db.getNode(startID)
+func (db *DB) bfsInTx(tx *bolt.Tx, startID NodeID, maxDepth int, direction Direction, edgeFilter EdgeFilter, visitor Visitor) error {
+	startNode, err := getNodeInTx(tx, startID)
 	if err != nil {
 		return err
 	}
-
-	// visited tracks which nodes we've already seen.
 	visited := make(map[NodeID]bool)
 	visited[startID] = true
-
-	// pathTo stores the edge path to each visited node.
 	pathTo := make(map[NodeID][]*Edge)
 	pathTo[startID] = nil
 
-	// Visit the start node at depth 0.
 	if !visitor(&TraversalResult{Node: startNode, Depth: 0, Path: nil}) {
 		return nil
 	}
 
-	// BFS queue entries.
 	type queueEntry struct {
 		nodeID NodeID
 		depth  int
 	}
-
-	queue := list.New()
-	queue.PushBack(queueEntry{nodeID: startID, depth: 0})
-
-	for queue.Len() > 0 {
-		front := queue.Front()
-		queue.Remove(front)
-		entry := front.Value.(queueEntry)
-
-		// Check depth limit.
+	queue := make([]queueEntry, 0, 64)
+	queue = append(queue, queueEntry{nodeID: startID, depth: 0})
+	for head := 0; head < len(queue); head++ {
+		entry := queue[head]
 		if maxDepth >= 0 && entry.depth >= maxDepth {
 			continue
 		}
-
-		// Get edges based on direction.
-		edges, err := db.getEdgesForNode(entry.nodeID, direction)
-		if err != nil {
-			return err
-		}
-
+		edges := db.getEdgesForNodeTx(tx, entry.nodeID, direction)
 		for _, edge := range edges {
-			// Apply edge filter.
 			if edgeFilter != nil && !edgeFilter(edge) {
 				continue
 			}
-
-			// Determine the target node based on direction.
 			targetID := edge.To
 			if direction == Incoming {
 				targetID = edge.From
 			} else if direction == Both {
-				targetID = edge.To
 				if edge.To == entry.nodeID {
 					targetID = edge.From
 				}
 			}
-
 			if visited[targetID] {
 				continue
 			}
 			visited[targetID] = true
-
-			// Build the path to this node.
 			parentPath := pathTo[entry.nodeID]
 			edgePath := make([]*Edge, len(parentPath)+1)
 			copy(edgePath, parentPath)
 			edgePath[len(parentPath)] = edge
 			pathTo[targetID] = edgePath
 
-			// Get the target node.
-			targetNode, err := db.getNode(targetID)
+			targetNode, err := getNodeInTx(tx, targetID)
 			if err != nil {
-				continue // node may have been deleted concurrently
+				continue
 			}
-
 			newDepth := entry.depth + 1
-			result := &TraversalResult{
-				Node:  targetNode,
-				Depth: newDepth,
-				Path:  edgePath,
+			if !visitor(&TraversalResult{Node: targetNode, Depth: newDepth, Path: edgePath}) {
+				return nil
 			}
-
-			if !visitor(result) {
-				return nil // visitor requested stop
-			}
-
-			queue.PushBack(queueEntry{nodeID: targetID, depth: newDepth})
+			queue = append(queue, queueEntry{nodeID: targetID, depth: newDepth})
 		}
 	}
-
 	return nil
+}
+
+func (db *DB) bfsMultiShard(startID NodeID, maxDepth int, direction Direction, edgeFilter EdgeFilter, visitor Visitor) error {
+	startNode, err := db.getNode(startID)
+	if err != nil {
+		return err
+	}
+	visited := make(map[NodeID]bool)
+	visited[startID] = true
+	pathTo := make(map[NodeID][]*Edge)
+	pathTo[startID] = nil
+	if !visitor(&TraversalResult{Node: startNode, Depth: 0, Path: nil}) {
+		return nil
+	}
+	type queueEntry struct {
+		nodeID NodeID
+		depth  int
+	}
+	queue := make([]queueEntry, 0, 64)
+	queue = append(queue, queueEntry{nodeID: startID, depth: 0})
+	for head := 0; head < len(queue); head++ {
+		entry := queue[head]
+		if maxDepth >= 0 && entry.depth >= maxDepth {
+			continue
+		}
+		edges, err := db.getEdgesForNode(entry.nodeID, direction)
+		if err != nil {
+			return err
+		}
+		for _, edge := range edges {
+			if edgeFilter != nil && !edgeFilter(edge) {
+				continue
+			}
+			targetID := edge.To
+			if direction == Incoming {
+				targetID = edge.From
+			} else if direction == Both {
+				if edge.To == entry.nodeID {
+					targetID = edge.From
+				}
+			}
+			if visited[targetID] {
+				continue
+			}
+			visited[targetID] = true
+			parentPath := pathTo[entry.nodeID]
+			edgePath := make([]*Edge, len(parentPath)+1)
+			copy(edgePath, parentPath)
+			edgePath[len(parentPath)] = edge
+			pathTo[targetID] = edgePath
+			targetNode, err := db.getNode(targetID)
+			if err != nil {
+				continue
+			}
+			newDepth := entry.depth + 1
+			if !visitor(&TraversalResult{Node: targetNode, Depth: newDepth, Path: edgePath}) {
+				return nil
+			}
+			queue = append(queue, queueEntry{nodeID: targetID, depth: newDepth})
+		}
+	}
+	return nil
+}
+
+// bfsNoPaths is a path-free BFS used by variable-length Cypher matches.
+// On single-shard databases it runs in one read transaction, walks adjacency
+// values without reading the edge data bucket (unless relationship property
+// filters require it), and avoids allocating a path slice per visited node.
+func (db *DB) bfsNoPaths(startID NodeID, maxDepth int, direction Direction, relLabel string, relProps map[string]any, needProps, needLabels bool, projectProps map[string]bool, visitor func(*Node, int) bool) error {
+	if db.isClosed() {
+		return fmt.Errorf("graphdb: database is closed")
+	}
+	if len(db.shards) == 1 {
+		return db.shards[0].view(func(tx *bolt.Tx) error {
+			startNode, err := getNodeInTxProjected(tx, startID, needProps, needLabels, projectProps)
+			if err != nil {
+				return err
+			}
+			if !visitor(startNode, 0) {
+				return nil
+			}
+			type queueEntry struct {
+				nodeID NodeID
+				depth  int
+			}
+			visited := map[NodeID]bool{startID: true}
+			queue := make([]queueEntry, 0, 64)
+			queue = append(queue, queueEntry{nodeID: startID, depth: 0})
+			for head := 0; head < len(queue); head++ {
+				entry := queue[head]
+				if maxDepth >= 0 && entry.depth >= maxDepth {
+					continue
+				}
+				stopped := false
+				forEachAdjEdgeTx(tx, entry.nodeID, direction, func(edgeID EdgeID, from, to NodeID, label []byte) bool {
+					if relLabel != "" && !labelBytesEqualFold(label, relLabel) {
+						return true
+					}
+					if len(relProps) > 0 {
+						edge, err := decodeEdgeInTx(tx, edgeID)
+						if err != nil || !matchProps(edge.Props, relProps) {
+							return true
+						}
+					}
+					var targetID NodeID
+					switch direction {
+					case Outgoing:
+						targetID = to
+					case Incoming:
+						targetID = from
+					default:
+						if to == entry.nodeID {
+							targetID = from
+						} else {
+							targetID = to
+						}
+					}
+					if visited[targetID] {
+						return true
+					}
+					visited[targetID] = true
+					targetNode, err := getNodeInTxProjected(tx, targetID, needProps, needLabels, projectProps)
+					if err != nil {
+						return true
+					}
+					newDepth := entry.depth + 1
+					if !visitor(targetNode, newDepth) {
+						stopped = true
+						return false
+					}
+					queue = append(queue, queueEntry{nodeID: targetID, depth: newDepth})
+					return true
+				})
+				if stopped {
+					return nil
+				}
+			}
+			return nil
+		})
+	}
+	edgeFilter := func(e *Edge) bool {
+		if relLabel != "" && !strings.EqualFold(e.Label, relLabel) {
+			return false
+		}
+		if len(relProps) > 0 && !matchProps(e.Props, relProps) {
+			return false
+		}
+		return true
+	}
+	return db.BFS(startID, maxDepth, direction, edgeFilter, func(tr *TraversalResult) bool {
+		return visitor(tr.Node, tr.Depth)
+	})
 }
 
 // DFS performs a depth-first search starting from the given node.

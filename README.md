@@ -17,7 +17,7 @@ A high-performance, embeddable graph database written in Go. Built on top of [bb
 - **Composite indexes** — multi-property indexes for fast compound lookups (`CreateCompositeIndex("city", "age")`)
 - **Unique constraints** — `CreateUniqueConstraint(label, property)` enforces value uniqueness across nodes with the same label; O(1) lookup via dedicated `idx_unique` bucket; replicated to every node
 - **Bloom filter for HasEdge()** — in-memory probabilistic filter (~1.5 % false positive rate, zero false negatives) avoids disk I/O when edges definitely don't exist; rebuilt from `adj_out` on startup; `graphdb_bloom_negatives_total` Prometheus counter tracks savings
-- **Cypher query language** — read and write support with index-aware execution, LIMIT push-down, ORDER BY + LIMIT heap, query plan caching, `OPTIONAL MATCH`, `EXPLAIN`/`PROFILE`, parameterized queries, `CREATE` for inserting nodes/edges, `MERGE` for upsert (match-or-create) semantics with `ON CREATE SET` / `ON MATCH SET`, `MATCH...SET` for property updates, `MATCH...DELETE` for node removal, `SKIP` for pagination
+- **Cypher query language** — read and write support with index-aware/range-indexed execution, streaming label scans and LIMIT push-down, fixed multi-hop chains, multiple `MATCH` stages, `shortestPath`, string predicates (`CONTAINS`, `STARTS WITH`, `ENDS WITH`), aggregations/grouping (`count`, `collect`, `sum`, `min`, `max`, `avg`), `DISTINCT`, `WITH`, `UNWIND`, `ORDER BY` + LIMIT heap, query plan caching, `OPTIONAL MATCH`, `EXPLAIN`/`PROFILE`, parameterized queries, `CREATE` (including multi-`MATCH` edges and relationship properties), `MERGE` upsert with `ON CREATE SET` / `ON MATCH SET`, `MATCH...SET`, `MATCH...DELETE`, and `SKIP` pagination
 - **Query timeout** — `CypherContext`/`CypherWithParamsContext` accept `context.Context` for deadline-based cancellation at scan loop boundaries
 - **Transactions** — `Begin`/`Commit`/`Rollback` API for multi-statement atomic operations with read-your-writes semantics
 - **EXPLAIN / PROFILE** — query plan tree with operator types; `PROFILE` adds per-operator row counts and wall-clock timing
@@ -105,7 +105,9 @@ opts := graphdb.Options{
     WorkerPoolSize:     8,                      // goroutines for concurrent query execution
     CacheBudget:        128 * 1024 * 1024,      // 128 MB byte-budget LRU cache for hot nodes
     SlowQueryThreshold: 100 * time.Millisecond, // log queries slower than this (0 = disabled)
-    NoSync:             false,                  // true = skip fsync (faster writes, risk of data loss)
+    NoSync:             false,                  // legacy switch: true = skip per-commit fsync (risk of data loss)
+    Durability:         graphdb.DurabilityStrict, // explicit profile: strict or bounded (empty = legacy NoSync)
+    SyncInterval:       200 * time.Millisecond, // bounded profile background flush interval
     ReadOnly:           false,                  // open in read-only mode
     MmapSize:           256 * 1024 * 1024,      // 256 MB initial mmap
 }
@@ -113,6 +115,12 @@ db, err := graphdb.Open("./data", opts)
 ```
 
 Use `graphdb.DefaultOptions()` for sensible defaults tuned for ~50 GB datasets.
+
+**Standalone durability profiles:** `DurabilityStrict` fsyncs every commit.
+`DurabilityBounded` skips per-commit fsync and flushes dirty pages every
+`SyncInterval` (default 200ms), bounding possible loss on an unclean shutdown to
+that window. Leaving `Durability` empty preserves the legacy `NoSync` behavior
+(`DefaultOptions()` uses `NoSync: true`; the server CLI defaults to strict sync).
 
 ## API Reference
 
@@ -259,8 +267,14 @@ sorted, err := db.TopologicalSort()  // Kahn's algorithm, errors on cycles
 // Create an index on a property (scans existing nodes)
 err = db.CreateIndex("name")
 
-// Fast lookup — O(log N) via B+tree prefix scan
+// Build multiple indexes in one pass over the node bucket. Keys are
+// globally sorted (with external merge runs if large) and inserted
+// sequentially so bbolt avoids random page churn.
+err = db.CreateIndexes("name", "age")
+
+// Fast equality or range lookup (the ordered/range index serves both)
 nodes, err := db.FindByProperty("name", "Alice")
+ranged, err := db.FindByRange("age", int64(20), int64(30), true, true)
 
 // Check if a property is indexed
 indexed := db.HasIndex("name")
@@ -270,7 +284,40 @@ err = db.DropIndex("name")
 err = db.ReIndex("name")
 ```
 
-> **Index maintenance**: `AddNode`, `UpdateNode`, `SetNodeProps`, and `DeleteNode` automatically update indexes within the same transaction (zero extra fsync). `AddNodeBatch` skips auto-indexing for performance — call `CreateIndex()` or `ReIndex()` after batch inserts.
+> **Index maintenance**: `AddNode`, `UpdateNode`, `SetNodeProps`, and `DeleteNode` automatically update indexes within the same transaction (zero extra fsync). `AddNodeBatch` skips auto-indexing for performance — call `CreateIndex()` or `ReIndex()` after batch inserts. `AddNodeBatchWithLabels` and the streaming helpers below maintain all indexes and enforce unique constraints.
+
+### Bulk & Streaming Import
+
+```go
+// Canonical batch API: same labels, all indexes + constraints maintained;
+// each batch is atomic (single transaction on a single-shard database).
+ids, err := db.AddNodeBatchWithLabels([]string{"Person"}, []graphdb.Props{
+    {"name": "Alice", "age": 30},
+    {"name": "Bob", "age": 25},
+})
+edgeIDs, err := db.AddEdgeBatch([]graphdb.Edge{
+    {From: ids[0], To: ids[1], Label: "FOLLOWS"},
+})
+
+// Streaming import: pull rows from a reader/iterator and commit batches of
+// batchSize (0 = 5000). onBatch receives committed IDs; omit it to keep only
+// counts / avoid retaining IDs in memory.
+count, err := db.StreamNodes(ctx, []string{"Person"}, 5000,
+    func() (graphdb.Props, bool, error) {
+        line, ok := nextLine()
+        if !ok { return nil, false, nil }
+        return parsePerson(line), true, nil
+    },
+    func(batchIDs []graphdb.NodeID) error {
+        allPersonIDs = append(allPersonIDs, batchIDs...)
+        return nil
+    },
+)
+edgeCount, err := db.StreamEdges(ctx, 5000,
+    func() (graphdb.Edge, bool, error) { return nextEdge() },
+    nil,
+)
+```
 
 ### Composite Indexes
 
@@ -522,7 +569,21 @@ values, errs := db.ExecuteFunc(ctx,
 
 ### Cypher Query Language
 
-GraphDB supports a read-only subset of the [Cypher](https://neo4j.com/docs/cypher-manual/current/) query language with index-aware execution, LIMIT push-down, and query plan caching.
+GraphDB supports a broad read/write subset of the [Cypher](https://neo4j.com/docs/cypher-manual/current/) query language with index-aware execution, LIMIT push-down, and query plan caching. The compatibility matrix below is exercised by the feature suite in `bench/cmd/bench/main.go` and the regression tests (`cypher_*_test.go`, `planner_regression_test.go`).
+
+| Area | Supported | Notes |
+| --- | --- | --- |
+| Node matching | `MATCH (n)`, labels `(n:Person:Actor)`, inline props `{name: "Alice"}`, comma-separated parts, multiple `MATCH` stages | Indexed equality/range lookups and unique constraints are checked before label scans |
+| Relationships | Single-hop fixed patterns, fixed chains of any length `(a)-[:R]->(b)-[:R]->(c)`, variable-length `*min..max`, any type `-[r]->`, incoming/bidirectional, inline rel props, bound rel variables | Variable-length relationships inside multi-stage/fixed-chain joins are not supported |
+| Paths | `p = shortestPath((a)-[:R*..N]->(b))`, `length(p)` | Endpoints can be indexed/bound; direction, label, and hop bounds respected |
+| Filtering | `WHERE`, `AND`/`OR`/`NOT`, `=`, `<>`, `<`, `<=`, `>`, `>=`, `CONTAINS`, `STARTS WITH`, `ENDS WITH`, missing/null-safe matching | String predicates are case-sensitive; non-string/nil operands are false |
+| Projection | Property access, `type(r)`, `id(n)`, `length(...)`, aliases (`AS`), literals/lists, `DISTINCT`, `CASE [expr] WHEN ... THEN ... [ELSE ...] END` | |
+| Aggregation/grouping | `count(*)`, `count(expr)`, `count(DISTINCT expr)`, `collect`, `sum`, `min`, `max`, `avg`, grouping by non-aggregate return items, aggregate aliases in `ORDER BY` | `count(expr)` skips nil; empty pure aggregate returns one row |
+| Set operations | `UNION`, `UNION ALL`; final-branch `ORDER BY`/`SKIP`/`LIMIT` applies to the combined result | Column names come from the first branch; branches must return the same column count |
+| Row pipeline | `WITH ... [WHERE/ORDER BY/SKIP/LIMIT]`, chained multiple `WITH` stages, `UNWIND expr AS x`, `ORDER BY`, `SKIP`, `LIMIT` | One `UNWIND` clause per query |
+| Reads/writes | `CREATE` nodes/paths/batches, relationship props, `MATCH ... CREATE` edges between bound endpoints, `MERGE` nodes and relationships (`MATCH ... MERGE (a)-[r:R]->(b)`), `ON CREATE SET`/`ON MATCH SET`, `MATCH ... SET`, `MATCH ... DELETE`, `OPTIONAL MATCH` with single/multi-hop chains and `WHERE` | `CREATE` after `WITH`/`UNWIND`/`SET`/`DELETE`/`OPTIONAL MATCH` is not supported |
+| Tooling | Parameters `$param`, prepared statements, `EXPLAIN`, `PROFILE`, streaming `CypherStream`, `DB.CypherBatch`, query cache | |
+| Not supported yet | Subqueries/`CALL`, procedure calls, arbitrary mutation clauses, `CREATE` after `WITH`/`UNWIND` | Unsupported syntax returns a parse/exec error |
 
 #### Supported Patterns
 
@@ -554,8 +615,39 @@ res, _ = db.Cypher(ctx, `MATCH (a)-[r]->(b) RETURN type(r), b`)
 res, _ = db.Cypher(ctx, `MATCH (n:Person) RETURN n`)
 res, _ = db.Cypher(ctx, `MATCH (a:Person)-[:follows]->(b:Person) RETURN a, b`)
 
-// 9. OPTIONAL MATCH — left-outer-join (nil when no match)
+// 9. OPTIONAL MATCH — left-outer-join (nil when no match), including chains
 res, _ = db.Cypher(ctx, `MATCH (n:Person) OPTIONAL MATCH (n)-[r:WROTE]->(b) RETURN n.name, b`)
+res, _ = db.Cypher(ctx, `MATCH (n:Person) OPTIONAL MATCH (n)-[:WROTE]->(b)-[:IN]->(c) RETURN n.name, c`)
+
+// 10. CASE expressions, count(DISTINCT ...), UNION [ALL] and chained WITH
+res, _ = db.Cypher(ctx, `MATCH (p:Person)
+    RETURN CASE WHEN p.age >= 30 THEN "30+" ELSE "under 30" END AS bucket,
+           count(DISTINCT p.city) AS cities`)
+res, _ = db.Cypher(ctx, `MATCH (p:Person {city: "Istanbul"}) RETURN p.name AS name
+    UNION
+    MATCH (p:Person {city: "Ankara"}) RETURN p.name AS name`)
+res, _ = db.Cypher(ctx, `MATCH (p:Person) WITH p.city AS city
+    WITH city, count(*) AS n WHERE n >= 2 RETURN city, n`)
+
+// 11. Relationship MERGE between bound endpoints (no duplicate on rerun)
+res, _ = db.Cypher(ctx, `MATCH (a:Person {name: "Alice"}), (b:Person {name: "Bob"})
+    MERGE (a)-[r:KNOWS {since: 2026}]->(b) RETURN type(r)`)
+```
+
+#### Batched Writes
+
+```go
+// Execute multiple Cypher statements in one request. On a standalone
+// single-shard database all mutations commit atomically in one bbolt
+// transaction (one fsync); a failure rolls back the whole batch. Raft and
+// multi-shard/WAL modes execute statements sequentially for compatibility.
+results, err := db.CypherBatch(ctx, []string{
+    `CREATE (a:Person {name: "Alice"}) RETURN a.name`,
+    `CREATE (b:Person {name: "Bob"}) RETURN b.name`,
+})
+for _, res := range results {
+    fmt.Println(res.Rows)
+}
 ```
 
 #### EXPLAIN / PROFILE
@@ -719,7 +811,8 @@ go run ./cmd/graphdb-ui/ -db ./data4 -addr 127.0.0.1:7477 -node-id node4 -raft-a
 | `-replication` | `raft`, `wal` | `raft` | Replication mode. `raft` requires `-shards 1` (convert sharded data with `-migrate-to-raft`). |
 | `-write-durability` | `majority`, `async` | `majority` | When writes are acknowledged. `async` returns once the leader accepted the write (may be lost on leader failure; state-machine rejections such as unique violations are only logged). Per request: header `X-Graphdb-Write-Durability`. |
 | `-read-consistency` | `leader`, `read-your-writes`, `stale` | `leader` | Default read mode (below). Per request: header `X-Graphdb-Read-Consistency`. |
-| `-storage-sync` | `sync`, `nosync` | `sync` | bbolt fsync per commit. `nosync` is faster; after a crash the node restores its file from its latest snapshot and the log, or use `-raft-rebuild`. |
+| `-gc-percent` | integer (`0` = runtime default/GOGC) | `400` | Go GC target percentage. Higher values trade a modest amount of heap for fewer collections, improving read throughput and tail latency on memory-rich hosts; ignored if `GOGC` is set. |
+| `-storage-sync` | `strict`/`sync`, `bounded`/`nosync` | `strict` | Standalone durability profile. `strict` fsyncs every commit; `bounded` uses background flush every 200ms (faster; at most 200ms of writes may be lost, and after a crash the node restores from its latest snapshot/log or use `-raft-rebuild`). |
 | `-join` | member HTTP URLs | — | Join a running cluster (start empty, no `-bootstrap`). The node receives a snapshot and then the log. |
 | `-http-advertise` | URL | from `-addr` | HTTP address other nodes use for this node (needed with `-join` when `-addr` is `:port`). |
 | `-raft-snapshot-threshold` / `-raft-snapshot-interval` / `-raft-trailing-logs` | | 8192 / 2m / 10240 | Snapshot after N new entries (checked every interval); entries kept after a snapshot for slightly lagging followers. |
@@ -811,6 +904,11 @@ defer cluster.Close()
 so set it explicitly. Remote clients can use the Go SDK (`sdk/goraphdb`) against
 any node; it supports per-client read consistency
 (`goraphdb.WithReadConsistency(goraphdb.ReadYourWrites)`) and write durability.
+For lower-overhead query responses, the SDK can use the msgpack endpoint:
+`query, err := client.QueryBinary(ctx, cypher)` or enable it for all `Query`
+calls with `goraphdb.WithBinaryQueries()`. Batched Cypher writes are available
+through `results, err := client.QueryBatch(ctx, []string{...})`, which posts to
+`/api/cypher/batch` and combines results in query order.
 
 ### Legacy WAL mode (deprecated)
 
@@ -966,9 +1064,22 @@ The UI communicates through a JSON API that you can also use directly:
 # Database stats
 curl http://localhost:7474/api/stats
 
-# Run a Cypher query
+# Run a Cypher query (JSON; graph visualization payload is opt-in)
 curl -X POST http://localhost:7474/api/cypher \
   -d '{"query": "MATCH (n) RETURN n LIMIT 10"}'
+
+# Include the visualization subgraph (also via header X-Graphdb-Include-Graph: true)
+curl -X POST 'http://localhost:7474/api/cypher?graph=true' \
+  -d '{"query": "MATCH (n) RETURN n LIMIT 10"}'
+
+# Compact high-throughput binary response (msgpack)
+curl -X POST http://localhost:7474/api/cypher/binary \
+  -d '{"query": "MATCH (n) RETURN n LIMIT 10"}'
+# On /api/cypher: send Accept: application/x-msgpack or append ?format=msgpack
+
+# Batched Cypher writes (single atomic transaction on standalone single-shard)
+curl -X POST http://localhost:7474/api/cypher/batch \
+  -d '{"queries": ["CREATE (a:Person {name: \"Alice\"}) RETURN a.name", "CREATE (b:Person {name: \"Bob\"}) RETURN b.name"]}'
 
 # List indexes
 curl http://localhost:7474/api/indexes
@@ -1068,6 +1179,12 @@ go run ./examples/integrity/
 ```
 
 ## Benchmarks
+
+Latest full three-engine comparison (100k nodes / 550k edges, 4 CPUs / 4 GiB,
+`WARMUP=1s DURATION=5s CONCURRENCY=16`):
+[`docs/benchmarks/2026-12-20-strict-write-latency-group-commit.md`](docs/benchmarks/2026-12-20-strict-write-latency-group-commit.md)
+(previous rounds: [`2026-12-20-further-optimizations-and-rerun.md`](docs/benchmarks/2026-12-20-further-optimizations-and-rerun.md),
+[`2026-12-20-competitor-recomparison-and-rerun.md`](docs/benchmarks/2026-12-20-competitor-recomparison-and-rerun.md)).
 
 ### Load Test CLI (`graphdb-bench`)
 

@@ -182,6 +182,7 @@ func (db *DB) RestoreRaftSnapshot(r io.Reader) error {
 			"header", applied, "stored", db.raftFSM.applied)
 	}
 	db.ncache.Purge()
+	db.bumpReadEpoch()
 	db.refillBloom()
 	db.log.Info("raft snapshot restored", "applied_index", db.raftFSM.applied,
 		"nodes", s.nodeCount.Load(), "edges", s.edgeCount.Load())

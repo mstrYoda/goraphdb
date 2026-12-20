@@ -3,6 +3,7 @@ package graphdb
 import (
 	"context"
 	"fmt"
+	"strings"
 	"time"
 )
 
@@ -41,21 +42,34 @@ func (db *DB) executeCreate(ctx context.Context, w *CypherWrite) (*CypherCreateR
 		return nil, fmt.Errorf("graphdb: database is closed")
 	}
 
+	// Determine the match rows supplying endpoint bindings for CREATE.
+	// Standalone CREATE executes once with an empty binding map.
+	execBindings := []map[string]any{{}}
+	if w.Match != nil {
+		matched, err := db.collectMatchBindings(ctx, w.Match)
+		if err != nil {
+			return nil, err
+		}
+		execBindings = matched
+	}
+
 	result := &CypherCreateResult{}
-	// bindings maps variable names to created *Node values.
-	bindings := make(map[string]any)
 
 	// All mutations of the query go through one writer; in Raft mode they
 	// are proposed together at commit (all or nothing).
 	cw := db.newCypherWriter(ctx)
-	for _, cp := range w.Creates {
+	rowBindings := make([]map[string]any, 0, len(execBindings))
+	for _, base := range execBindings {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-
-		if err := db.executeCreatePattern(ctx, cw, cp, bindings, &result.Stats); err != nil {
-			return nil, err
+		bindings := copyBindings(base)
+		for _, cp := range w.Creates {
+			if err := db.executeCreatePattern(ctx, cw, cp, bindings, &result.Stats); err != nil {
+				return nil, err
+			}
 		}
+		rowBindings = append(rowBindings, bindings)
 	}
 	if err := cw.commit(); err != nil {
 		return nil, err
@@ -67,16 +81,18 @@ func (db *DB) executeCreate(ctx context.Context, w *CypherWrite) (*CypherCreateR
 			result.Columns = append(result.Columns, returnItemName(item))
 		}
 
-		row := make(map[string]any, len(w.Return.Items))
-		for _, item := range w.Return.Items {
-			colName := item.Alias
-			if colName == "" {
-				colName = returnItemName(item)
+		for _, bindings := range rowBindings {
+			row := make(map[string]any, len(w.Return.Items))
+			for _, item := range w.Return.Items {
+				colName := item.Alias
+				if colName == "" {
+					colName = returnItemName(item)
+				}
+				val, _ := evalExpr(&item.Expr, bindings)
+				row[colName] = val
 			}
-			val, _ := evalExpr(&item.Expr, bindings)
-			row[colName] = val
+			result.Rows = append(result.Rows, row)
 		}
-		result.Rows = append(result.Rows, row)
 	}
 
 	return result, nil
@@ -146,11 +162,12 @@ func (db *DB) executeCreatePattern(ctx context.Context, cw cypherWriter, cp Crea
 			return fmt.Errorf("cypher exec: CREATE relationship requires a label (type)")
 		}
 
-		// Edge properties (from rel pattern inline props — currently parsed
-		// by parseRelPattern as part of the bracket content, but RelPattern
-		// doesn't have a Props field; we can add it later. For now edges are
-		// created without properties).
-		edge, err := cw.addEdge(fromID, toID, label, nil)
+		// Edge properties.
+		var edgeProps Props
+		if len(rp.Props) > 0 {
+			edgeProps = Props(rp.Props)
+		}
+		edge, err := cw.addEdge(fromID, toID, label, edgeProps)
 		if err != nil {
 			return fmt.Errorf("cypher exec: CREATE edge failed: %w", err)
 		}
@@ -178,23 +195,106 @@ func (db *DB) executeCreatePattern(ctx context.Context, cw cypherWriter, cp Crea
 // ---------------------------------------------------------------------------
 
 // executeMerge executes a parsed CypherMerge against the database.
+//
+// Supports node MERGE (standalone or after MATCH) and relationship MERGE
+// between bound endpoint variables. Each matched binding is merged in order.
 func (db *DB) executeMerge(ctx context.Context, m *CypherMerge) (*CypherResult, error) {
 	if db.isClosed() {
 		return nil, fmt.Errorf("graphdb: database is closed")
 	}
 
+	baseBindings := []map[string]any{{}}
+	if m.Match != nil {
+		matched, err := db.collectMatchBindings(ctx, m.Match)
+		if err != nil {
+			return nil, err
+		}
+		baseBindings = matched
+	}
+
+	outBindings := make([]map[string]any, 0, len(baseBindings))
+	for _, base := range baseBindings {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		binding := copyBindings(base)
+		if m.Relationship != nil {
+			if err := db.executeMergeRelationship(ctx, m, binding); err != nil {
+				return nil, err
+			}
+		} else {
+			if err := db.executeMergeNode(ctx, m, binding); err != nil {
+				return nil, err
+			}
+		}
+		outBindings = append(outBindings, binding)
+	}
+
+	// Build result.
+	result := &CypherResult{}
+	if m.Return != nil {
+		for _, item := range m.Return.Items {
+			result.Columns = append(result.Columns, returnItemName(item))
+		}
+		for _, bindings := range outBindings {
+			row := make(map[string]any, len(m.Return.Items))
+			for _, item := range m.Return.Items {
+				colName := item.Alias
+				if colName == "" {
+					colName = returnItemName(item)
+				}
+				val, _ := evalExpr(&item.Expr, bindings)
+				row[colName] = val
+			}
+			result.Rows = append(result.Rows, row)
+		}
+	}
+
+	return result, nil
+}
+
+// executeMergeNode matches or creates a single node and applies ON CREATE /
+// ON MATCH SET items to the binding.
+func (db *DB) executeMergeNode(ctx context.Context, m *CypherMerge, bindings map[string]any) error {
 	mp := m.Pattern
-	bindings := make(map[string]any)
+
+	// A variable already bound by a preceding MATCH is used directly.
+	if mp.Variable != "" {
+		if existingVal, ok := bindings[mp.Variable]; ok {
+			existingNode, isNode := existingVal.(*Node)
+			if !isNode || existingNode == nil {
+				return fmt.Errorf("cypher exec: MERGE variable %q is not a node", mp.Variable)
+			}
+			if !matchLabels(existingNode.Labels, mp.Labels) || !matchProps(existingNode.Props, mp.Props) {
+				return fmt.Errorf("cypher exec: bound node %q does not match MERGE pattern", mp.Variable)
+			}
+			matched := cloneNode(existingNode)
+			bindings[mp.Variable] = matched
+			cw := db.newCypherWriter(ctx)
+			if err := db.applyMergeSetItems(cw, m.OnMatchSet, bindings); err != nil {
+				return err
+			}
+			if err := cw.commit(); err != nil {
+				return fmt.Errorf("cypher exec: MERGE failed: %w", err)
+			}
+			return nil
+		}
+	}
 
 	// Step 1: Try to find an existing node matching all labels and properties.
 	var matched *Node
+	uniqueLookup := false
 	if len(mp.Labels) > 0 && len(mp.Props) > 0 {
-		// Optimization: if a unique constraint exists, use O(1) lookup.
-		for propKey, propVal := range mp.Props {
-			if db.HasUniqueConstraint(mp.Labels[0], propKey) {
-				found, err := db.FindByUniqueConstraint(mp.Labels[0], propKey, propVal)
+	lookup:
+		for _, label := range mp.Labels {
+			for propKey, propVal := range mp.Props {
+				if !db.HasUniqueConstraint(label, propKey) {
+					continue
+				}
+				uniqueLookup = true
+				found, err := db.FindByUniqueConstraint(label, propKey, propVal)
 				if err != nil {
-					return nil, fmt.Errorf("cypher exec: MERGE lookup failed: %w", err)
+					return fmt.Errorf("cypher exec: MERGE lookup failed: %w", err)
 				}
 				if found != nil {
 					// Verify all labels and all properties match.
@@ -202,16 +302,18 @@ func (db *DB) executeMerge(ctx context.Context, m *CypherMerge) (*CypherResult, 
 						matched = found
 					}
 				}
-				break // Only need to check one constrained property.
+				break lookup // Only need to check one constrained property.
 			}
 		}
 	}
 
-	// Fallback: label scan with property filtering.
-	if matched == nil && len(mp.Labels) > 0 {
+	// Fallback: label scan with property filtering. When a unique constraint
+	// already resolved the lookup, a nil result guarantees no matching node
+	// exists, so scanning the whole label is unnecessary.
+	if matched == nil && !uniqueLookup && len(mp.Labels) > 0 {
 		candidates, err := db.FindByLabel(mp.Labels[0])
 		if err != nil {
-			return nil, fmt.Errorf("cypher exec: MERGE label scan failed: %w", err)
+			return fmt.Errorf("cypher exec: MERGE label scan failed: %w", err)
 		}
 		for _, n := range candidates {
 			if matchLabels(n.Labels, mp.Labels) && matchProps(n.Props, mp.Props) {
@@ -227,7 +329,7 @@ func (db *DB) executeMerge(ctx context.Context, m *CypherMerge) (*CypherResult, 
 	wasCreated := false
 	if matched == nil {
 		if err := db.writeGuard(); err != nil {
-			return nil, err
+			return err
 		}
 
 		props := make(Props, len(mp.Props))
@@ -238,7 +340,7 @@ func (db *DB) executeMerge(ctx context.Context, m *CypherMerge) (*CypherResult, 
 		var err error
 		matched, err = cw.addNode(mp.Labels, props)
 		if err != nil {
-			return nil, fmt.Errorf("cypher exec: MERGE create failed: %w", err)
+			return fmt.Errorf("cypher exec: MERGE create failed: %w", err)
 		}
 		wasCreated = true
 	} else {
@@ -257,52 +359,218 @@ func (db *DB) executeMerge(ctx context.Context, m *CypherMerge) (*CypherResult, 
 	} else {
 		setItems = m.OnMatchSet
 	}
-	if len(setItems) > 0 {
-		// ON MATCH SET needs writeGuard (ON CREATE SET already passed through it).
-		if !wasCreated {
-			if err := db.writeGuard(); err != nil {
-				return nil, err
-			}
-		}
-		updateProps := make(Props, len(setItems))
-		for _, si := range setItems {
-			val, err := evalExpr(&si.Value, bindings)
-			if err != nil {
-				return nil, fmt.Errorf("cypher exec: MERGE SET value eval: %w", err)
-			}
-			updateProps[si.Property] = val
-		}
-		if err := cw.updateNode(matched.ID, updateProps); err != nil {
-			return nil, fmt.Errorf("cypher exec: MERGE SET failed: %w", err)
-		}
-		// Reflect the updates in the returned node.
-		for k, v := range updateProps {
-			matched.Props[k] = v
-		}
+	if err := db.applyMergeSetItems(cw, setItems, bindings); err != nil {
+		return err
 	}
 	if err := cw.commit(); err != nil {
-		return nil, fmt.Errorf("cypher exec: MERGE failed: %w", err)
+		return fmt.Errorf("cypher exec: MERGE failed: %w", err)
+	}
+	return nil
+}
+
+// applyMergeSetItems evaluates SET items against bindings and buffers node
+// updates on cw (caller commits).
+func (db *DB) applyMergeSetItems(cw cypherWriter, setItems []SetItem, bindings map[string]any) error {
+	if len(setItems) == 0 {
+		return nil
+	}
+	if err := db.writeGuard(); err != nil {
+		return err
+	}
+	perNode := make(map[*Node]Props)
+	var order []*Node
+	for _, si := range setItems {
+		val, err := evalExpr(&si.Value, bindings)
+		if err != nil {
+			return fmt.Errorf("cypher exec: MERGE SET value eval: %w", err)
+		}
+		n, ok := bindings[si.Variable].(*Node)
+		if !ok || n == nil {
+			continue // relationship SET not supported (matches SET semantics)
+		}
+		if perNode[n] == nil {
+			perNode[n] = make(Props)
+			order = append(order, n)
+		}
+		perNode[n][si.Property] = val
+	}
+	for _, n := range order {
+		if err := cw.updateNode(n.ID, perNode[n]); err != nil {
+			return fmt.Errorf("cypher exec: MERGE SET failed: %w", err)
+		}
+		for k, v := range perNode[n] {
+			n.Props[k] = v
+		}
+	}
+	return nil
+}
+
+// executeMergeRelationship matches or creates a relationship between the
+// pattern's endpoints and binds the relationship variable.
+func (db *DB) executeMergeRelationship(ctx context.Context, m *CypherMerge, bindings map[string]any) error {
+	rel := m.Relationship
+	leftNode, err := db.resolveMergeEndpoint(rel.From, bindings)
+	if err != nil {
+		return err
+	}
+	rightNode, err := db.resolveMergeEndpoint(rel.To, bindings)
+	if err != nil {
+		return err
 	}
 
-	// Build result.
-	result := &CypherResult{}
-	if m.Return != nil {
-		for _, item := range m.Return.Items {
-			result.Columns = append(result.Columns, returnItemName(item))
+	// Look for an existing relationship matching direction, label and props.
+	var existing *Edge
+	if leftNode != nil && rightNode != nil {
+		var dir Direction
+		var lookupNode *Node
+		var otherID NodeID
+		switch rel.Rel.Dir {
+		case Incoming:
+			dir = Incoming
+			lookupNode = leftNode
+			otherID = rightNode.ID
+		case Both:
+			dir = Both
+			lookupNode = leftNode
+			otherID = rightNode.ID
+		default:
+			dir = Outgoing
+			lookupNode = leftNode
+			otherID = rightNode.ID
 		}
-		row := make(map[string]any, len(m.Return.Items))
-		for _, item := range m.Return.Items {
-			colName := item.Alias
-			if colName == "" {
-				colName = returnItemName(item)
+		edges, err := db.getEdgesForNode(lookupNode.ID, dir)
+		if err != nil {
+			return fmt.Errorf("cypher exec: MERGE relationship lookup failed: %w", err)
+		}
+		for _, e := range edges {
+			if rel.Rel.Label != "" && !strings.EqualFold(e.Label, rel.Rel.Label) {
+				continue
 			}
-			val, _ := evalExpr(&item.Expr, bindings)
-			row[colName] = val
+			if len(rel.Rel.Props) > 0 && !matchProps(e.Props, rel.Rel.Props) {
+				continue
+			}
+			other := e.To
+			if rel.Rel.Dir == Incoming {
+				other = e.From
+			} else if rel.Rel.Dir == Both {
+				if e.From == lookupNode.ID {
+					other = e.To
+				} else {
+					other = e.From
+				}
+			}
+			if other == otherID {
+				existing = e
+				break
+			}
 		}
-		result.Rows = append(result.Rows, row)
 	}
 
-	return result, nil
+	if existing != nil {
+		if rel.Rel.Variable != "" {
+			bindings[rel.Rel.Variable] = existing
+		}
+		cw := db.newCypherWriter(ctx)
+		if err := db.applyMergeSetItems(cw, m.OnMatchSet, bindings); err != nil {
+			return err
+		}
+		if err := cw.commit(); err != nil {
+			return fmt.Errorf("cypher exec: MERGE failed: %w", err)
+		}
+		return nil
+	}
+
+	// Create missing endpoints and/or the relationship.
+	cw := db.newCypherWriter(ctx)
+	createEndpoint := func(np NodePattern, existingNode *Node) (*Node, error) {
+		if existingNode != nil {
+			return existingNode, nil
+		}
+		// resolveMergeEndpoint already searched for an existing match; if we
+		// reach here none exists and the endpoint is created.
+		if err := db.writeGuard(); err != nil {
+			return nil, err
+		}
+		props := make(Props, len(np.Props))
+		for k, v := range np.Props {
+			props[k] = v
+		}
+		n, err := cw.addNode(np.Labels, props)
+		if err != nil {
+			return nil, fmt.Errorf("cypher exec: MERGE endpoint create failed: %w", err)
+		}
+		return n, nil
+	}
+	leftNode, err = createEndpoint(rel.From, leftNode)
+	if err != nil {
+		return err
+	}
+	rightNode, err = createEndpoint(rel.To, rightNode)
+	if err != nil {
+		return err
+	}
+	if rel.From.Variable != "" {
+		bindings[rel.From.Variable] = leftNode
+	}
+	if rel.To.Variable != "" {
+		bindings[rel.To.Variable] = rightNode
+	}
+
+	if err := db.writeGuard(); err != nil {
+		return err
+	}
+	fromID, toID := leftNode.ID, rightNode.ID
+	if rel.Rel.Dir == Incoming {
+		fromID, toID = toID, fromID
+	}
+	var edgeProps Props
+	if len(rel.Rel.Props) > 0 {
+		edgeProps = make(Props, len(rel.Rel.Props))
+		for k, v := range rel.Rel.Props {
+			edgeProps[k] = v
+		}
+	}
+	edge, err := cw.addEdge(fromID, toID, rel.Rel.Label, edgeProps)
+	if err != nil {
+		return fmt.Errorf("cypher exec: MERGE relationship create failed: %w", err)
+	}
+	if rel.Rel.Variable != "" {
+		bindings[rel.Rel.Variable] = edge
+	}
+	if err := db.applyMergeSetItems(cw, m.OnCreateSet, bindings); err != nil {
+		return err
+	}
+	if err := cw.commit(); err != nil {
+		return fmt.Errorf("cypher exec: MERGE relationship failed: %w", err)
+	}
+	return nil
+}
+
+// resolveMergeEndpoint resolves a relationship MERGE endpoint from existing
+// bindings or returns nil when the endpoint still needs to be found/created.
+func (db *DB) resolveMergeEndpoint(np NodePattern, bindings map[string]any) (*Node, error) {
+	if np.Variable != "" {
+		if val, ok := bindings[np.Variable]; ok {
+			n, isNode := val.(*Node)
+			if !isNode || n == nil {
+				return nil, fmt.Errorf("cypher exec: MERGE endpoint %q is not a node", np.Variable)
+			}
+			if !matchLabels(n.Labels, np.Labels) || !matchProps(n.Props, np.Props) {
+				return nil, fmt.Errorf("cypher exec: bound node %q does not match MERGE relationship endpoint", np.Variable)
+			}
+			return n, nil
+		}
+	}
+	if len(np.Labels) > 0 || len(np.Props) > 0 {
+		candidates, err := db.findCandidates(np)
+		if err != nil {
+			return nil, err
+		}
+		if len(candidates) > 0 {
+			return candidates[0], nil
+		}
+	}
+	return nil, nil
 }
 
 // CypherCreate executes a CREATE Cypher query string.
@@ -314,17 +582,21 @@ func (db *DB) CypherCreate(ctx context.Context, query string) (*CypherCreateResu
 	}
 
 	return safeExecuteResult(func() (*CypherCreateResult, error) {
-		parsed, err := parseCypher(query)
-		if err != nil {
-			return nil, err
-		}
-
-		if parsed.write == nil {
-			return nil, fmt.Errorf("cypher exec: expected CREATE query, got MATCH")
+		w := db.cache.getWrite(query)
+		if w == nil {
+			parsed, err := parseCypher(query)
+			if err != nil {
+				return nil, err
+			}
+			if parsed.write == nil {
+				return nil, fmt.Errorf("cypher exec: expected CREATE query, got MATCH")
+			}
+			w = parsed.write
+			db.cache.putWrite(query, w)
 		}
 
 		start := time.Now()
-		result, err := db.executeCreate(ctx, parsed.write)
+		result, err := db.executeCreate(ctx, w)
 		elapsed := time.Since(start)
 
 		if db.metrics != nil {

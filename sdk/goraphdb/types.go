@@ -51,32 +51,32 @@ type Edge struct {
 
 // CypherResult holds the full result of a Cypher query.
 type CypherResult struct {
-	Columns    []string         `json:"columns"`
-	Rows       []map[string]any `json:"rows"`
-	Graph      GraphData        `json:"graph"`
-	RowCount   int              `json:"rowCount"`
-	ExecTimeMs float64          `json:"execTimeMs"`
+	Columns    []string         `json:"columns" msgpack:"columns"`
+	Rows       []map[string]any `json:"rows" msgpack:"rows"`
+	Graph      GraphData        `json:"graph" msgpack:"graph"`
+	RowCount   int              `json:"rowCount" msgpack:"rowCount"`
+	ExecTimeMs float64          `json:"execTimeMs" msgpack:"execTimeMs"`
 }
 
 // GraphData represents a subgraph extracted from Cypher results.
 type GraphData struct {
-	Nodes []GraphNode `json:"nodes"`
-	Edges []GraphEdge `json:"edges"`
+	Nodes []GraphNode `json:"nodes" msgpack:"nodes"`
+	Edges []GraphEdge `json:"edges" msgpack:"edges"`
 }
 
 // GraphNode is a node representation used in graph visualization data.
 type GraphNode struct {
-	ID    uint64 `json:"id"`
-	Props Props  `json:"props"`
-	Label string `json:"label"`
+	ID    uint64 `json:"id" msgpack:"id"`
+	Props Props  `json:"props" msgpack:"props"`
+	Label string `json:"label" msgpack:"label"`
 }
 
 // GraphEdge is an edge representation used in graph visualization data.
 type GraphEdge struct {
-	ID    uint64 `json:"id"`
-	From  uint64 `json:"from"`
-	To    uint64 `json:"to"`
-	Label string `json:"label"`
+	ID    uint64 `json:"id" msgpack:"id"`
+	From  uint64 `json:"from" msgpack:"from"`
+	To    uint64 `json:"to" msgpack:"to"`
+	Label string `json:"label" msgpack:"label"`
 }
 
 // ---------------------------------------------------------------------------

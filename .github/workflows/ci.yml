@@ -31,6 +31,26 @@ jobs:
         working-directory: sdk/integration
         run: go test -count=1 ./...
 
+  planner-gate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: planner regression gate (10k labeled nodes)
+        env:
+          GRAPHDB_CI_BENCH_OUT: bench/results/ci-gate.json
+        run: ./bench/ci_gate.sh
+      - name: upload planner gate report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: planner-gate-report
+          path: bench/results/ci-gate.json
+          if-no-files-found: ignore
+
   cluster:
     # 3-node docker cluster: replication, failover, follower restart.
     # Runs nightly, on demand, and on PRs that touch replication code.

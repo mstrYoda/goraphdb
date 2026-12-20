@@ -184,6 +184,45 @@ func (db *DB) AddNodeBatch(propsList []Props) ([]NodeID, error) {
 	return ids, nil
 }
 
+// getNodeInTx decodes a node from an existing read transaction.
+func getNodeInTx(tx *bolt.Tx, id NodeID) (*Node, error) {
+	return getNodeInTxSelective(tx, id, true, true)
+}
+
+// getNodeInTxSelective decodes only the node fields a query can observe.
+func getNodeInTxSelective(tx *bolt.Tx, id NodeID, needProps, needLabels bool) (*Node, error) {
+	return getNodeInTxProjected(tx, id, needProps, needLabels, nil)
+}
+
+// getNodeInTxProjected decodes only the requested property keys when
+// projectProps is non-nil (and full props otherwise).
+func getNodeInTxProjected(tx *bolt.Tx, id NodeID, needProps, needLabels bool, projectProps map[string]bool) (*Node, error) {
+	var key [8]byte
+	putNodeID(key[:], id)
+	data := tx.Bucket(bucketNodes).Get(key[:])
+	if data == nil {
+		return nil, fmt.Errorf("graphdb: node %d not found", id)
+	}
+	n := &Node{ID: id}
+	if needProps {
+		var props Props
+		var err error
+		if projectProps != nil {
+			props, err = decodePropsSelective(data, projectProps)
+		} else {
+			props, err = decodeProps(data)
+		}
+		if err != nil {
+			return nil, err
+		}
+		n.Props = props
+	}
+	if needLabels {
+		n.Labels = loadLabels(tx, id)
+	}
+	return n, nil
+}
+
 // GetNode retrieves a node by its ID. Safe for concurrent use.
 func (db *DB) GetNode(id NodeID) (*Node, error) {
 	if db.isClosed() {
@@ -196,8 +235,24 @@ func (db *DB) GetNode(id NodeID) (*Node, error) {
 // Called by BFS/DFS/ShortestPath etc. which need to call this many times during traversal.
 // Uses the hot-node LRU cache to avoid repeated bbolt lookups.
 func (db *DB) getNode(id NodeID) (*Node, error) {
+	return db.getNodeMode(id, false)
+}
+
+// getNodeShared is getNode for internal read-only query evaluation that
+// projects scalar properties and never exposes the returned Node pointer.
+// It returns the cache's immutable Node directly (no copy/map allocation);
+// cache misses still decode and cache the node.
+func (db *DB) getNodeShared(id NodeID) (*Node, error) {
+	return db.getNodeMode(id, true)
+}
+
+func (db *DB) getNodeMode(id NodeID, shared bool) (*Node, error) {
 	// Fast path: cache hit.
-	if n := db.ncache.Get(id); n != nil {
+	if shared {
+		if n := db.ncache.peek(id); n != nil {
+			return n, nil
+		}
+	} else if n := db.ncache.Get(id); n != nil {
 		return n, nil
 	}
 
@@ -259,44 +314,33 @@ func (db *DB) UpdateNode(id NodeID, props Props) error {
 		if err != nil {
 			return err
 		}
+		labels := loadLabels(tx, id)
 
-		// Remove old index entries before mutation.
-		if err := db.unindexNodeProps(tx, id, oldProps); err != nil {
-			return err
+		// Merge properties into a new map so oldProps remains available for
+		// diffing index changes.
+		newProps := make(Props, len(oldProps)+len(props))
+		for k, v := range oldProps {
+			newProps[k] = v
 		}
-
-		// Merge properties.
 		for k, v := range props {
-			oldProps[k] = v
+			newProps[k] = v
 		}
 
 		// Enforce unique constraints on the merged properties.
-		labels := loadLabels(tx, id)
 		if len(labels) > 0 {
-			// Unindex old unique values, check new ones, then re-index.
-			_ = db.unindexUniqueConstraints(tx, id, labels, oldProps)
-			if err := db.checkUniqueConstraintsInTx(tx, labels, oldProps, id); err != nil {
+			if err := db.checkUniqueConstraintsInTx(tx, labels, newProps, id); err != nil {
 				return err
 			}
 		}
 
-		data, err := encodeProps(oldProps)
+		data, err := encodeProps(newProps)
 		if err != nil {
 			return err
 		}
 		if err := b.Put(key, data); err != nil {
 			return err
 		}
-
-		// Add new index entries with merged properties.
-		if err := db.indexNodeProps(tx, id, oldProps); err != nil {
-			return err
-		}
-		// Re-index unique constraints with new values.
-		if len(labels) > 0 {
-			_ = db.indexUniqueConstraints(tx, id, labels, oldProps)
-		}
-		return nil
+		return db.updateNodePropsAndIndexes(tx, id, labels, oldProps, newProps)
 	})
 	if err != nil {
 		db.log.Error("failed to update node", "id", id, "error", err)
@@ -334,19 +378,14 @@ func (db *DB) SetNodeProps(id NodeID, props Props) error {
 			return fmt.Errorf("graphdb: node %d not found", id)
 		}
 
-		// Remove old index entries.
 		oldProps, err := decodeProps(existing)
 		if err != nil {
-			return err
-		}
-		if err := db.unindexNodeProps(tx, id, oldProps); err != nil {
 			return err
 		}
 
 		// Enforce unique constraints on the new properties.
 		labels := loadLabels(tx, id)
 		if len(labels) > 0 {
-			_ = db.unindexUniqueConstraints(tx, id, labels, oldProps)
 			if err := db.checkUniqueConstraintsInTx(tx, labels, props, id); err != nil {
 				return err
 			}
@@ -359,15 +398,7 @@ func (db *DB) SetNodeProps(id NodeID, props Props) error {
 		if err := b.Put(key, data); err != nil {
 			return err
 		}
-
-		// Add new index entries.
-		if err := db.indexNodeProps(tx, id, props); err != nil {
-			return err
-		}
-		if len(labels) > 0 {
-			_ = db.indexUniqueConstraints(tx, id, labels, props)
-		}
-		return nil
+		return db.updateNodePropsAndIndexes(tx, id, labels, oldProps, props)
 	})
 	if err != nil {
 		db.log.Error("failed to set node props", "id", id, "error", err)

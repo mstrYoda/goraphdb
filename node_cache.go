@@ -68,6 +68,24 @@ func (nc *nodeCache) shard(id NodeID) *cacheShard {
 	return &nc.shards[uint64(id)&nc.shardMask]
 }
 
+// peek retrieves the cached Node without copying it. Callers must treat the
+// returned Node (including Props/Labels) as immutable and must not expose it
+// to external callers; Get remains the safe deep-copy accessor.
+func (nc *nodeCache) peek(id NodeID) *Node {
+	if nc.budget <= 0 {
+		return nil
+	}
+	s := nc.shard(id)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	entry, ok := s.items[id]
+	if !ok {
+		return nil
+	}
+	s.moveToFront(entry)
+	return entry.node
+}
+
 // Get retrieves a node from the cache. Returns nil if not found or if
 // the cache is disabled (budget <= 0). The returned Node is a deep copy.
 func (nc *nodeCache) Get(id NodeID) *Node {
