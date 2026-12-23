@@ -8,7 +8,7 @@ const links = [
   { href: '/#developers', label: 'Developers' },
   { href: '/#architecture', label: 'Architecture' },
   { href: '/#console', label: 'Console' },
-  { href: '/#performance', label: 'Performance' },
+  { href: '/#benchmarks', label: 'Benchmarks' },
 ]
 
 export default function Nav() {

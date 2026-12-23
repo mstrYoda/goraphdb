@@ -1,5 +1,15 @@
 import type { ReactNode } from 'react'
-import { Braces, Package, Network, ListTree, ShieldCheck, Activity, Layers, Waves } from 'lucide-react'
+import {
+  Braces,
+  Package,
+  Network,
+  ListTree,
+  ShieldCheck,
+  Activity,
+  Layers,
+  Waves,
+  Timer,
+} from 'lucide-react'
 import Reveal from './Reveal'
 import { highlight } from './highlight'
 
@@ -32,10 +42,15 @@ function Card({
   )
 }
 
-const cypher = `EXPLAIN MATCH (n:Person) WHERE n.age > 25 RETURN n`
-const plan = `└── ProduceResults (n)
-    └── Filter (WHERE clause)
-        └── NodeByLabelScan (n:Person)`
+const cypher = `MATCH (p:Person)-[:FOLLOWS]->(f)
+WITH p, count(DISTINCT f.city) AS reach
+RETURN CASE WHEN reach >= 3
+  THEN "connector" ELSE "local" END AS tier, p.name
+ORDER BY p.name LIMIT 5`
+const plan = `└── TopK (LIMIT 5)
+    └── Aggregate (count DISTINCT)
+        └── Expand (FOLLOWS)
+            └── NodeByLabelScan (p:Person)`
 
 const embed = `db, _ := graphdb.Open("./my.db",
     graphdb.DefaultOptions())
@@ -49,6 +64,17 @@ a, _ := tx.AddNode(alice) // graphdb.Props
 b, _ := tx.AddNode(bob)
 tx.AddEdge(a, b, "follows", nil)
 tx.Commit() // all or nothing`
+
+const batch = `results, _ := db.CypherBatch(ctx, []string{
+    \`CREATE (a:Person {name: "Ada"}) RETURN a.name\`,
+    \`CREATE (b:Person {name: "Grace"}) RETURN b.name\`,
+})
+// standalone single-shard: one atomic tx, one fsync`
+
+const bulk = `db.StreamNodes(ctx, []string{"Person"}, 5000,
+    next, onBatch)
+db.StreamEdges(ctx, 5000, nextEdge, nil)
+db.CreateIndexes("name", "id") // sorted bulk build`
 
 function Spark() {
   const pts = [14, 18, 12, 22, 19, 28, 24, 31, 27, 36, 30, 42, 38, 47, 41, 52]
@@ -110,11 +136,10 @@ export default function Features() {
     <section id="features" className="relative py-28 sm:py-36">
       <div className="container-page">
         <Reveal className="max-w-2xl">
-          <p className="eyebrow">Features</p>
-          <h2 className="h2 mt-4">Everything a graph workload needs. Nothing it doesn't.</h2>
+          <h2 className="h2">Everything a graph workload needs. Nothing it doesn&apos;t.</h2>
           <p className="lede mt-5">
-            Production primitives such as replication, indexes, transactions and observability are built
-            into the engine, not bolted on as separate services.
+            Production primitives such as replication, ordered indexes, transactions and observability are
+            built into the engine, not bolted on as separate services.
           </p>
         </Reveal>
 
@@ -123,7 +148,7 @@ export default function Features() {
             className="md:col-span-2"
             icon={Braces}
             title="Cypher, natively"
-            body="MATCH, OPTIONAL MATCH, MERGE, SET, DELETE, variable-length paths and parameters, with an index-aware planner, cached plans and EXPLAIN / PROFILE."
+            body="MATCH, OPTIONAL MATCH, variable-length paths, UNION [ALL], CASE, count(DISTINCT …), chained WITH, relationship MERGE, SET / DELETE and parameters — with an index-aware planner, cached plans and EXPLAIN / PROFILE."
           >
             <div className="rounded-xl border border-white/[0.07] bg-ink-950/70 font-mono text-[12.5px] leading-[1.75] overflow-hidden">
               <div className="px-4 py-3 border-b border-white/[0.05] text-ink-200 overflow-x-auto whitespace-pre">{highlight(cypher, 'cypher')}</div>
@@ -145,7 +170,7 @@ export default function Features() {
           <Card
             icon={Network}
             title="Raft replication"
-            body="Every write is a Raft log entry, acknowledged once a majority has it. Lose any minority of nodes, including the leader, and keep every acknowledged write."
+            body="Every write is a Raft log entry, acknowledged once a majority has it. Leader, read-your-writes or stale read consistency; snapshots, membership and leader forwarding built in."
           >
             <RaftViz />
           </Card>
@@ -153,14 +178,14 @@ export default function Features() {
           <Card
             delay={80}
             icon={ListTree}
-            title="Indexes & constraints"
-            body="B+tree property indexes, composite indexes and unique constraints turn full scans into O(log n) lookups."
+            title="Ordered indexes & constraints"
+            body="Ordered/range, composite and unique indexes cover equality, range predicates and ORDER BY — rebuilt in one sorted pass with no random B-tree churn."
           >
             <div className="space-y-2">
               {[
+                ['range', '(age)', 'eq + range'],
                 ['unique', ':User(email)', 'O(1)'],
                 ['composite', '(city, age)', 'O(log n)'],
-                ['index', '(name)', 'O(log n)'],
               ].map(([k, p, t]) => (
                 <div key={p} className="flex items-center gap-3 h-9 px-3 rounded-lg border border-white/[0.06] bg-ink-950/60 font-mono text-[12px]">
                   <span className="w-1.5 h-1.5 rounded-full bg-emerald-400" />
@@ -176,10 +201,33 @@ export default function Features() {
             delay={160}
             icon={Layers}
             title="ACID transactions"
-            body="Begin, Commit and Rollback across many writes, with read-your-writes inside the transaction."
+            body="Begin, Commit and Rollback across many writes, with read-your-writes inside the transaction. Standalone Cypher batches commit atomically in one bbolt transaction."
           >
             <pre className="rounded-xl border border-white/[0.07] bg-ink-950/70 px-4 py-3 font-mono text-[11.5px] leading-[1.75] text-ink-200 overflow-x-auto">
               {highlight(tx, 'go')}
+            </pre>
+          </Card>
+
+          <Card
+            className="md:col-span-2"
+            delay={60}
+            icon={Timer}
+            title="Batched writes & explicit durability"
+            body="Send many statements in one request via CypherBatch or POST /api/cypher/batch. Pick strict per-commit fsync (default) or bounded background flush, with timer-free group commit and diff-only index maintenance on updates."
+          >
+            <pre className="rounded-xl border border-white/[0.07] bg-ink-950/70 px-4 py-3 font-mono text-[11.5px] leading-[1.75] overflow-x-auto">
+              {highlight(batch, 'go')}
+            </pre>
+          </Card>
+
+          <Card
+            delay={120}
+            icon={Waves}
+            title="Bulk import & streaming"
+            body="Stream nodes and edges in atomic batches, maintain indexes as you load and rebuild indexes from externally sorted runs. 110k nodes + 550k edges load in 3.46 s with 285 MB on disk."
+          >
+            <pre className="rounded-xl border border-white/[0.07] bg-ink-950/70 px-4 py-3 font-mono text-[11.5px] leading-[1.75] overflow-x-auto">
+              {highlight(bulk, 'go')}
             </pre>
           </Card>
 
@@ -232,10 +280,14 @@ export default function Features() {
 
         <Reveal className="mt-4 grid grid-cols-2 md:grid-cols-4 gap-4">
           {[
-            [Waves, 'Streaming results', 'NDJSON row streaming, O(1) memory'],
-            [ListTree, 'Cursor pagination', 'O(limit) scans, no offsets'],
-            [Package, 'Prepared statements', 'Bounded LRU plan cache'],
-            [Activity, 'Graph algorithms', 'BFS, DFS, Dijkstra, topo sort'],
+            [Waves, 'Streaming results', 'NDJSON rows + lazy RowIterator, O(1) memory'],
+            [Activity, 'Parallel analytics', 'GROUP BY, DISTINCT and top-K across label partitions'],
+            [ListTree, 'Ordered + range indexes', 'Equality, ranges and ORDER BY from one B-tree'],
+            [Package, 'Batch SDK & msgpack', 'QueryBatch, /api/cypher/batch and binary responses'],
+            [Braces, 'Prepared statements', 'Bounded 10K LRU plan cache'],
+            [Network, 'Cursor pagination', 'O(limit) scans, no offsets'],
+            [Layers, 'Graph algorithms', 'BFS, DFS, Dijkstra, topological sort'],
+            [ShieldCheck, 'CRC32-C integrity', 'Verified on read and with VerifyIntegrity()'],
           ].map(([Icon, t, d]) => {
             const I = Icon as typeof Braces
             return (

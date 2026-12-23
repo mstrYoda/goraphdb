@@ -55,8 +55,7 @@ export default function Architecture() {
       <div aria-hidden="true" className="absolute inset-0 grid-bg opacity-60 [mask-image:radial-gradient(60%_50%_at_50%_40%,black,transparent)]" />
       <div className="relative container-page">
         <Reveal className="max-w-2xl mx-auto text-center">
-          <p className="eyebrow">Architecture</p>
-          <h2 className="h2 mt-4">Acknowledged means durable.</h2>
+          <h2 className="h2">Acknowledged means durable.</h2>
           <p className="lede mt-5">
             Every write travels through a Raft log before it is acknowledged, so a committed write survives
             the loss of any minority of nodes, including the leader.

@@ -42,7 +42,7 @@ const cols = [
       ['Features', '/#features'],
       ['Architecture', '/#architecture'],
       ['Console', '/#console'],
-      ['Performance', '/#performance'],
+      ['Benchmarks', '/#benchmarks'],
     ],
   },
   {

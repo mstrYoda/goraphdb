@@ -4,7 +4,7 @@ export type Lang = 'go' | 'cypher' | 'bash'
 
 const KW: Record<Lang, RegExp> = {
   go: /^(package|import|func|return|if|else|err|nil|defer|for|range|var|const|type|struct|interface|map|go|true|false|:=)$/,
-  cypher: /^(MATCH|OPTIONAL|WHERE|RETURN|CREATE|MERGE|SET|DELETE|DETACH|ORDER|BY|DESC|ASC|LIMIT|SKIP|AND|OR|NOT|ON|AS|EXPLAIN|PROFILE|WITH|UNWIND|IN|IS|NULL)$/i,
+  cypher: /^(MATCH|OPTIONAL|WHERE|RETURN|CREATE|MERGE|SET|DELETE|DETACH|ORDER|BY|DESC|ASC|LIMIT|SKIP|AND|OR|NOT|ON|AS|EXPLAIN|PROFILE|WITH|UNWIND|IN|IS|NULL|UNION|ALL|CASE|WHEN|THEN|ELSE|END|DISTINCT|REMOVE|CALL)$/i,
   bash: /^(go|docker|curl|run|get|cd|export|npm|kubectl|make)$/,
 }
 

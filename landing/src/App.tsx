@@ -4,7 +4,7 @@ import Features from './components/Features'
 import Developers from './components/Developers'
 import Architecture from './components/Architecture'
 import Showcase from './components/Showcase'
-import Performance from './components/Performance'
+import Benchmarks from './components/Benchmarks'
 import Footer, { FinalCTA } from './components/Footer'
 
 export default function App() {
@@ -20,7 +20,7 @@ export default function App() {
         <Developers />
         <Architecture />
         <Showcase />
-        <Performance />
+        <Benchmarks />
         <FinalCTA />
       </main>
       <Footer />

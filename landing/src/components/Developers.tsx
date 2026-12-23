@@ -87,8 +87,7 @@ export default function Developers() {
       <div aria-hidden="true" className="absolute inset-x-0 top-0 h-px bg-gradient-to-r from-transparent via-brand-400/40 to-transparent" />
       <div className="container-page grid lg:grid-cols-[minmax(0,5fr)_minmax(0,7fr)] gap-14 items-start">
         <Reveal>
-          <p className="eyebrow">For developers</p>
-          <h2 className="h2 mt-4">From <span className="text-gradient">go get</span> to a cluster, without a rewrite.</h2>
+          <h2 className="h2">From <span className="text-gradient">go get</span> to a cluster, without a rewrite.</h2>
           <p className="lede mt-5">
             Start in-process for tests and prototypes. Flip on the HTTP server when other services need
             the graph. Add nodes when you need high availability. Your queries stay the same.

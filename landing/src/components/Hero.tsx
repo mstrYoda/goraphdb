@@ -23,11 +23,11 @@ export default function Hero() {
 
       <div className="relative container-page text-center">
         <a
-          href="#architecture"
+          href="#benchmarks"
           className="group inline-flex items-center gap-2 h-8 pl-1 pr-3 rounded-full border border-white/10 bg-white/[0.03] text-[13px] text-ink-300 hover:border-white/20 transition-colors"
         >
           <span className="h-6 px-2 inline-flex items-center rounded-full bg-brand-400/15 text-brand-300 font-medium text-[12px]">New</span>
-          Raft-replicated writes are now the default
+          Benchmarked against Neo4j &amp; Apache AGE
           <ArrowRight className="w-3.5 h-3.5 text-ink-500 group-hover:translate-x-0.5 group-hover:text-ink-200 transition" />
         </a>
 
@@ -37,8 +37,9 @@ export default function Hero() {
         </h1>
 
         <p className="mx-auto mt-6 max-w-2xl text-[17px] sm:text-[19px] leading-relaxed text-ink-400">
-          Embed it with one import, or run it as a fault-tolerant cluster. Cypher, ACID transactions,
-          secondary indexes and a built-in console, all in a single binary with no JVM.
+          Embed it with one import, or run it as a fault-tolerant Raft cluster. Rich Cypher, ACID
+          transactions, ordered indexes, batched writes, streaming imports and a built-in console — all
+          in a single binary with no JVM.
         </p>
 
         <div id="get-started" className="mt-9 flex flex-col sm:flex-row items-center justify-center gap-3 max-w-full">

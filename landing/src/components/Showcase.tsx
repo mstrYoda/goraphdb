@@ -17,8 +17,7 @@ export default function Showcase() {
     <section id="console" className="relative py-28 sm:py-36 border-t border-white/[0.06] overflow-hidden">
       <div className="container-page">
         <Reveal className="max-w-2xl">
-          <p className="eyebrow">Built-in console</p>
-          <h2 className="h2 mt-4">See your graph. Operate your cluster.</h2>
+          <h2 className="h2">See your graph. Operate your cluster.</h2>
           <p className="lede mt-5">
             Every server ships a web console on the same port as the API. No separate install, no extra
             credentials to manage.
