@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"strconv"
 	"sync"
+	"unicode/utf16"
 	"unicode/utf8"
 
 	graphdb "github.com/mstrYoda/goraphdb"
@@ -40,6 +41,194 @@ func decodeJSONRequestBody(r *http.Request, v any) error {
 		requestBufferPool.Put(buf)
 	}
 	return err
+}
+
+// decodeCypherQueryRequest decodes the common {"query":"..."} request shape
+// without invoking encoding/json reflection. Anything more complex (extra
+// fields, duplicate keys, unusual escapes) falls back to json.Unmarshal so
+// validation semantics stay identical.
+func decodeCypherQueryRequest(r *http.Request) (string, error) {
+	buf := requestBufferPool.Get().(*bytes.Buffer)
+	buf.Reset()
+	_, err := io.Copy(buf, r.Body)
+	if err != nil {
+		requestBufferPool.Put(buf)
+		return "", err
+	}
+	data := buf.Bytes()
+	query, ok := parseSimpleCypherQueryJSON(data)
+	if !ok {
+		var req struct {
+			Query string `json:"query"`
+		}
+		err = json.Unmarshal(data, &req)
+		if err == nil {
+			query = req.Query
+		}
+	}
+	if buf.Cap() <= 1<<20 {
+		buf.Reset()
+		requestBufferPool.Put(buf)
+	}
+	return query, err
+}
+
+func skipJSONSpace(data []byte, i int) int {
+	for i < len(data) {
+		switch data[i] {
+		case ' ', '\t', '\n', '\r':
+			i++
+		default:
+			return i
+		}
+	}
+	return i
+}
+
+// parseSimpleCypherQueryJSON parses exactly {"query":"..."} (with optional
+// JSON whitespace and standard JSON escapes).
+var queryKeyBytes = []byte(`"query"`)
+
+func parseSimpleCypherQueryJSON(data []byte) (string, bool) {
+	i := skipJSONSpace(data, 0)
+	if i >= len(data) || data[i] != '{' {
+		return "", false
+	}
+	i = skipJSONSpace(data, i+1)
+	if !bytes.HasPrefix(data[i:], queryKeyBytes) {
+		return "", false
+	}
+	i = skipJSONSpace(data, i+len(queryKeyBytes))
+	if i >= len(data) || data[i] != ':' {
+		return "", false
+	}
+	i = skipJSONSpace(data, i+1)
+	query, next, ok := parseJSONString(data, i)
+	if !ok {
+		return "", false
+	}
+	i = skipJSONSpace(data, next)
+	if i >= len(data) || data[i] != '}' {
+		return "", false
+	}
+	i = skipJSONSpace(data, i+1)
+	if i != len(data) {
+		return "", false
+	}
+	return query, true
+}
+
+func parseJSONString(data []byte, start int) (string, int, bool) {
+	if start >= len(data) || data[start] != '"' {
+		return "", start, false
+	}
+	i := start + 1
+	for i < len(data) {
+		c := data[i]
+		if c == '"' {
+			return string(data[start+1 : i]), i + 1, true
+		}
+		if c == '\\' {
+			break
+		}
+		if c < 0x20 {
+			return "", start, false
+		}
+		i++
+	}
+	if i >= len(data) {
+		return "", start, false
+	}
+
+	var stackBuf [256]byte
+	buf := stackBuf[:0]
+	buf = append(buf, data[start+1:i]...)
+	for i < len(data) {
+		c := data[i]
+		if c == '"' {
+			return string(buf), i + 1, true
+		}
+		if c < 0x20 {
+			return "", start, false
+		}
+		if c != '\\' {
+			buf = append(buf, c)
+			i++
+			continue
+		}
+		i++
+		if i >= len(data) {
+			return "", start, false
+		}
+		switch data[i] {
+		case '"', '\\', '/':
+			buf = append(buf, data[i])
+			i++
+		case 'b':
+			buf = append(buf, '\b')
+			i++
+		case 'f':
+			buf = append(buf, '\f')
+			i++
+		case 'n':
+			buf = append(buf, '\n')
+			i++
+		case 'r':
+			buf = append(buf, '\r')
+			i++
+		case 't':
+			buf = append(buf, '\t')
+			i++
+		case 'u':
+			r, ok := parseHex4(data, i+1)
+			if !ok {
+				return "", start, false
+			}
+			i += 5
+			if utf16.IsSurrogate(r) {
+				if i+6 > len(data) || data[i] != '\\' || data[i+1] != 'u' {
+					return "", start, false
+				}
+				r2, ok := parseHex4(data, i+2)
+				if !ok {
+					return "", start, false
+				}
+				dec := utf16.DecodeRune(r, r2)
+				if dec == utf8.RuneError {
+					return "", start, false
+				}
+				r = dec
+				i += 6
+			}
+			buf = utf8.AppendRune(buf, r)
+		default:
+			return "", start, false
+		}
+	}
+	return "", start, false
+}
+
+func parseHex4(data []byte, pos int) (rune, bool) {
+	if pos+4 > len(data) {
+		return 0, false
+	}
+	var r rune
+	for i := 0; i < 4; i++ {
+		c := data[pos+i]
+		var v rune
+		switch {
+		case '0' <= c && c <= '9':
+			v = rune(c - '0')
+		case 'a' <= c && c <= 'f':
+			v = rune(c-'a') + 10
+		case 'A' <= c && c <= 'F':
+			v = rune(c-'A') + 10
+		default:
+			return 0, false
+		}
+		r = r<<4 | v
+	}
+	return r, true
 }
 
 const hexDigits = "0123456789abcdef"
@@ -260,9 +449,12 @@ func encodeCypherBatchResponseJSON(dst []byte, results []*graphdb.CypherResult, 
 	return dst, nil
 }
 
+var jsonContentTypeHeader = []string{"application/json"}
+
 func writeCypherJSONResponse(w http.ResponseWriter, buf *[]byte, data []byte) {
-	w.Header().Set("Content-Type", "application/json")
-	w.Header().Set("Content-Length", strconv.Itoa(len(data)))
+	h := w.Header()
+	h["Content-Type"] = jsonContentTypeHeader
+	h["Content-Length"] = []string{strconv.Itoa(len(data))}
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write(data)
 	if cap(*buf) <= 1<<20 {

@@ -79,7 +79,7 @@ func main() {
 	storageSync := flag.String("storage-sync", "strict", `standalone durability profile: "strict"/"sync" (fsync every commit) or "bounded"/"nosync" (background flush every 200ms; may lose recent writes, rebuild after crash with -raft-rebuild)`)
 	readConsistency := flag.String("read-consistency", "leader", `Raft mode default read consistency: "leader" (linearizable; followers proxy reads to the leader), "read-your-writes" (any node, waits for the client's X-Graphdb-Min-Index) or "stale" (any node, no wait). Overridable per request with the X-Graphdb-Read-Consistency header`)
 	writeDurability := flag.String("write-durability", "majority", `Raft mode default write acknowledgement: "majority" or "async" (overridable per request with the X-Graphdb-Write-Durability header)`)
-	gcPercent := flag.Int("gc-percent", 400, "Go GC target percentage (higher trades memory for fewer GC pauses/tail latency; 0 keeps runtime default or GOGC env)")
+	gcPercent := flag.Int("gc-percent", 800, "Go GC target percentage (higher trades memory for fewer GC pauses/tail latency; 0 keeps runtime default or GOGC env)")
 
 	flag.Parse()
 

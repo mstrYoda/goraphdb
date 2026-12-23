@@ -25,6 +25,12 @@ type nodeStreamProjector struct {
 	fastDistinct    bool
 	fastDistinctIdx int
 	fastSeen        map[fastGroupKey]bool
+	// simple streams a plain (non-aggregate, non-distinct, non-ordered)
+	// single-node RETURN directly into result rows, allowing the scanner to
+	// reuse one Node/Props map across candidates.
+	simple         bool
+	simpleRows     []map[string]any
+	simpleBindings map[string]any
 }
 
 func (db *DB) newNodeStreamProjector(q *CypherQuery, varName string) (*nodeStreamProjector, bool) {
@@ -93,10 +99,56 @@ func (db *DB) newNodeStreamProjector(q *CypherQuery, varName string) (*nodeStrea
 		}
 		return p, true
 	}
+	if q.With == nil && !q.Return.Distinct && !itemsHaveAggregate(q.Return.Items) &&
+		!orderItemsHaveAggregate(q.OrderBy) && len(q.OrderBy) == 0 && !q.hasRowPipeline() {
+		cols := make([]string, len(q.Return.Items))
+		for i := range q.Return.Items {
+			cols[i] = returnItemName(q.Return.Items[i])
+		}
+		capHint := 16
+		if q.Limit > 0 {
+			if n := q.Limit + q.Skip; n > 0 && n <= 1024 {
+				capHint = n
+			}
+		}
+		return &nodeStreamProjector{
+			db:         db,
+			q:          q,
+			varName:    varName,
+			cols:       cols,
+			simple:     true,
+			simpleRows: make([]map[string]any, 0, capHint),
+		}, true
+	}
 	return nil, false
 }
 
 func (p *nodeStreamProjector) add(n *Node) error {
+	if p.simple {
+		row := make(map[string]any, len(p.cols))
+		for i := range p.q.Return.Items {
+			item := &p.q.Return.Items[i]
+			if val, ok, err := evalNodeExprFast(&item.Expr, p.varName, n); ok {
+				if err != nil {
+					return err
+				}
+				row[p.cols[i]] = val
+				continue
+			}
+			if p.simpleBindings == nil {
+				p.simpleBindings = make(map[string]any, 1)
+			}
+			p.simpleBindings[p.varName] = n
+			val, err := evalExpr(&item.Expr, p.simpleBindings)
+			if err != nil {
+				return err
+			}
+			row[p.cols[i]] = val
+		}
+		p.simpleRows = append(p.simpleRows, row)
+		p.count++
+		return nil
+	}
 	p.row[p.varName] = n
 	if !p.distinct {
 		if err := p.builder.addRow(p.row); err != nil {
@@ -161,6 +213,9 @@ func (p *nodeStreamProjector) add(n *Node) error {
 // canReuseNode reports whether add(n) consumes n synchronously without
 // retaining the Node pointer (so the scanner may reuse one Node/map).
 func (p *nodeStreamProjector) canReuseNode() bool {
+	if p.simple {
+		return !varNeedsWholeNode(p.q, p.varName)
+	}
 	if p.distinct {
 		return p.fastDistinct && len(p.q.Return.Items) == 1 &&
 			p.q.Return.Items[0].Expr.Kind == ExprPropAccess && !p.needBindings
@@ -175,6 +230,9 @@ func (p *nodeStreamProjector) canReuseNode() bool {
 func (p *nodeStreamProjector) merge(other *nodeStreamProjector) error {
 	if other == nil {
 		return nil
+	}
+	if p.simple || other.simple {
+		return errContextDone
 	}
 	if p.distinct {
 		if !p.fastDistinct || !other.fastDistinct {
@@ -213,6 +271,20 @@ func (p *nodeStreamProjector) merge(other *nodeStreamProjector) error {
 }
 
 func (p *nodeStreamProjector) finish() (*CypherResult, error) {
+	if p.simple {
+		rows := p.simpleRows
+		if p.q.Skip > 0 {
+			if p.q.Skip >= len(rows) {
+				rows = nil
+			} else {
+				rows = rows[p.q.Skip:]
+			}
+		}
+		if p.q.Limit > 0 && len(rows) > p.q.Limit {
+			rows = rows[:p.q.Limit]
+		}
+		return &CypherResult{Columns: p.cols, Rows: rows}, nil
+	}
 	if p.distinct {
 		rows, err := finalizeProjectedRows(p.projRows, p.cols, false, nil, p.q.OrderBy, p.q.Skip, p.q.Limit)
 		if err != nil {

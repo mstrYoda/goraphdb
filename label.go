@@ -395,6 +395,130 @@ func (db *DB) forEachByLabelProjectedReuse(ctx context.Context, label string, ne
 	return db.forEachByLabelProjectedMode(ctx, label, needProps, needLabels, projectProps, true, fn)
 }
 
+// forEachByLabelFilteredReuse streams label members through a reusable Node
+// while decoding filter and projection properties separately. A node failing
+// filterFn never pays to decode properties that only matchFn can observe.
+// The callback Node pointers are reused and must not be retained.
+func (db *DB) forEachByLabelFilteredReuse(ctx context.Context, label string, filterProps, matchProps map[string]bool, filterFn func(*Node) (bool, error), matchFn func(*Node) error) error {
+	if db.isClosed() {
+		return fmt.Errorf("graphdb: database is closed")
+	}
+	prefix := encodeLabelIndexPrefix(label)
+	db.labelScans.Add(1)
+	sameProps := samePropSet(filterProps, matchProps)
+
+	for _, s := range db.shards {
+		err := s.view(func(tx *bolt.Tx) error {
+			idxBucket := tx.Bucket(bucketIdxNodeLabel)
+			nodeBucket := tx.Bucket(bucketNodes)
+			if idxBucket == nil || nodeBucket == nil {
+				return nil
+			}
+			nodeLookup := newOrderedNodeLookup(nodeBucket)
+			var visited uint64
+			defer func() {
+				if visited > 0 {
+					db.labelNodesVisited.Add(visited)
+				}
+			}()
+			var filterReuse, matchReuse Props
+			var node Node
+
+			c := idxBucket.Cursor()
+			for k, _ := c.Seek(prefix); k != nil && hasPrefix(k, prefix); k, _ = c.Next() {
+				if ctx != nil && visited&0x3ff == 0 {
+					if err := ctx.Err(); err != nil {
+						return errContextDone
+					}
+				}
+				nodeIDBytes := k[len(prefix):]
+				if len(nodeIDBytes) < 8 {
+					continue
+				}
+				nodeID := decodeNodeID(nodeIDBytes)
+				data := nodeLookup.get(nodeID)
+				if data == nil {
+					continue
+				}
+
+				if sameProps {
+					node = Node{ID: nodeID}
+					if len(filterProps) > 0 {
+						props, err := decodePropsSelectiveInto(data, filterProps, filterReuse)
+						if err != nil {
+							continue
+						}
+						filterReuse = props
+						node.Props = props
+					}
+					visited++
+					ok, err := filterFn(&node)
+					if err != nil {
+						return err
+					}
+					if !ok {
+						continue
+					}
+					if err := matchFn(&node); err != nil {
+						return err
+					}
+					continue
+				}
+
+				node = Node{ID: nodeID}
+				if len(filterProps) > 0 {
+					props, err := decodePropsSelectiveInto(data, filterProps, filterReuse)
+					if err != nil {
+						continue
+					}
+					filterReuse = props
+					node.Props = props
+				}
+				visited++
+				ok, err := filterFn(&node)
+				if err != nil {
+					return err
+				}
+				if !ok {
+					continue
+				}
+				node = Node{ID: nodeID}
+				if len(matchProps) > 0 {
+					props, err := decodePropsSelectiveInto(data, matchProps, matchReuse)
+					if err != nil {
+						continue
+					}
+					matchReuse = props
+					node.Props = props
+				}
+				if err := matchFn(&node); err != nil {
+					return err
+				}
+			}
+			return nil
+		})
+		if err != nil {
+			if errors.Is(err, errContextDone) && ctx != nil {
+				return ctx.Err()
+			}
+			return err
+		}
+	}
+	return nil
+}
+
+func samePropSet(a, b map[string]bool) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for k := range a {
+		if !b[k] {
+			return false
+		}
+	}
+	return true
+}
+
 func (db *DB) forEachByLabelProjectedMode(ctx context.Context, label string, needProps, needLabels bool, projectProps map[string]bool, reuse bool, fn func(*Node) error) error {
 	if db.isClosed() {
 		return fmt.Errorf("graphdb: database is closed")
@@ -408,9 +532,8 @@ func (db *DB) forEachByLabelProjectedMode(ctx context.Context, label string, nee
 		err := s.view(func(tx *bolt.Tx) error {
 			idxBucket := tx.Bucket(bucketIdxNodeLabel)
 			nodeBucket := tx.Bucket(bucketNodes)
-			labelBucket := tx.Bucket(bucketNodeLabels)
 			nodeLookup := newOrderedNodeLookup(nodeBucket)
-			labelLookup := newOrderedNodeLookup(labelBucket)
+			var labelLookup *orderedNodeLookup
 			var visited uint64
 			defer func() {
 				if visited > 0 {
@@ -462,6 +585,9 @@ func (db *DB) forEachByLabelProjectedMode(ctx context.Context, label string, nee
 						n.Props = props
 					}
 					if needLabels {
+						if labelLookup == nil {
+							labelLookup = newOrderedNodeLookup(tx.Bucket(bucketNodeLabels))
+						}
 						if ldata := labelLookup.get(nodeID); ldata != nil {
 							_ = msgpack.Unmarshal(ldata, &n.Labels)
 						}

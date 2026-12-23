@@ -2,6 +2,7 @@ package graphdb
 
 import (
 	"context"
+	"fmt"
 	"runtime"
 	"testing"
 )
@@ -150,5 +151,98 @@ func TestPointQueryAllocationBudget(t *testing.T) {
 	t.Logf("point query allocation = %d bytes/query", perQuery)
 	if perQuery > 900 {
 		t.Fatalf("point query allocates %d bytes/query, want <= 900", perQuery)
+	}
+}
+
+func TestTraversalQueryAllocationBudget(t *testing.T) {
+	if raceEnabled {
+		t.Skip("allocation threshold not meaningful under -race")
+	}
+	db := testDB(t)
+
+	const personCount = 156
+	ids := make([]NodeID, personCount)
+	for i := 0; i < personCount; i++ {
+		id, err := db.AddNodeWithLabels([]string{"Person"}, Props{
+			"name": fmt.Sprintf("Person_%d", i),
+			"age":  int64(20 + i%40),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		ids[i] = id
+	}
+	movieID, err := db.AddNodeWithLabels([]string{"Movie"}, Props{"title": "Movie_0"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	addEdge := func(from, to NodeID, label string) {
+		t.Helper()
+		if _, err := db.AddEdge(from, to, label, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for i := 1; i <= 5; i++ {
+		addEdge(ids[0], ids[i], "FOLLOWS")
+	}
+	for i := 1; i <= 5; i++ {
+		for j := 0; j < 5; j++ {
+			addEdge(ids[i], ids[6+i*5-5+j], "FOLLOWS")
+		}
+	}
+	for i := 6; i <= 30; i++ {
+		for j := 0; j < 5; j++ {
+			addEdge(ids[i], ids[31+(i-6)*5+j], "FOLLOWS")
+		}
+	}
+	addEdge(ids[0], movieID, "ACTED_IN")
+	if err := db.CreateUniqueConstraint("Person", "name"); err != nil {
+		t.Fatal(err)
+	}
+
+	cases := []struct {
+		name       string
+		query      string
+		wantRows   int
+		maxBytes   uint64
+		maxObjects uint64
+	}{
+		{"one_hop", `MATCH (p:Person {name: "Person_0"})-[:FOLLOWS]->(f) RETURN f.name LIMIT 20`, 5, 3500, 100},
+		{"two_hop", `MATCH (p:Person {name: "Person_0"})-[:FOLLOWS*2..2]->(x) RETURN x.name LIMIT 50`, 25, 18000, 300},
+		{"three_hop", `MATCH (a:Person {name: "Person_0"})-[:FOLLOWS*3..3]->(x) RETURN x.name LIMIT 50`, 50, 35000, 700},
+		{"var_len_1_2", `MATCH (p:Person {name: "Person_0"})-[:FOLLOWS*1..2]->(x) RETURN x.name LIMIT 50`, 30, 18000, 300},
+		{"neighborhood", `MATCH (p:Person {name: "Person_0"})-[r]->(n) RETURN type(r), n.name LIMIT 50`, 6, 5000, 120},
+		{"optional_match", `MATCH (p:Person {name: "Person_0"}) OPTIONAL MATCH (p)-[:ACTED_IN]->(m:Movie) RETURN m.title`, 1, 4000, 120},
+		{"label_scan", `MATCH (p:Person) RETURN p.name LIMIT 20`, 20, 9500, 110},
+		{"filter_scan", `MATCH (p:Person) WHERE p.age > 50 RETURN p.name LIMIT 20`, 20, 11000, 130},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			for i := 0; i < 10; i++ {
+				res, err := db.Cypher(context.Background(), tc.query)
+				if err != nil || len(res.Rows) != tc.wantRows {
+					t.Fatalf("warmup: %d rows, err=%v, want %d", len(res.Rows), err, tc.wantRows)
+				}
+			}
+			runtime.GC()
+			var before, after runtime.MemStats
+			runtime.ReadMemStats(&before)
+			const iterations = 200
+			for i := 0; i < iterations; i++ {
+				res, err := db.Cypher(context.Background(), tc.query)
+				if err != nil || len(res.Rows) != tc.wantRows {
+					t.Fatalf("run: %d rows, err=%v, want %d", len(res.Rows), err, tc.wantRows)
+				}
+			}
+			runtime.ReadMemStats(&after)
+			bytesPer := (after.TotalAlloc - before.TotalAlloc) / iterations
+			objectsPer := (after.Mallocs - before.Mallocs) / iterations
+			t.Logf("%s allocation = %d bytes / %d objects per query", tc.name, bytesPer, objectsPer)
+			if bytesPer > tc.maxBytes || objectsPer > tc.maxObjects {
+				t.Fatalf("%s allocates %d bytes / %d objects per query, want <= %d bytes / %d objects",
+					tc.name, bytesPer, objectsPer, tc.maxBytes, tc.maxObjects)
+			}
+		})
 	}
 }

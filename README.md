@@ -811,7 +811,7 @@ go run ./cmd/graphdb-ui/ -db ./data4 -addr 127.0.0.1:7477 -node-id node4 -raft-a
 | `-replication` | `raft`, `wal` | `raft` | Replication mode. `raft` requires `-shards 1` (convert sharded data with `-migrate-to-raft`). |
 | `-write-durability` | `majority`, `async` | `majority` | When writes are acknowledged. `async` returns once the leader accepted the write (may be lost on leader failure; state-machine rejections such as unique violations are only logged). Per request: header `X-Graphdb-Write-Durability`. |
 | `-read-consistency` | `leader`, `read-your-writes`, `stale` | `leader` | Default read mode (below). Per request: header `X-Graphdb-Read-Consistency`. |
-| `-gc-percent` | integer (`0` = runtime default/GOGC) | `400` | Go GC target percentage. Higher values trade a modest amount of heap for fewer collections, improving read throughput and tail latency on memory-rich hosts; ignored if `GOGC` is set. |
+| `-gc-percent` | integer (`0` = runtime default/GOGC) | `800` | Go GC target percentage. Higher values trade a modest amount of heap for fewer collections, improving read throughput and tail latency on memory-rich hosts; ignored if `GOGC` is set. |
 | `-storage-sync` | `strict`/`sync`, `bounded`/`nosync` | `strict` | Standalone durability profile. `strict` fsyncs every commit; `bounded` uses background flush every 200ms (faster; at most 200ms of writes may be lost, and after a crash the node restores from its latest snapshot/log or use `-raft-rebuild`). |
 | `-join` | member HTTP URLs | — | Join a running cluster (start empty, no `-bootstrap`). The node receives a snapshot and then the log. |
 | `-http-advertise` | URL | from `-addr` | HTTP address other nodes use for this node (needed with `-join` when `-addr` is `:port`). |

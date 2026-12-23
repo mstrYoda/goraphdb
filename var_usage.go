@@ -238,15 +238,18 @@ func projectedPropsFor(usage cypherVarUsage, constraints map[string]any) map[str
 	if usage.allProps {
 		return nil
 	}
+	if len(constraints) == 0 {
+		if len(usage.props) == 0 {
+			return nil
+		}
+		return usage.props
+	}
 	need := make(map[string]bool, len(usage.props)+len(constraints))
 	for k := range usage.props {
 		need[k] = true
 	}
 	for k := range constraints {
 		need[k] = true
-	}
-	if len(need) == 0 {
-		return nil
 	}
 	return need
 }

@@ -304,6 +304,7 @@ func (db *DB) walkPatternFromBinding(ctx context.Context, b map[string]any, pat 
 	if len(db.shards) == 1 {
 		var stop bool
 		err := db.shards[0].view(func(tx *bolt.Tx) error {
+			reader := newTxReader(tx)
 			for _, start := range startCandidates {
 				if err := ctx.Err(); err != nil {
 					return err
@@ -313,7 +314,7 @@ func (db *DB) walkPatternFromBinding(ctx context.Context, b map[string]any, pat 
 					nb[first.Variable] = start
 				}
 				var err error
-				stop, err = db.walkChainAtTx(ctx, tx, nb, pat, 0, start, nil, visit)
+				stop, err = db.walkChainAtTx(ctx, reader, nb, pat, 0, start, nil, visit)
 				if err != nil || stop {
 					return err
 				}
@@ -346,7 +347,7 @@ func (db *DB) walkPatternFromBinding(ctx context.Context, b map[string]any, pat 
 // reads share one read transaction instead of opening a snapshot per hop.
 func (db *DB) walkChainAtTx(
 	ctx context.Context,
-	tx *bolt.Tx,
+	reader *txReader,
 	b map[string]any,
 	pat Pattern,
 	idx int,
@@ -363,7 +364,69 @@ func (db *DB) walkChainAtTx(
 
 	rel := pat.Rels[idx]
 	nextNP := pat.Nodes[idx+1]
-	edges := db.getEdgesForNodeTx(tx, current.ID, rel.Dir)
+	handleTarget := func(edgeID EdgeID, targetID NodeID, e *Edge, nextReader *txReader) (bool, error) {
+		if nextNP.Variable != "" {
+			if existingVal, exists := b[nextNP.Variable]; exists {
+				existingNode, ok := existingVal.(*Node)
+				if !ok || existingNode == nil || existingNode.ID != targetID {
+					return false, nil
+				}
+				if !matchLabels(existingNode.Labels, nextNP.Labels) || !matchProps(existingNode.Props, nextNP.Props) {
+					return false, nil
+				}
+				nb := copyBindings(b)
+				if !bindRelVariable(nb, rel.Variable, e) {
+					return false, nil
+				}
+				newUsed := appendEdgeID(usedEdges, edgeID)
+				return db.walkChainAtTx(ctx, nextReader, nb, pat, idx+1, existingNode, newUsed, visit)
+			}
+		}
+		targetNode, err := reader.node(targetID, true, true, nil)
+		if err != nil {
+			return false, nil
+		}
+		if !matchLabels(targetNode.Labels, nextNP.Labels) || !matchProps(targetNode.Props, nextNP.Props) {
+			return false, nil
+		}
+		nb := copyBindings(b)
+		if !bindRelVariable(nb, rel.Variable, e) {
+			return false, nil
+		}
+		if nextNP.Variable != "" {
+			nb[nextNP.Variable] = targetNode
+		}
+		newUsed := appendEdgeID(usedEdges, edgeID)
+		return db.walkChainAtTx(ctx, nextReader, nb, pat, idx+1, targetNode, newUsed, visit)
+	}
+
+	// Without an edge variable or relationship property filter, adjacency
+	// values already carry everything the chain needs. Iterating them directly
+	// avoids decoding an Edge per hop.
+	if rel.Variable == "" && len(rel.Props) == 0 {
+		nextReader := reader
+		if idx+1 < len(pat.Rels) {
+			// The parent adjacency cursor is still iterating during recursion;
+			// use a separate reader so nested hops do not clobber it.
+			nextReader = newTxReader(reader.tx)
+		}
+		var stop bool
+		var walkErr error
+		reader.forEachAdj(current.ID, rel.Dir, func(edgeID EdgeID, from, to NodeID, label []byte) bool {
+			if rel.Label != "" && !labelBytesEqualFold(label, rel.Label) {
+				return true
+			}
+			if edgeAlreadyUsed(usedEdges, edgeID) {
+				return true
+			}
+			targetID := adjTargetID(from, to, current.ID, rel.Dir)
+			stop, walkErr = handleTarget(edgeID, targetID, nil, nextReader)
+			return walkErr == nil && !stop
+		})
+		return stop, walkErr
+	}
+
+	edges := reader.edgesForNode(current.ID, rel.Dir)
 	for _, e := range edges {
 		if rel.Label != "" && !strings.EqualFold(e.Label, rel.Label) {
 			continue
@@ -375,43 +438,7 @@ func (db *DB) walkChainAtTx(
 			continue
 		}
 		targetID := chainTargetID(e, current.ID, rel.Dir)
-		if nextNP.Variable != "" {
-			if existingVal, exists := b[nextNP.Variable]; exists {
-				existingNode, ok := existingVal.(*Node)
-				if !ok || existingNode == nil || existingNode.ID != targetID {
-					continue
-				}
-				if !matchLabels(existingNode.Labels, nextNP.Labels) || !matchProps(existingNode.Props, nextNP.Props) {
-					continue
-				}
-				nb := copyBindings(b)
-				if !bindRelVariable(nb, rel.Variable, e) {
-					continue
-				}
-				newUsed := appendEdgeID(usedEdges, e.ID)
-				stop, err := db.walkChainAtTx(ctx, tx, nb, pat, idx+1, existingNode, newUsed, visit)
-				if err != nil || stop {
-					return stop, err
-				}
-				continue
-			}
-		}
-		targetNode, err := getNodeInTx(tx, targetID)
-		if err != nil {
-			continue
-		}
-		if !matchLabels(targetNode.Labels, nextNP.Labels) || !matchProps(targetNode.Props, nextNP.Props) {
-			continue
-		}
-		nb := copyBindings(b)
-		if !bindRelVariable(nb, rel.Variable, e) {
-			continue
-		}
-		if nextNP.Variable != "" {
-			nb[nextNP.Variable] = targetNode
-		}
-		newUsed := appendEdgeID(usedEdges, e.ID)
-		stop, err := db.walkChainAtTx(ctx, tx, nb, pat, idx+1, targetNode, newUsed, visit)
+		stop, err := handleTarget(e.ID, targetID, e, reader)
 		if err != nil || stop {
 			return stop, err
 		}
@@ -516,22 +543,26 @@ func bindRelVariable(nb map[string]any, varName string, e *Edge) bool {
 }
 
 func chainTargetID(e *Edge, current NodeID, dir Direction) NodeID {
+	return adjTargetID(e.From, e.To, current, dir)
+}
+
+func adjTargetID(from, to, current NodeID, dir Direction) NodeID {
 	switch dir {
 	case Incoming:
-		return e.From
+		return from
 	case Both:
-		if e.From == current && e.To != current {
-			return e.To
+		if from == current && to != current {
+			return to
 		}
-		if e.To == current && e.From != current {
-			return e.From
+		if to == current && from != current {
+			return from
 		}
-		if e.From == current {
-			return e.To
+		if from == current {
+			return to
 		}
-		return e.From
+		return from
 	default: // Outgoing
-		return e.To
+		return to
 	}
 }
 

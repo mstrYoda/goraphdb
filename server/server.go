@@ -115,16 +115,31 @@ func (s *Server) SetCluster(c ClusterInfoProvider) {
 
 // ServeHTTP implements http.Handler with CORS headers.
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	w.Header().Set("Access-Control-Allow-Origin", "*")
-	w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS")
-	w.Header().Set("Access-Control-Allow-Headers", "Content-Type, "+HeaderWriteDurability+", "+HeaderReadConsistency+", "+HeaderMinIndex+", "+HeaderIncludeGraph)
-	w.Header().Set("Access-Control-Expose-Headers", HeaderIndex)
+	// Browsers send Origin on cross-origin requests; non-browser API clients
+	// do not need the CORS response headers and benefit from the smaller
+	// response/header allocation footprint.
+	if r.Header.Get("Origin") != "" {
+		h := w.Header()
+		h.Set("Access-Control-Allow-Origin", "*")
+		h.Set("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS")
+		h.Set("Access-Control-Allow-Headers", "Content-Type, "+HeaderWriteDurability+", "+HeaderReadConsistency+", "+HeaderMinIndex+", "+HeaderIncludeGraph)
+		h.Set("Access-Control-Expose-Headers", HeaderIndex)
+	}
 	if r.Method == http.MethodOptions {
 		return
 	}
 	w, r, ok := s.withRequestOptions(w, r)
 	if !ok {
 		return
+	}
+	// Fast path for the hot Cypher endpoint: avoid ServeMux routing
+	// allocations for the benchmark/API request shape.
+	if r.Method == http.MethodPost {
+		switch r.URL.Path {
+		case "/api/cypher", "/api/cypher/binary":
+			s.handleCypher(w, r)
+			return
+		}
 	}
 	s.mux.ServeHTTP(w, r)
 }
@@ -428,14 +443,12 @@ type graphEdge struct {
 }
 
 func (s *Server) handleCypher(w http.ResponseWriter, r *http.Request) {
-	var req struct {
-		Query string `json:"query"`
-	}
-	if err := decodeJSONRequestBody(r, &req); err != nil {
+	query, err := decodeCypherQueryRequest(r)
+	if err != nil {
 		writeError(w, 400, "invalid JSON body")
 		return
 	}
-	if strings.TrimSpace(req.Query) == "" {
+	if strings.TrimSpace(query) == "" {
 		writeError(w, 400, "query is required")
 		return
 	}
@@ -445,11 +458,10 @@ func (s *Server) handleCypher(w http.ResponseWriter, r *http.Request) {
 	// Use router if available — it transparently forwards write queries
 	// to the leader when this node is a follower.
 	var result *graphdb.CypherResult
-	var err error
 	if s.router != nil {
-		result, err = s.router.Query(r.Context(), req.Query)
+		result, err = s.router.Query(r.Context(), query)
 	} else {
-		result, err = s.db.Cypher(r.Context(), req.Query)
+		result, err = s.db.Cypher(r.Context(), query)
 	}
 	elapsed := time.Since(start)
 

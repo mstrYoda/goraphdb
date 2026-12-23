@@ -166,25 +166,39 @@ func (db *DB) bfsMultiShard(startID NodeID, maxDepth int, direction Direction, e
 // On single-shard databases it runs in one read transaction, walks adjacency
 // values without reading the edge data bucket (unless relationship property
 // filters require it), and avoids allocating a path slice per visited node.
-func (db *DB) bfsNoPaths(startID NodeID, maxDepth int, direction Direction, relLabel string, relProps map[string]any, needProps, needLabels bool, projectProps map[string]bool, visitor func(*Node, int) bool) error {
+func (db *DB) bfsNoPaths(startID NodeID, maxDepth, minDepth int, direction Direction, relLabel string, relProps map[string]any, needProps, needLabels bool, projectProps map[string]bool, reuseNode bool, visitor func(*Node, int) bool) error {
 	if db.isClosed() {
 		return fmt.Errorf("graphdb: database is closed")
 	}
 	if len(db.shards) == 1 {
 		return db.shards[0].view(func(tx *bolt.Tx) error {
-			startNode, err := getNodeInTxProjected(tx, startID, needProps, needLabels, projectProps)
-			if err != nil {
-				return err
+			reader := newTxReader(tx)
+			var reuseNodeVal Node
+			var reuseProps Props
+			decodeNode := func(id NodeID) (*Node, error) {
+				if reuseNode {
+					n, props, err := reader.nodeInto(id, needProps, needLabels, projectProps, &reuseNodeVal, reuseProps)
+					reuseProps = props
+					return n, err
+				}
+				return reader.node(id, needProps, needLabels, projectProps)
 			}
-			if !visitor(startNode, 0) {
-				return nil
+			if minDepth <= 0 {
+				startNode, err := decodeNode(startID)
+				if err != nil {
+					return err
+				}
+				if !visitor(startNode, 0) {
+					return nil
+				}
 			}
 			type queueEntry struct {
 				nodeID NodeID
 				depth  int
 			}
-			visited := map[NodeID]bool{startID: true}
-			queue := make([]queueEntry, 0, 64)
+			visited := make(map[NodeID]bool)
+			visited[startID] = true
+			queue := make([]queueEntry, 0, 16)
 			queue = append(queue, queueEntry{nodeID: startID, depth: 0})
 			for head := 0; head < len(queue); head++ {
 				entry := queue[head]
@@ -192,12 +206,16 @@ func (db *DB) bfsNoPaths(startID NodeID, maxDepth int, direction Direction, relL
 					continue
 				}
 				stopped := false
-				forEachAdjEdgeTx(tx, entry.nodeID, direction, func(edgeID EdgeID, from, to NodeID, label []byte) bool {
+				reader.forEachAdj(entry.nodeID, direction, func(edgeID EdgeID, from, to NodeID, label []byte) bool {
 					if relLabel != "" && !labelBytesEqualFold(label, relLabel) {
 						return true
 					}
 					if len(relProps) > 0 {
-						edge, err := decodeEdgeInTx(tx, edgeID)
+						data := reader.edgeData(edgeID)
+						if data == nil {
+							return true
+						}
+						edge, err := decodeEdge(data)
 						if err != nil || !matchProps(edge.Props, relProps) {
 							return true
 						}
@@ -219,14 +237,16 @@ func (db *DB) bfsNoPaths(startID NodeID, maxDepth int, direction Direction, relL
 						return true
 					}
 					visited[targetID] = true
-					targetNode, err := getNodeInTxProjected(tx, targetID, needProps, needLabels, projectProps)
-					if err != nil {
-						return true
-					}
 					newDepth := entry.depth + 1
-					if !visitor(targetNode, newDepth) {
-						stopped = true
-						return false
+					if newDepth >= minDepth {
+						targetNode, err := decodeNode(targetID)
+						if err != nil {
+							return true
+						}
+						if !visitor(targetNode, newDepth) {
+							stopped = true
+							return false
+						}
 					}
 					queue = append(queue, queueEntry{nodeID: targetID, depth: newDepth})
 					return true
