@@ -2,18 +2,18 @@ loaded 100000 Person nodes
 loaded 10000 Movie nodes
 loaded 500000 FOLLOWS edges
 loaded 50000 ACTED_IN edges
-unique constraint built in 95.1 ms
+unique constraint built in 106.5 ms
 {
   "acted_in": 50000,
   "backend": "goraphdb",
   "edges_loaded": 550000,
   "follows": 500000,
-  "indexes_ms": 117.437,
+  "indexes_ms": 144.476,
   "movies": 10000,
   "nodes_loaded": 110000,
-  "open_ms": 6.567,
+  "open_ms": 4.857,
   "persons": 100000,
-  "total_ms": 3549.786,
-  "unique_index_ms": 95.064
+  "total_ms": 3463.663,
+  "unique_index_ms": 106.531
 }
-{"wall_ms": 3902}
+{"wall_ms": 3880}

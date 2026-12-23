@@ -1182,8 +1182,9 @@ go run ./examples/integrity/
 
 Latest full three-engine comparison (100k nodes / 550k edges, 4 CPUs / 4 GiB,
 `WARMUP=1s DURATION=5s CONCURRENCY=16`):
-[`docs/benchmarks/2026-12-20-strict-write-latency-group-commit.md`](docs/benchmarks/2026-12-20-strict-write-latency-group-commit.md)
-(previous rounds: [`2026-12-20-further-optimizations-and-rerun.md`](docs/benchmarks/2026-12-20-further-optimizations-and-rerun.md),
+[`docs/benchmarks/2026-12-23-read-tail-optimizations-and-rerun.md`](docs/benchmarks/2026-12-23-read-tail-optimizations-and-rerun.md)
+(previous rounds: [`2026-12-20-strict-write-latency-group-commit.md`](docs/benchmarks/2026-12-20-strict-write-latency-group-commit.md),
+[`2026-12-20-further-optimizations-and-rerun.md`](docs/benchmarks/2026-12-20-further-optimizations-and-rerun.md),
 [`2026-12-20-competitor-recomparison-and-rerun.md`](docs/benchmarks/2026-12-20-competitor-recomparison-and-rerun.md)).
 
 ### Load Test CLI (`graphdb-bench`)

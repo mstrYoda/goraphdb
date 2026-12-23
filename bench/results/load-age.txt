@@ -5,12 +5,12 @@ loaded 50000 ACTED_IN edges
 {
   "acted_in": 50000,
   "backend": "age",
-  "copy_acted_ms": 227.216,
-  "copy_follows_ms": 2318.804,
-  "copy_movies_ms": 50.023,
-  "copy_persons_ms": 497.068,
+  "copy_acted_ms": 224.427,
+  "copy_follows_ms": 2292.23,
+  "copy_movies_ms": 49.585,
+  "copy_persons_ms": 490.2,
   "follows": 500000,
-  "indexes_ms": 679.627,
+  "indexes_ms": 688.89,
   "labels_created": {
     "ACTED_IN": 7,
     "Event": 5,
@@ -22,7 +22,7 @@ loaded 50000 ACTED_IN edges
   },
   "movies": 10000,
   "persons": 100000,
-  "sequences_ms": 35.891,
-  "total_ms": 3845.156
+  "sequences_ms": 37.945,
+  "total_ms": 3827.395
 }
-{"wall_ms": 3988}
+{"wall_ms": 4417}

@@ -38,6 +38,7 @@ archive directories (see `results/README.md`):
 | `run-2026-12-20-all.log` | Earlier 2026-12-20 full rerun orchestration log |
 
 The latest analysis, baseline, prioritized improvement plan, rerun guide, and raw-file inventory are in:
+- [`docs/benchmarks/2026-12-23-read-tail-optimizations-and-rerun.md`](../docs/benchmarks/2026-12-23-read-tail-optimizations-and-rerun.md)
 - [`docs/benchmarks/2026-12-20-strict-write-latency-group-commit.md`](../docs/benchmarks/2026-12-20-strict-write-latency-group-commit.md)
 - [`docs/benchmarks/2026-12-20-further-optimizations-and-rerun.md`](../docs/benchmarks/2026-12-20-further-optimizations-and-rerun.md)
 - [`docs/benchmarks/2026-12-20-competitor-recomparison-and-rerun.md`](../docs/benchmarks/2026-12-20-competitor-recomparison-and-rerun.md)
