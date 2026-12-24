@@ -25,8 +25,8 @@ import (
 // PreparedQuery is a pre-parsed Cypher query that can be executed
 // repeatedly without re-parsing.  Thread-safe and immutable once created.
 type PreparedQuery struct {
-	raw string       // original query string (for debugging / cache key)
-	ast *CypherQuery // parsed AST — never mutated after creation
+	raw    string        // original query string (for debugging / cache key)
+	parsed *parsedCypher // parsed statement — never mutated after creation
 }
 
 // String returns the original query string.
@@ -54,20 +54,14 @@ type queryCache struct {
 	capacity int
 	hits     atomic.Uint64
 	misses   atomic.Uint64
-	fast     sync.Map // map[string]*cachedAST
-}
-
-type cachedAST struct {
-	read  *CypherQuery
-	write *CypherWrite
+	fast     sync.Map // map[string]*parsedCypher
 }
 
 type queryCacheEntry struct {
-	key   string
-	ast   *CypherQuery
-	write *CypherWrite
-	prev  *queryCacheEntry
-	next  *queryCacheEntry
+	key    string
+	parsed *parsedCypher
+	prev   *queryCacheEntry
+	next   *queryCacheEntry
 }
 
 func newQueryCache(capacity int) queryCache {
@@ -80,121 +74,43 @@ func newQueryCache(capacity int) queryCache {
 	}
 }
 
-// get returns the cached read AST for the query string, or nil if not cached.
-func (c *queryCache) get(query string) *CypherQuery {
+// get returns the cached statement for the query string, or nil.
+func (c *queryCache) get(query string) *parsedCypher {
 	if v, ok := c.fast.Load(query); ok {
-		pair := v.(*cachedAST)
-		if pair.read != nil {
-			c.hits.Add(1)
-			return pair.read
-		}
+		c.hits.Add(1)
+		return v.(*parsedCypher)
 	}
 	return c.getSlow(query)
 }
 
-func (c *queryCache) getSlow(query string) *CypherQuery {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-
-	entry, ok := c.items[query]
-	if !ok || entry.ast == nil {
-		c.misses.Add(1)
-		return nil
-	}
-	c.hits.Add(1)
-	c.moveToFront(entry)
-	return entry.ast
-}
-
-// getAny returns either a cached read or write AST in one lookup.
-func (c *queryCache) getAny(query string) (*CypherQuery, *CypherWrite) {
-	if v, ok := c.fast.Load(query); ok {
-		pair := v.(*cachedAST)
-		c.hits.Add(1)
-		return pair.read, pair.write
-	}
-	return c.getAnySlow(query)
-}
-
-func (c *queryCache) getAnySlow(query string) (*CypherQuery, *CypherWrite) {
+func (c *queryCache) getSlow(query string) *parsedCypher {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
 	entry, ok := c.items[query]
 	if !ok {
 		c.misses.Add(1)
-		return nil, nil
-	}
-	c.hits.Add(1)
-	c.moveToFront(entry)
-	return entry.ast, entry.write
-}
-
-// getWrite returns the cached write AST for the query string, or nil.
-func (c *queryCache) getWrite(query string) *CypherWrite {
-	if v, ok := c.fast.Load(query); ok {
-		pair := v.(*cachedAST)
-		if pair.write != nil {
-			c.hits.Add(1)
-			return pair.write
-		}
-	}
-	return c.getWriteSlow(query)
-}
-
-func (c *queryCache) getWriteSlow(query string) *CypherWrite {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-
-	entry, ok := c.items[query]
-	if !ok || entry.write == nil {
-		c.misses.Add(1)
 		return nil
 	}
 	c.hits.Add(1)
 	c.moveToFront(entry)
-	return entry.write
+	return entry.parsed
 }
 
-// put stores a read AST in the cache, evicting the LRU entry if full.
-func (c *queryCache) put(query string, ast *CypherQuery) {
+// put stores a statement in the cache, evicting the LRU entry if full.
+func (c *queryCache) put(query string, parsed *parsedCypher) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
+	c.fast.Store(query, parsed)
 	if entry, ok := c.items[query]; ok {
-		entry.ast = ast
-		entry.write = nil
-		c.fast.Store(query, &cachedAST{read: ast})
+		entry.parsed = parsed
 		c.moveToFront(entry)
 		return
 	}
 
-	entry := &queryCacheEntry{key: query, ast: ast}
+	entry := &queryCacheEntry{key: query, parsed: parsed}
 	c.items[query] = entry
-	c.fast.Store(query, &cachedAST{read: ast})
-	c.pushFront(entry)
-
-	if len(c.items) > c.capacity {
-		c.evictLRU()
-	}
-}
-
-// putWrite stores a write AST in the cache, evicting the LRU entry if full.
-func (c *queryCache) putWrite(query string, w *CypherWrite) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-
-	if entry, ok := c.items[query]; ok {
-		entry.ast = nil
-		entry.write = w
-		c.fast.Store(query, &cachedAST{write: w})
-		c.moveToFront(entry)
-		return
-	}
-
-	entry := &queryCacheEntry{key: query, write: w}
-	c.items[query] = entry
-	c.fast.Store(query, &cachedAST{write: w})
 	c.pushFront(entry)
 
 	if len(c.items) > c.capacity {
@@ -261,8 +177,23 @@ func (c *queryCache) evictLRU() {
 	c.fast.Delete(victim.key)
 }
 
-// PrepareCypher parses a Cypher query string and returns a PreparedQuery
-// that can be executed many times without re-parsing.
+// parseCached returns the parsed form of query, parsing and caching it on
+// first use. The result is shared and must not be modified; bind it to
+// parameters with parsedCypher.bind.
+func (db *DB) parseCached(query string) (*parsedCypher, error) {
+	if parsed := db.cache.get(query); parsed != nil {
+		return parsed, nil
+	}
+	parsed, err := parseCypher(query)
+	if err != nil {
+		return nil, err
+	}
+	db.cache.put(query, parsed)
+	return parsed, nil
+}
+
+// PrepareCypher parses a Cypher query string (read or write) and returns a
+// PreparedQuery that can be executed many times without re-parsing.
 // The result is also cached so that future db.Cypher() calls with the same
 // string benefit automatically.
 //
@@ -271,42 +202,22 @@ func (db *DB) PrepareCypher(query string) (*PreparedQuery, error) {
 	if db.isClosed() {
 		return nil, fmt.Errorf("graphdb: database is closed")
 	}
-
-	// Check cache first.
-	if ast := db.cache.get(query); ast != nil {
-		return &PreparedQuery{raw: query, ast: ast}, nil
-	}
-
-	// Parse and cache.
-	parsed, err := parseCypher(query)
+	parsed, err := db.parseCached(query)
 	if err != nil {
 		return nil, err
 	}
-	if parsed.write != nil {
-		return nil, fmt.Errorf("graphdb: PrepareCypher does not support CREATE queries")
-	}
-
-	db.cache.put(query, parsed.read)
-	return &PreparedQuery{raw: query, ast: parsed.read}, nil
+	return &PreparedQuery{raw: query, parsed: parsed}, nil
 }
 
-// ExecutePrepared executes a previously prepared Cypher query.
-// Accepts a context.Context for timeout/cancellation.
+// ExecutePrepared executes a previously prepared Cypher query that has no
+// parameters. Accepts a context.Context for timeout/cancellation.
 // Safe for concurrent use.
 func (db *DB) ExecutePrepared(ctx context.Context, pq *PreparedQuery) (*CypherResult, error) {
-	if db.isClosed() {
-		return nil, fmt.Errorf("graphdb: database is closed")
-	}
-	return safeExecuteResult(func() (*CypherResult, error) {
-		ctx, cancel := db.governor.wrapContext(ctx)
-		defer cancel()
-		return db.executeCypher(ctx, pq.ast)
-	})
+	return db.ExecutePreparedWithParams(ctx, pq, nil)
 }
 
 // ExecutePreparedWithParams executes a prepared query with parameter substitution.
 // Accepts a context.Context for timeout/cancellation.
-// The cached AST is deep-copied before parameter resolution so it remains immutable.
 // Safe for concurrent use.
 func (db *DB) ExecutePreparedWithParams(ctx context.Context, pq *PreparedQuery, params map[string]any) (*CypherResult, error) {
 	if db.isClosed() {
@@ -315,17 +226,7 @@ func (db *DB) ExecutePreparedWithParams(ctx context.Context, pq *PreparedQuery, 
 	return safeExecuteResult(func() (*CypherResult, error) {
 		ctx, cancel := db.governor.wrapContext(ctx)
 		defer cancel()
-
-		if len(params) == 0 {
-			return db.executeCypher(ctx, pq.ast)
-		}
-
-		// Deep-copy and resolve parameters so the cached AST is not mutated.
-		resolved := cloneCypherQuery(pq.ast)
-		if err := resolveParams(resolved, params); err != nil {
-			return nil, err
-		}
-		return db.executeCypher(ctx, resolved)
+		return db.runParsed(ctx, pq.raw, pq.parsed, params)
 	})
 }
 

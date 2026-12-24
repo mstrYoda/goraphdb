@@ -12,6 +12,7 @@ import (
 //
 // Supported grammar (read-only subset):
 //
+//   (a query with SET or DELETE may omit RETURN and what follows it)
 //   Query       → MATCH Pattern [WHERE Expr] RETURN ReturnItems [ORDER BY OrderItems] [LIMIT int]
 //   Pattern     → NodePat ( RelPat NodePat )*
 //   NodePat     → '(' [ident] ['{' PropMap '}'] ')'
@@ -41,6 +42,9 @@ type parser struct {
 	pos    int
 	write  *CypherWrite // non-nil when a MATCH ... CREATE query was parsed
 	merge  *CypherMerge // non-nil when a MATCH ... MERGE query was parsed
+
+	vectorProps bool // inside a CREATE pattern: property maps may hold vector(...)
+	usesVectors bool // a vector function was parsed
 }
 
 // parsedCypher holds the result of parsing — either a read, write, or merge query.
@@ -48,6 +52,11 @@ type parsedCypher struct {
 	read  *CypherQuery // non-nil for MATCH queries
 	write *CypherWrite // non-nil for CREATE queries
 	merge *CypherMerge // non-nil for MERGE queries
+
+	hasParams bool // the text contains at least one $param
+	// usesVectors is set if the statement calls a vector function, which must
+	// be bound to a database.
+	usesVectors bool
 }
 
 // parseCypher is the entry point: tokenise + parse a Cypher query string.
@@ -58,12 +67,39 @@ func parseCypher(input string) (*parsedCypher, error) {
 		return nil, err
 	}
 	p := &parser{tokens: tokens}
+	parsed, err := parseStatement(p)
+	if err != nil {
+		return nil, err
+	}
+	parsed.usesVectors = p.usesVectors
+	for _, t := range tokens {
+		if t.Kind == tokParam {
+			parsed.hasParams = true
+			break
+		}
+	}
+	return parsed, nil
+}
+
+func parseStatement(p *parser) (*parsedCypher, error) {
+	// EXPLAIN / PROFILE before a leading CREATE or MERGE; parseQuery handles
+	// the prefix of statements that start with MATCH or UNWIND.
+	explain := ExplainNone
+	if p.is(tokExplain) || p.is(tokProfile) {
+		if next := p.peekKind(); next == tokCreate || next == tokMerge {
+			explain = ExplainOnly
+			if p.advance().Kind == tokProfile {
+				explain = ExplainProfile
+			}
+		}
+	}
 
 	if p.is(tokCreate) {
 		w, err := p.parseCreateQuery()
 		if err != nil {
 			return nil, err
 		}
+		w.Explain = explain
 		return &parsedCypher{write: w}, nil
 	}
 
@@ -72,6 +108,7 @@ func parseCypher(input string) (*parsedCypher, error) {
 		if err != nil {
 			return nil, err
 		}
+		m.Explain = explain
 		return &parsedCypher{merge: m}, nil
 	}
 
@@ -96,6 +133,14 @@ func (p *parser) cur() Token {
 		return Token{Kind: tokEOF}
 	}
 	return p.tokens[p.pos]
+}
+
+// peekKind returns the kind of the token after the current one.
+func (p *parser) peekKind() TokenKind {
+	if p.pos+1 >= len(p.tokens) {
+		return tokEOF
+	}
+	return p.tokens[p.pos+1].Kind
 }
 
 // advance moves to the next token and returns the consumed one.
@@ -241,16 +286,32 @@ func (p *parser) parseQuery() (*CypherQuery, error) {
 			}
 		}
 
-		// SET (optional) — MATCH ... WHERE ... SET n.prop = val
-		if p.is(tokSet) {
-			items, err := p.parseSetClause()
+		// SET / REMOVE (optional, any number in any order)
+		// — MATCH ... WHERE ... SET n.prop = val REMOVE n.other, n:Label
+		for clause := 0; p.is(tokSet) || p.is(tokRemove); clause++ {
+			parse := p.parseSetClause
+			if p.is(tokRemove) {
+				parse = p.parseRemoveClause
+			}
+			items, err := parse()
 			if err != nil {
 				return nil, err
 			}
-			q.Set = items
+			for _, item := range items {
+				item.Clause = clause
+				q.Set = append(q.Set, item)
+			}
 		}
 
-		// DELETE (optional) — MATCH ... WHERE ... DELETE n
+		// [DETACH] DELETE (optional) — MATCH ... WHERE ... DELETE n
+		// DELETE always removes a node's relationships too, so DETACH changes
+		// nothing. It is not a keyword: queries may use it as a name.
+		if p.isIdentText("DETACH") {
+			p.advance()
+			if !p.is(tokDelete) {
+				return nil, fmt.Errorf("cypher parser: expected DELETE after DETACH at position %d", p.cur().Pos)
+			}
+		}
 		if p.is(tokDelete) {
 			vars, err := p.parseDeleteClause()
 			if err != nil {
@@ -301,13 +362,14 @@ func (p *parser) parseQuery() (*CypherQuery, error) {
 	// MATCH ... [MATCH ...] MERGE ... [RETURN ...]
 	if p.is(tokMerge) {
 		if q.OptionalMatch != nil || len(q.Set) > 0 || len(q.Delete) > 0 || q.With != nil || len(q.ExtraWiths) > 0 || q.Unwind != nil {
-			return nil, fmt.Errorf("cypher parser: MERGE after OPTIONAL/SET/DELETE/WITH/UNWIND is not supported")
+			return nil, fmt.Errorf("cypher parser: MERGE after OPTIONAL/SET/REMOVE/DELETE/WITH/UNWIND is not supported")
 		}
 		p.advance() // consume MERGE
 		m, err := p.parseMergeBody(q)
 		if err != nil {
 			return nil, err
 		}
+		m.Explain = q.Explain
 		p.merge = m
 		return q, nil
 	}
@@ -316,7 +378,7 @@ func (p *parser) parseQuery() (*CypherQuery, error) {
 	// CREATE patterns may reference variables bound by the MATCH clauses.
 	if p.is(tokCreate) {
 		if q.OptionalMatch != nil || len(q.Set) > 0 || len(q.Delete) > 0 || q.With != nil || q.Unwind != nil {
-			return nil, fmt.Errorf("cypher parser: CREATE after OPTIONAL/SET/DELETE/WITH/UNWIND is not supported")
+			return nil, fmt.Errorf("cypher parser: CREATE after OPTIONAL/SET/REMOVE/DELETE/WITH/UNWIND is not supported")
 		}
 		p.advance() // consume CREATE
 		w := &CypherWrite{Match: q, Explain: q.Explain}
@@ -345,6 +407,11 @@ func (p *parser) parseQuery() (*CypherQuery, error) {
 		return q, nil
 	}
 
+	// A write may end here: it runs and returns no rows and no columns.
+	if p.is(tokEOF) && q.mutates() && q.With == nil && q.Unwind == nil {
+		return q, nil
+	}
+
 	// RETURN
 	ret, err := p.parseReturnClause()
 	if err != nil {
@@ -368,23 +435,18 @@ func (p *parser) parseQuery() (*CypherQuery, error) {
 	// SKIP (optional)
 	if p.is(tokSkip) {
 		p.advance()
-		tok, err := p.expect(tokInt)
-		if err != nil {
-			return nil, fmt.Errorf("cypher parser: SKIP requires an integer")
+		if err := p.parseRowCount("SKIP", &q.Skip, &q.SkipParam); err != nil {
+			return nil, err
 		}
-		n, _ := strconv.Atoi(tok.Text)
-		q.Skip = n
 	}
 
 	// LIMIT (optional)
 	if p.is(tokLimit) {
 		p.advance()
-		tok, err := p.expect(tokInt)
-		if err != nil {
-			return nil, fmt.Errorf("cypher parser: LIMIT requires an integer")
+		if err := p.parseRowCount("LIMIT", &q.Limit, &q.LimitParam); err != nil {
+			return nil, err
 		}
-		n, _ := strconv.Atoi(tok.Text)
-		q.Limit = n
+		q.ZeroLimit = q.Limit == 0 && q.LimitParam == ""
 	}
 
 	// UNION [ALL] branch chain.
@@ -394,6 +456,10 @@ func (p *parser) parseQuery() (*CypherQuery, error) {
 		next, err := p.parseQuery()
 		if err != nil {
 			return nil, err
+		}
+		// UNION combines reads only; the executor would drop the mutations.
+		if q.mutates() || next.mutates() || p.write != nil || p.merge != nil {
+			return nil, fmt.Errorf("cypher parser: write clauses in UNION are not supported")
 		}
 		q.UnionAll = all
 		q.UnionNext = next
@@ -407,6 +473,21 @@ func (p *parser) parseQuery() (*CypherQuery, error) {
 	}
 
 	return q, nil
+}
+
+// parseRowCount parses the operand of SKIP or LIMIT: an integer or $param.
+func (p *parser) parseRowCount(clause string, n *int, param *string) error {
+	t := p.cur()
+	switch t.Kind {
+	case tokParam:
+		*param = t.Text
+	case tokInt:
+		*n, _ = strconv.Atoi(t.Text)
+	default:
+		return fmt.Errorf("cypher parser: %s requires an integer", clause)
+	}
+	p.advance()
+	return nil
 }
 
 // parseMatchClause parses one or more comma-separated MATCH parts:
@@ -571,6 +652,20 @@ func (p *parser) parsePropMap() (map[string]any, error) {
 // parseLiteral parses a literal value: string, int, float, true, false, null, or $param.
 func (p *parser) parseLiteral() (any, error) {
 	t := p.cur()
+	if p.isIdentText("vector") {
+		if !p.vectorProps {
+			return nil, fmt.Errorf("cypher parser: vector() at position %d: a pattern can only hold a vector in CREATE; use SET or ON CREATE SET", t.Pos)
+		}
+		expr, err := p.parsePrimary()
+		if err != nil {
+			return nil, err
+		}
+		if expr.Kind != ExprFuncCall || !strings.EqualFold(expr.FuncName, "vector") ||
+			(expr.Args[0].Kind != ExprParam && expr.Args[0].Kind != ExprList) {
+			return nil, fmt.Errorf("cypher parser: expected vector($param) or vector([...]) at position %d", t.Pos)
+		}
+		return vectorProp{expr}, nil
+	}
 	switch t.Kind {
 	case tokParam:
 		p.advance()
@@ -769,6 +864,7 @@ func (p *parser) parseWithClause() (*WithClause, error) {
 	}
 
 	// Trailing clauses may appear in any order before RETURN/UNWIND.
+	zeroLimit := false
 	for {
 		switch p.cur().Kind {
 		case tokWhere:
@@ -790,21 +886,19 @@ func (p *parser) parseWithClause() (*WithClause, error) {
 			wc.OrderBy = items
 		case tokSkip:
 			p.advance()
-			tok, err := p.expect(tokInt)
-			if err != nil {
-				return nil, fmt.Errorf("cypher parser: SKIP requires an integer")
+			if err := p.parseRowCount("SKIP", &wc.Skip, &wc.SkipParam); err != nil {
+				return nil, err
 			}
-			n, _ := strconv.Atoi(tok.Text)
-			wc.Skip = n
 		case tokLimit:
 			p.advance()
-			tok, err := p.expect(tokInt)
-			if err != nil {
-				return nil, fmt.Errorf("cypher parser: LIMIT requires an integer")
+			if err := p.parseRowCount("LIMIT", &wc.Limit, &wc.LimitParam); err != nil {
+				return nil, err
 			}
-			n, _ := strconv.Atoi(tok.Text)
-			wc.Limit = n
+			zeroLimit = wc.Limit == 0 && wc.LimitParam == ""
 		default:
+			if zeroLimit {
+				wc.dropRows()
+			}
 			return wc, nil
 		}
 	}
@@ -1013,6 +1107,11 @@ func (p *parser) parsePrimary() (Expression, error) {
 	if isNameToken(t.Kind) || t.Kind == tokType {
 		name := t.Text
 		p.advance()
+
+		// vector(x), vector.similarity.cosine(x, y), ...
+		if call, ok, err := p.parseVectorFunc(name); ok || err != nil {
+			return call, err
+		}
 
 		// ident '.' ident → property access
 		if p.is(tokDot) {
@@ -1328,6 +1427,9 @@ func (p *parser) parseMergeBody(match *CypherQuery) (*CypherMerge, error) {
 func (p *parser) parseCreatePattern() (CreatePattern, error) {
 	cp := CreatePattern{}
 
+	p.vectorProps = true
+	defer func() { p.vectorProps = false }()
+
 	// First node is required.
 	node, err := p.parseNodePattern()
 	if err != nil {
@@ -1421,6 +1523,47 @@ func (p *parser) parseSetItem() (SetItem, error) {
 		Property: propTok.Text,
 		Value:    val,
 	}, nil
+}
+
+// parseRemoveClause consumes a REMOVE keyword and one or more properties or
+// labels to remove.
+//
+//	REMOVE n.age, n:Admin:Staff
+func (p *parser) parseRemoveClause() ([]SetItem, error) {
+	if _, err := p.expect(tokRemove); err != nil {
+		return nil, err
+	}
+	var items []SetItem
+	for {
+		varTok, err := p.expectName()
+		if err != nil {
+			return nil, fmt.Errorf("cypher parser: REMOVE expects a variable name: %w", err)
+		}
+		item := SetItem{Variable: varTok.Text, Value: litExpr(nil)}
+		switch {
+		case p.match(tokDot):
+			prop, err := p.expectName()
+			if err != nil {
+				return nil, fmt.Errorf("cypher parser: REMOVE expects a property name after '.': %w", err)
+			}
+			item.Property = prop.Text
+		case p.is(tokColon):
+			for p.match(tokColon) {
+				label, err := p.expectName()
+				if err != nil {
+					return nil, fmt.Errorf("cypher parser: REMOVE expects a label after ':': %w", err)
+				}
+				item.RemoveLabels = append(item.RemoveLabels, label.Text)
+			}
+		default:
+			return nil, fmt.Errorf("cypher parser: REMOVE expects %s.property or %s:Label at position %d",
+				varTok.Text, varTok.Text, p.cur().Pos)
+		}
+		items = append(items, item)
+		if !p.match(tokComma) {
+			return items, nil
+		}
+	}
 }
 
 // ---------------------------------------------------------------------------

@@ -2,11 +2,14 @@ package replication
 
 import (
 	"context"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	graphdb "github.com/mstrYoda/goraphdb"
+	"github.com/mstrYoda/goraphdb/server"
 )
 
 // TestRouter_LocalReads verifies that reads are served locally on any replica.
@@ -218,5 +221,105 @@ func TestRouter_DynamicLeaderAddr(t *testing.T) {
 
 	if router.LeaderHTTPAddr() != "http://leader:8080" {
 		t.Fatalf("expected leader addr to be set, got %s", router.LeaderHTTPAddr())
+	}
+}
+
+// A parameterized write on a follower must reach the leader with its
+// parameters, keeping the integer/float distinction.
+func TestRouter_ForwardsQueryParams(t *testing.T) {
+	leader, err := graphdb.Open(t.TempDir(), graphdb.Options{ShardCount: 1, EnableWAL: true, WALNoSync: true, Role: "leader"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer leader.Close()
+	leaderServer := httptest.NewServer(server.New(leader, ""))
+	defer leaderServer.Close()
+	follower, err := graphdb.Open(t.TempDir(), graphdb.Options{ShardCount: 1, Role: "follower"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer follower.Close()
+
+	front := server.New(follower, "")
+	front.SetRouter(NewRouter(follower, WithLeaderHTTPAddr(leaderServer.URL)))
+	post := func(path, body string) string {
+		t.Helper()
+		rec := httptest.NewRecorder()
+		front.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, path, strings.NewReader(body)))
+		if rec.Code != 200 {
+			t.Fatalf("%s: %d %s", path, rec.Code, rec.Body)
+		}
+		return rec.Body.String()
+	}
+	post("/api/cypher", `{"query":"CREATE (p:Person {name: $n, i: $i, f: $f}) RETURN p.name","params":{"n":"Eve","i":5,"f":5.0}}`)
+
+	var stmt struct {
+		ID string `json:"stmt_id"`
+	}
+	if err := json.Unmarshal([]byte(post("/api/cypher/prepare", `{"query":"MATCH (p:Person {name: $n}) SET p.g = $g RETURN p.g"}`)), &stmt); err != nil {
+		t.Fatal(err)
+	}
+	post("/api/cypher/execute", `{"stmt_id":"`+stmt.ID+`","params":{"n":"Eve","g":7}}`)
+
+	// Native Go floats take the other encoding path.
+	if _, err := NewRouter(follower, WithLeaderHTTPAddr(leaderServer.URL)).QueryWithParams(context.Background(),
+		`MATCH (p:Person {name: $n}) SET p.h = $h RETURN p.h`, map[string]any{"n": "Eve", "h": 5.0}); err != nil {
+		t.Fatal(err)
+	}
+
+	res, err := leader.Cypher(context.Background(), `MATCH (p:Person {name: "Eve"}) RETURN p.i, p.f, p.g, p.h`)
+	if err != nil || len(res.Rows) != 1 {
+		t.Fatalf("leader: %v %v", res, err)
+	}
+	want := map[string]any{"p.i": int64(5), "p.f": 5.0, "p.g": int64(7), "p.h": 5.0}
+	for k, v := range want {
+		if got := res.Rows[0][k]; got != v {
+			t.Errorf("%s = %v (%T), want %v (%T)", k, got, got, v, v)
+		}
+	}
+}
+
+// A write without RETURN on a follower must run on the leader, also when the
+// follower's own data has no match for it.
+func TestRouter_ForwardsWritesWithoutReturn(t *testing.T) {
+	leader, err := graphdb.Open(t.TempDir(), graphdb.Options{ShardCount: 1, EnableWAL: true, WALNoSync: true, Role: "leader"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer leader.Close()
+	leaderServer := httptest.NewServer(server.New(leader, ""))
+	defer leaderServer.Close()
+	follower, err := graphdb.Open(t.TempDir(), graphdb.Options{ShardCount: 1, Role: "follower"}) // empty: nothing replicated
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer follower.Close()
+	router := NewRouter(follower, WithLeaderHTTPAddr(leaderServer.URL))
+	ctx := context.Background()
+
+	for _, c := range []struct{ query, check string }{
+		{`CREATE (n:Person {name: "A"})`, `MATCH (n:Person {name: "A"}) RETURN n.name`},
+		{`MATCH (n:Person {name: "A"}) SET n.age = 3`, `MATCH (n:Person) WHERE n.age = 3 RETURN n.name`},
+		{`MERGE (n:Person {name: "A"}) ON MATCH SET n.age = 4`, `MATCH (n:Person) WHERE n.age = 4 RETURN n.name`},
+		{`MATCH (a:Person) CREATE (a)-[:X]->(b:Person {name: "B"})`, `MATCH (a:Person {name: "A"})-[:X]->(b) RETURN b.name`},
+		{`MATCH (a:Person {name: "A"}) MATCH (b:Person {name: "B"}) MERGE (b)-[:Y]->(a)`, `MATCH (b:Person {name: "B"})-[:Y]->(a) RETURN a.name`},
+		{`MATCH (a:Person {name: "A"}) DELETE a`, `MATCH (n:Person {name: "B"}) RETURN count(n)`},
+	} {
+		res, err := router.Query(ctx, c.query)
+		if err != nil {
+			t.Fatalf("%s: %v", c.query, err)
+		}
+		if len(res.Rows) != 0 || len(res.Columns) != 0 {
+			t.Errorf("%s: columns %v rows %v, want none", c.query, res.Columns, res.Rows)
+		}
+		if res, err = leader.Cypher(ctx, c.check); err != nil || len(res.Rows) != 1 {
+			t.Errorf("after %s: leader has %v, %v", c.query, res, err)
+		}
+	}
+	if n := leader.NodeCount(); n != 1 {
+		t.Errorf("leader has %d nodes, want 1", n)
+	}
+	if n := follower.NodeCount(); n != 0 {
+		t.Errorf("follower wrote %d nodes itself", n)
 	}
 }

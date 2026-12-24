@@ -66,7 +66,7 @@ import (
 	"hash/fnv"
 	"sync"
 
-	bolt "go.etcd.io/bbolt"
+	bolt "github.com/mstrYoda/goraphdb/internal/bbolt"
 )
 
 // bloomFilter is a simple, fast bloom filter for edge existence checks.

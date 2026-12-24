@@ -36,6 +36,7 @@ import (
 	"io"
 	"log"
 	"net/http"
+	"net/http/pprof"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -45,10 +46,10 @@ import (
 	"time"
 
 	graphdb "github.com/mstrYoda/goraphdb"
+	bolt "github.com/mstrYoda/goraphdb/internal/bbolt"
 	"github.com/mstrYoda/goraphdb/internal/runtimeutil"
 	"github.com/mstrYoda/goraphdb/replication"
 	"github.com/mstrYoda/goraphdb/server"
-	bolt "go.etcd.io/bbolt"
 )
 
 func main() {
@@ -81,10 +82,27 @@ func main() {
 	writeDurability := flag.String("write-durability", "majority", `Raft mode default write acknowledgement: "majority" or "async" (overridable per request with the X-Graphdb-Write-Durability header)`)
 	gcPercent := flag.Int("gc-percent", 800, "Go GC target percentage (higher trades memory for fewer GC pauses/tail latency; 0 keeps runtime default or GOGC env)")
 
+	gcHeadroom := flag.Int("gc-headroom-mb", 256, "Limit for -gc-percent: the heap grows by at most this many MB between collections (but always by up to 100%). 0 = no limit")
+	pprofAddr := flag.String("pprof-addr", "", "Serve Go profiling data (/debug/pprof/) on this address, e.g. 127.0.0.1:6060. Off by default; do not expose it publicly")
+
 	flag.Parse()
 
+	if *pprofAddr != "" {
+		// Its own listener, so profiles are never reachable through the API port.
+		mux := http.NewServeMux()
+		mux.HandleFunc("/debug/pprof/", pprof.Index)
+		mux.HandleFunc("/debug/pprof/profile", pprof.Profile)
+		mux.HandleFunc("/debug/pprof/symbol", pprof.Symbol)
+		mux.HandleFunc("/debug/pprof/trace", pprof.Trace)
+		go func() { log.Printf("pprof server: %v", http.ListenAndServe(*pprofAddr, mux)) }()
+	}
+
 	if *gcPercent > 0 && os.Getenv("GOGC") == "" {
-		debug.SetGCPercent(*gcPercent)
+		if *gcHeadroom > 0 {
+			runtimeutil.LimitGCHeadroom(*gcPercent, uint64(*gcHeadroom)<<20)
+		} else {
+			debug.SetGCPercent(*gcPercent)
+		}
 	}
 
 	clusterMode := *nodeID != ""
@@ -268,8 +286,11 @@ func main() {
 	}
 
 	// Phase 3: Close database.
-	db.Close()
-	fmt.Println("  ✓ Database closed")
+	if err := db.Close(); err != nil {
+		log.Printf("database close error (the next start recovers): %v", err)
+	} else {
+		fmt.Println("  ✓ Database closed")
+	}
 	fmt.Println("  Goodbye!")
 }
 
@@ -320,6 +341,12 @@ func moveAside(dir, reason string) {
 		if err := os.Rename(f, dst); err != nil {
 			log.Fatalf("cannot move %s aside: %v", f, err)
 		}
+		// The page log of a file that was not closed properly belongs to it.
+		for _, l := range []string{"-log0", "-log1"} {
+			if err := os.Rename(f+l, dst+l); err != nil && !os.IsNotExist(err) {
+				log.Fatalf("cannot move %s aside: %v", f+l, err)
+			}
+		}
 		log.Printf("moved %s to %s; it will be rebuilt from the cluster", f, dst)
 	}
 }
@@ -361,5 +388,6 @@ func runMigration(src, dst, nodeID, raftAddr, httpAddr string, snapshots replica
 // corruptFile reports whether a database open error means the file itself
 // is damaged (as opposed to permissions, locks, ...).
 func corruptFile(err error) bool {
-	return errors.Is(err, bolt.ErrInvalid) || errors.Is(err, bolt.ErrChecksum) || errors.Is(err, bolt.ErrVersionMismatch)
+	return errors.Is(err, bolt.ErrInvalid) || errors.Is(err, bolt.ErrChecksum) || errors.Is(err, bolt.ErrVersionMismatch) ||
+		errors.Is(err, bolt.ErrPageLogMissing) || errors.Is(err, bolt.ErrPageLogCorrupt)
 }

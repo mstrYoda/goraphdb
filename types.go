@@ -124,8 +124,10 @@ type Options struct {
 	// Durability selects an explicit standalone durability profile:
 	//   ""        — legacy behavior: follow NoSync
 	//   "strict"  — fsync every commit (equivalent to NoSync=false)
-	//   "bounded" — skip per-commit fsync and flush dirty pages every SyncInterval
-	//               (at most SyncInterval of committed writes may be lost)
+	//   "bounded" — skip per-commit fsync and flush dirty pages every SyncInterval.
+	//               A crash of the process loses nothing. A power failure or
+	//               OS crash can lose recent writes and can also leave the
+	//               file corrupt, because its pages reach the disk in any order.
 	Durability DurabilityProfile
 	// SyncInterval is the background flush interval for bounded durability.
 	// Default: 200ms.
@@ -199,10 +201,9 @@ type Options struct {
 //
 // NoSync defaults to true for high write throughput: per-transaction fdatasync
 // is disabled, and a background goroutine syncs each shard every 200ms.
-// This means at most 200ms of committed writes may be lost on an unclean
-// shutdown (power failure, OOM-kill). In cluster mode, the WAL provides
-// additional durability (fsync every 2ms). Set NoSync=false if you need
-// per-transaction durability at the cost of ~20x lower write throughput.
+// A killed process loses nothing, but a power failure or OS crash can lose
+// recent writes and can leave the file corrupt. Use DurabilityStrict (or
+// NoSync=false) for data that cannot be rebuilt; it syncs every commit.
 func DefaultOptions() Options {
 	return Options{
 		ShardCount:         1,
@@ -224,7 +225,7 @@ const (
 	// DurabilityStrict fsyncs every committed transaction.
 	DurabilityStrict DurabilityProfile = "strict"
 	// DurabilityBounded skips per-commit fsync and flushes dirty pages every
-	// SyncInterval, bounding possible loss on an unclean shutdown.
+	// SyncInterval. It is not safe against power failure (see Options.Durability).
 	DurabilityBounded DurabilityProfile = "bounded"
 )
 

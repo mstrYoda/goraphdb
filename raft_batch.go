@@ -117,7 +117,7 @@ func (b *raftBatch) updateNode(id NodeID, props Props, merge bool) error {
 	props = maps.Clone(props)
 	if merge {
 		b.add(OpUpdateNode, WALUpdateNode{ID: id, Props: props})
-		maps.Copy(n.Props, props)
+		n.Props = mergeProps(n.Props, props)
 	} else {
 		b.add(OpSetNodeProps, WALSetNodeProps{ID: id, Props: props})
 		n.Props = maps.Clone(props)
@@ -155,6 +155,15 @@ func (b *raftBatch) removeLabels(id NodeID, labels []string) error {
 	b.add(OpRemoveLabel, WALRemoveLabel{ID: id, Labels: labels})
 	n.Labels = slices.DeleteFunc(n.Labels, func(l string) bool { return slices.Contains(labels, l) })
 	b.view[id] = n
+	return nil
+}
+
+// setVector stores an encoded vector, or removes it if data is empty.
+func (b *raftBatch) setVector(id NodeID, property string, data []byte) error {
+	if _, err := b.node(id); err != nil {
+		return err
+	}
+	b.add(OpSetVector, WALSetVector{ID: id, Property: property, Data: data})
 	return nil
 }
 

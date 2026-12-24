@@ -7,7 +7,7 @@ import (
 	"sync"
 	"testing"
 
-	bolt "go.etcd.io/bbolt"
+	bolt "github.com/mstrYoda/goraphdb/internal/bbolt"
 )
 
 func TestShardBoltTuningOptionsAndReopen(t *testing.T) {

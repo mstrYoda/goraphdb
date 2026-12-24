@@ -10,8 +10,8 @@ import (
 	"fmt"
 	"sync"
 
+	bolt "github.com/mstrYoda/goraphdb/internal/bbolt"
 	"github.com/vmihailenco/msgpack/v5"
-	bolt "go.etcd.io/bbolt"
 )
 
 // ---------------------------------------------------------------------------
@@ -410,6 +410,9 @@ func (f *fsmApply) applyOp(op RaftOp, res *RaftResult) error {
 	case OpUpdateEdge:
 		var p WALUpdateEdge
 		return decodeThen(op.Payload, &p, func() error { return f.updateEdge(p.ID, p.Props) })
+	case OpSetVector:
+		var p WALSetVector
+		return decodeThen(op.Payload, &p, func() error { return setVectorInTx(f.tx, p.ID, p.Property, p.Data) })
 	case OpAddLabel:
 		var p WALAddLabel
 		return decodeThen(op.Payload, &p, func() error { return f.addLabels(p.ID, p.Labels) })
@@ -545,12 +548,9 @@ func (f *fsmApply) updateNode(id NodeID, props Props, merge bool) error {
 	}
 	newProps := props
 	if merge {
-		newProps = make(Props, len(oldProps)+len(props))
-		for k, v := range oldProps {
-			newProps[k] = v
-		}
-		for k, v := range props {
-			newProps[k] = v
+		newProps = mergeProps(oldProps, props)
+		if err := deleteNilVectors(tx, id, props); err != nil {
+			return err
 		}
 	}
 	labels := loadLabels(tx, id)
@@ -626,6 +626,9 @@ func (f *fsmApply) detachDeleteNode(id NodeID) error {
 			return err
 		}
 	}
+	if err := deleteNodeVectors(tx, id); err != nil {
+		return err
+	}
 	if err := tx.Bucket(bucketNodes).Delete(prefix); err != nil {
 		return err
 	}
@@ -683,54 +686,11 @@ func (f *fsmApply) addLabels(id NodeID, labels []string) error {
 }
 
 func (f *fsmApply) removeLabels(id NodeID, labels []string) error {
-	db, tx := f.db, f.tx
-	props, err := f.nodeProps(id)
-	if err != nil {
-		return err
+	removed, err := f.db.removeLabelsInTx(f.tx, id, labels)
+	if err == nil && removed {
+		f.touch(id)
 	}
-	existing := loadLabels(tx, id)
-	remove := make(map[string]bool, len(labels))
-	for _, l := range labels {
-		remove[l] = true
-	}
-	var kept, removed []string
-	for _, l := range existing {
-		if remove[l] {
-			removed = append(removed, l)
-		} else {
-			kept = append(kept, l)
-		}
-	}
-	if len(removed) == 0 {
-		return nil
-	}
-	// Unique constraints are scoped to a label: the node no longer holds the
-	// values for labels it lost.
-	if err := db.unindexUniqueConstraints(tx, id, removed, props); err != nil {
-		return err
-	}
-	key := encodeNodeID(id)
-	if len(kept) == 0 {
-		if err := tx.Bucket(bucketNodeLabels).Delete(key); err != nil {
-			return err
-		}
-	} else {
-		data, err := marshalSorted(kept)
-		if err != nil {
-			return err
-		}
-		if err := tx.Bucket(bucketNodeLabels).Put(key, data); err != nil {
-			return err
-		}
-	}
-	idx := tx.Bucket(bucketIdxNodeLabel)
-	for _, l := range removed {
-		if err := idx.Delete(encodeLabelIndexKey(l, id)); err != nil {
-			return err
-		}
-	}
-	f.touch(id)
-	return nil
+	return err
 }
 
 // ---------------------------------------------------------------------------
@@ -812,14 +772,7 @@ func (f *fsmApply) updateEdge(id EdgeID, props Props) error {
 	if err != nil {
 		return err
 	}
-	merged := make(Props, len(e.Props)+len(props))
-	for k, v := range e.Props {
-		merged[k] = v
-	}
-	for k, v := range props {
-		merged[k] = v
-	}
-	e.Props = merged
+	e.Props = mergeProps(e.Props, props)
 	data, err := encodeEdge(e)
 	if err != nil {
 		return err
@@ -1050,7 +1003,12 @@ func (db *DB) discoverSchema() {
 		db.discoverIndexes()
 		db.discoverCompositeIndexes()
 	}
-	_ = primary.view(func(tx *bolt.Tx) error {
+	db.loadSchema()
+}
+
+// loadSchema registers the index definitions stored in bucketSchema.
+func (db *DB) loadSchema() {
+	_ = db.primaryShard().view(func(tx *bolt.Tx) error {
 		return tx.Bucket(bucketSchema).ForEach(func(k, _ []byte) error {
 			key := string(k)
 			switch {

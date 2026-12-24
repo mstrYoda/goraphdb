@@ -7,7 +7,7 @@ import (
 	"runtime"
 	"sync"
 
-	bolt "go.etcd.io/bbolt"
+	bolt "github.com/mstrYoda/goraphdb/internal/bbolt"
 )
 
 // parallelLabelScanThreshold is the minimum node-ID space before a label scan

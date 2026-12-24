@@ -8,7 +8,7 @@ import (
 	"testing"
 	"time"
 
-	bolt "go.etcd.io/bbolt"
+	bolt "github.com/mstrYoda/goraphdb/internal/bbolt"
 )
 
 func measureRawSyncCommit(t *testing.T, db *DB) time.Duration {

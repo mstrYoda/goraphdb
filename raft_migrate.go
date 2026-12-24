@@ -5,7 +5,7 @@ import (
 	"os"
 	"path/filepath"
 
-	bolt "go.etcd.io/bbolt"
+	bolt "github.com/mstrYoda/goraphdb/internal/bbolt"
 )
 
 // ---------------------------------------------------------------------------
@@ -122,6 +122,17 @@ func MigrateToRaft(srcDir string, srcOpts Options, dstDir string) (MigrationStat
 		st.Nodes += n
 		if err != nil {
 			return st, fmt.Errorf("graphdb: migrate: nodes: %w", err)
+		}
+	}
+	for _, s := range src.shards {
+		_, err := copyBucket(s, bucketVectors, dst, func(f *fsmApply, _ *bolt.Tx, k, v []byte) error {
+			if len(k) <= 9 {
+				return fmt.Errorf("damaged key %x", k)
+			}
+			return setVectorInTx(f.tx, decodeNodeID(k[len(k)-8:]), string(k[:len(k)-9]), v)
+		})
+		if err != nil {
+			return st, fmt.Errorf("graphdb: migrate: vectors: %w", err)
 		}
 	}
 	for _, s := range src.shards {

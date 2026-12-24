@@ -8,8 +8,10 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"math"
 	"net/http"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -186,10 +188,42 @@ func (r *Router) QueryWithParams(ctx context.Context, query string, params map[s
 	}
 
 	if errors.Is(err, graphdb.ErrReadOnlyReplica) {
-		return r.forwardCypherQuery(ctx, CypherQueryRequest{Query: query, Params: params})
+		return r.forwardCypherQuery(ctx, CypherQueryRequest{Query: query, Params: forwardParams(params)})
 	}
 
 	return nil, err
+}
+
+// forwardParams prepares parameters for JSON: encoding/json writes the float
+// 5.0 as "5", which the leader would then store as an integer.
+func forwardParams(params map[string]any) map[string]any {
+	out := make(map[string]any, len(params))
+	for k, v := range params {
+		out[k] = forwardParam(v)
+	}
+	return out
+}
+
+func forwardParam(v any) any {
+	switch x := v.(type) {
+	case float64:
+		if x == math.Trunc(x) && !math.IsInf(x, 0) {
+			s := strconv.FormatFloat(x, 'g', -1, 64)
+			if !strings.ContainsAny(s, ".e") {
+				s += ".0"
+			}
+			return json.Number(s)
+		}
+	case map[string]any:
+		return forwardParams(x)
+	case []any:
+		out := make([]any, len(x))
+		for i := range x {
+			out[i] = forwardParam(x[i])
+		}
+		return out
+	}
+	return v
 }
 
 // ---------------------------------------------------------------------------

@@ -56,7 +56,7 @@ import (
 	"fmt"
 	"sort"
 
-	bolt "go.etcd.io/bbolt"
+	bolt "github.com/mstrYoda/goraphdb/internal/bbolt"
 )
 
 // ErrUniqueConstraintViolation is returned when a write would create a

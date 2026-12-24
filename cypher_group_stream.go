@@ -4,7 +4,7 @@ import (
 	"context"
 	"strings"
 
-	bolt "go.etcd.io/bbolt"
+	bolt "github.com/mstrYoda/goraphdb/internal/bbolt"
 )
 
 // tryExecGroupedSingleHopLimit handles the common aggregation shape

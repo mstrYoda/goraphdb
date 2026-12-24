@@ -7,8 +7,8 @@ import (
 	"fmt"
 	"math"
 
+	bolt "github.com/mstrYoda/goraphdb/internal/bbolt"
 	"github.com/vmihailenco/msgpack/v5"
-	bolt "go.etcd.io/bbolt"
 )
 
 // Ordered/range property index.

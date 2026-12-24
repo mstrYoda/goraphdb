@@ -25,6 +25,26 @@ func (c *Client) Query(ctx context.Context, cypher string) (*CypherResult, error
 	return c.queryCypher(ctx, cypher, false)
 }
 
+// QueryWithParams executes a Cypher query, read or write, with $param
+// placeholders bound to params. Prefer it over building query strings: values
+// need no escaping and the server parses the query only once.
+//
+//	client.QueryWithParams(ctx, `CREATE (p:Person {name: $name})`, goraphdb.Props{"name": "Alice"})
+func (c *Client) QueryWithParams(ctx context.Context, cypher string, params Props) (*CypherResult, error) {
+	body := map[string]any{"query": cypher, "params": params}
+	var result CypherResult
+	var err error
+	if c.cfg.binaryQueries {
+		err = c.doMsgpack(ctx, http.MethodPost, "/api/cypher/binary", body, &result)
+	} else {
+		err = c.doJSON(ctx, http.MethodPost, "/api/cypher", body, &result)
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &result, nil
+}
+
 // QueryBinary executes a Cypher query and decodes the compact msgpack response
 // from /api/cypher/binary.
 func (c *Client) QueryBinary(ctx context.Context, cypher string) (*CypherResult, error) {

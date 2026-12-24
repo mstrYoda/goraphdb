@@ -12,7 +12,7 @@ canonical offline import path, builds equivalent indexes, and then measures:
 - **Bulk load** — wall-clock load time plus post-load index build time and disk/RAM footprint.
 - **Read latency** — closed-loop sequential client (concurrency 1), warmup + timed window,
   reporting p50/p90/p95/p99/max and min/mean.
-- **Read throughput** — 16 concurrent workers, same query pool, reporting ops/s and
+- **Read throughput** — 16 concurrent workers, same queries, reporting ops/s and
   per-operation latency percentiles under concurrency.
 - **Write latency & throughput** — same methodology for create / update / MERGE / edge-create.
 - **Cypher feature coverage** — one request per feature (aggregations, DISTINCT, WITH,
@@ -23,9 +23,10 @@ canonical offline import path, builds equivalent indexes, and then measures:
 
 ## Results
 
-The latest full three-engine run (2026-12-20, with a final goraphdb rerun after
-scan optimizations; `WARMUP=1s DURATION=5s CONCURRENCY=16`) is stored in
-`bench/results/`; previous rounds are preserved in dated `bench/results/2026-*/`
+The current numbers are in `bench/results/2026-12-24-page-log/` (median of 3 rounds,
+`ROUNDS=3 WARMUP=1s DURATION=2s CONCURRENCY=16`), analysed in
+[`docs/benchmarks/2026-12-24-page-log-benchmark.md`](../docs/benchmarks/2026-12-24-page-log-benchmark.md).
+The files below are from the last run of the old harness, whose writes are not comparable; previous rounds are preserved in dated `bench/results/2026-*/`
 archive directories (see `results/README.md`):
 
 | File | Contents |
@@ -66,25 +67,28 @@ many rows unless `LIMIT 50` is used, which the query suite applies.
 
 ## Query suite
 
-Queries use a pool of 16 inline-literal variants per template (e.g. `Person_0` ..
-`Person_15`). Warmup and measurement cycle through all variants, so all engines see hot
-query-plan caches and parameter-like locality without any driver-specific parameter
-binding differences. Unless noted, all engines execute the identical logical Cypher.
+Every engine runs the same query text with bound parameters. Keys are drawn at random
+from all 100,000 persons (`KEYS=16` keeps all data hot instead). Before reads and before
+writes, 16 workers cycle through all queries for 10 s, which gives a JVM time to compile.
+
+AGE takes parameters through server-side prepared statements. PostgreSQL's cached generic
+plan is faster for single-node lookups but scans for relationship patterns, so the harness
+lets AGE plan those on every call. Both choices give AGE its faster result.
 
 ### Reads (13)
 
 | ID | Query template | Expected rows |
 | --- | --- | --- |
-| `point_name` | `MATCH (p:Person {name: "Person_v"}) RETURN p.name` | 1 |
-| `point_id` | `MATCH (p:Person {id: v}) RETURN p.name` | 1 |
-| `where_name` | `MATCH (p:Person) WHERE p.name = "Person_v" RETURN p.name` | 1 |
-| `one_hop` | `MATCH (p:Person {name: "Person_v"})-[:FOLLOWS]->(f) RETURN f.name LIMIT 20` | 5 |
-| `two_hop` | `MATCH (p:Person {name: "Person_v"})-[:FOLLOWS*2..2]->(x) RETURN x.name LIMIT 50` | ≥1 (validated ≤50) |
-| `three_hop` | `MATCH (a:Person {name: "Person_v"})-[:FOLLOWS*3..3]->(x) RETURN x.name LIMIT 50` | ≥1 |
-| `var_len_1_2` | `MATCH (p:Person {name: "Person_v"})-[:FOLLOWS*1..2]->(x) RETURN x.name LIMIT 50` | ≥1 |
-| `neighborhood` | `MATCH (p:Person {name: "Person_v"})-[r]->(n) RETURN type(r), n.name LIMIT 50` | 6 |
-| `acted_in` | `MATCH (p:Person {name: "Person_v"})-[:ACTED_IN]->(m:Movie) RETURN m.title LIMIT 20` | 1 (v=0..15) |
-| `optional_match` | `MATCH (p:Person {name: "Person_v"}) OPTIONAL MATCH (p)-[:ACTED_IN]->(m:Movie) RETURN m.title` | 1 |
+| `point_name` | `MATCH (p:Person {name: $name}) RETURN p.name` | 1 |
+| `point_id` | `MATCH (p:Person {id: $id}) RETURN p.name` | 1 |
+| `where_name` | `MATCH (p:Person) WHERE p.name = $name RETURN p.name` | 1 |
+| `one_hop` | `MATCH (p:Person {name: $name})-[:FOLLOWS]->(f) RETURN f.name LIMIT 20` | 5 |
+| `two_hop` | `MATCH (p:Person {name: $name})-[:FOLLOWS*2..2]->(x) RETURN x.name LIMIT 50` | ≥1 (validated ≤50) |
+| `three_hop` | `MATCH (a:Person {name: $name})-[:FOLLOWS*3..3]->(x) RETURN x.name LIMIT 50` | ≥1 |
+| `var_len_1_2` | `MATCH (p:Person {name: $name})-[:FOLLOWS*1..2]->(x) RETURN x.name LIMIT 50` | ≥1 |
+| `neighborhood` | `MATCH (p:Person {name: $name})-[r]->(n) RETURN type(r), n.name LIMIT 50` | 5–6 |
+| `acted_in` | `MATCH (p:Person {name: $name})-[:ACTED_IN]->(m:Movie) RETURN m.title LIMIT 20` | 1 (persons 0..49999) |
+| `optional_match` | `MATCH (p:Person {name: $name}) OPTIONAL MATCH (p)-[:ACTED_IN]->(m:Movie) RETURN m.title` | 1 |
 | `label_scan` | `MATCH (p:Person) RETURN p.name LIMIT 20` | 20 |
 | `filter_scan` | `MATCH (p:Person) WHERE p.age > 50 RETURN p.name LIMIT 20` | 20 |
 | `order_limit` | `MATCH (p:Person) RETURN p.name, p.age ORDER BY p.age DESC LIMIT 10` | 10 |
@@ -102,18 +106,23 @@ Notes:
 
 ### Writes (4)
 
-The write lane uses the same 16-variant pool; each worker walks a disjoint slice of the
-pool during the concurrent phase, avoiding artificial same-row lock contention between
-workers while keeping all variants hot.
+Each write uses a random person and **a value that was never written before**. This
+matters: Neo4j is three to four times faster when a `SET` does not change the value, and the
+harness up to 2026-12-23 wrote the same 16 values over and over. Older `set_prop` and
+`merge_upsert` results are therefore not comparable. A write must report exactly one row,
+so an engine that does nothing fails validation instead of looking fast.
 
-| ID | Goraphdb / Neo4j / AGE logical operation |
+| ID | Query |
 | --- | --- |
-| `create_node` | `CREATE (e:Event {k: "k_v", v: v}) RETURN e.k` |
-| `set_prop` | `MATCH (p:Person {name: "Person_v"}) SET p.age = 20+v RETURN p.name` |
-| `merge_upsert` | `MERGE (p:Person {name: "Person_v"}) ON MATCH SET p.age = 20+v RETURN p.name` (unsupported by AGE 1.7) |
-| `create_edge` | `MATCH (a:Person {name: "Person_v"}) MATCH (b:Person {name: "Person_{(v+1)%16}"}) CREATE (a)-[:FOLLOWS {since: 2026}]->(b) RETURN 1` |
+| `create_node` | `CREATE (e:Event {k: $k, v: $v}) RETURN e.k` |
+| `set_prop` | `MATCH (p:Person {name: $name}) SET p.age = $age RETURN p.name` |
+| `merge_upsert` | `MERGE (p:Person {name: $name}) ON MATCH SET p.age = $age RETURN p.name` (unsupported by AGE 1.7) |
+| `create_edge` | `MATCH (a:Person {name: $a}) MATCH (b:Person {name: $b}) CREATE (a)-[:FOLLOWS {since: 2026}]->(b) RETURN 1` |
 
-All three engines execute the same Cypher text for `create_edge`.
+### Mixed workload
+
+16 workers, 80% reads (`point_name` and `one_hop`) and 20% `set_prop`, reported
+separately as `mixed.reads` and `mixed.writes`.
 
 ### Feature coverage (13)
 
@@ -122,15 +131,14 @@ Each feature query is executed once after the timed phases:
 `count_nodes`, `group_by`, `distinct`, `with_agg`, `unwind`, `collect`, `shortest_path`,
 `contains`, `range_where`, `create_path`, `merge_create`, `update_prop`, `delete_node`.
 
-`delete_node` removes `Event` nodes created during the write phase (`k_0`); returned row
-counts reflect what the engine reports for `RETURN 1` per deleted row.
+`delete_node` removes at most one `Event` node created during the write phase (`k_1`).
 
 ### Stress probe
 
 After the timed phases, 4 workers repeatedly run
-`MATCH (p:Person {name: "Person_0"}) SET p.age = 20+w RETURN p.name` for 1s
+`MATCH (p:Person {name: $name}) SET p.age = $age RETURN p.name` on `Person_0` for 1s
 (`stress.overlapping_set` in the JSON). This intentionally targets the same vertex to
-expose concurrency-control behavior that the disjoint-variant throughput phase avoids.
+expose concurrency-control behavior that random keys mostly avoid.
 
 ## Load paths and index setup
 
@@ -166,6 +174,10 @@ cd bench
 # backends sequentially on fresh volumes):
 WARMUP=1s DURATION=5s CONCURRENCY=16 ./run.sh all
 
+# Publishable numbers: 3 rounds on fresh volumes, engines alternating. Every round is kept
+# in $RESULTS/round-N; $RESULTS/<backend>.json holds the medians.
+ROUNDS=3 RESULTS=results/my-run DURATION=2s ./run.sh all
+
 # Or one backend:
 ./run.sh goraphdb
 ./run.sh neo4j
@@ -173,8 +185,8 @@ WARMUP=1s DURATION=5s CONCURRENCY=16 ./run.sh all
 ```
 
 Environment overrides: `WARMUP` (default `1s`), `DURATION` (default `3s`),
-`CONCURRENCY` (default `16`). The committed final results used
-`WARMUP=1s DURATION=5s CONCURRENCY=16`.
+`CONCURRENCY` (default `16`), `KEYS` (default `100000`), `ROUNDS` (default `1`), `RESULTS`
+(default `results`).
 
 Individual harness invocations (useful for debugging; requires a running backend):
 

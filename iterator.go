@@ -5,7 +5,7 @@ import (
 	"fmt"
 	"sort"
 
-	bolt "go.etcd.io/bbolt"
+	bolt "github.com/mstrYoda/goraphdb/internal/bbolt"
 )
 
 // RowIterator is a lazy, pull-based iterator over Cypher query result rows.
@@ -45,35 +45,10 @@ type RowIterator interface {
 // time without full materialization, giving O(1) memory and fast time-to-first-row.
 //
 // The caller MUST call Close() on the returned iterator.
+//
+// Only read queries can be streamed; writes are rejected.
 func (db *DB) CypherStream(ctx context.Context, query string) (RowIterator, error) {
-	if db.isClosed() {
-		return nil, fmt.Errorf("graphdb: database is closed")
-	}
-
-	return safeExecuteResult(func() (RowIterator, error) {
-		ctx, cancel := db.governor.wrapContext(ctx)
-		// NOTE: we do NOT defer cancel() here because the iterator may outlive
-		// this function. The cancel will fire when the context's timeout expires
-		// or the parent context is cancelled, which is the desired behavior.
-		_ = cancel
-
-		ast := db.cache.get(query)
-		if ast == nil {
-			parsed, err := parseCypher(query)
-			if err != nil {
-				cancel()
-				return nil, err
-			}
-			if parsed.write != nil {
-				cancel()
-				return nil, fmt.Errorf("graphdb: CypherStream does not support CREATE queries")
-			}
-			ast = parsed.read
-			db.cache.put(query, ast)
-		}
-
-		return db.buildIterator(ctx, ast)
-	})
+	return db.CypherStreamWithParams(ctx, query, nil)
 }
 
 // CypherStreamWithParams is the parameterized version of CypherStream.
@@ -83,32 +58,23 @@ func (db *DB) CypherStreamWithParams(ctx context.Context, query string, params m
 	}
 
 	return safeExecuteResult(func() (RowIterator, error) {
+		parsed, err := db.parseCached(query)
+		if err != nil {
+			return nil, err
+		}
+		if parsed.isWrite() {
+			return nil, fmt.Errorf("graphdb: CypherStream does not support write queries")
+		}
+		if parsed, err = parsed.bind(db, params); err != nil {
+			return nil, err
+		}
+
+		// NOTE: the context is not cancelled here because the iterator may
+		// outlive this function. It ends when the timeout expires or the
+		// parent context is cancelled, which is the desired behavior.
 		ctx, cancel := db.governor.wrapContext(ctx)
-		_ = cancel // see CypherStream comment about iterator lifetime
-
-		ast := db.cache.get(query)
-		if ast == nil {
-			parsed, err := parseCypher(query)
-			if err != nil {
-				cancel()
-				return nil, err
-			}
-			if parsed.write != nil {
-				cancel()
-				return nil, fmt.Errorf("graphdb: CypherStreamWithParams does not support CREATE queries")
-			}
-			ast = parsed.read
-			db.cache.put(query, ast)
-		}
-
-		resolved := cloneCypherQuery(ast)
-		if len(params) > 0 {
-			if err := resolveParams(resolved, params); err != nil {
-				cancel()
-				return nil, err
-			}
-		}
-		return db.buildIterator(ctx, resolved)
+		_ = cancel
+		return db.buildIterator(ctx, parsed.read)
 	})
 }
 
@@ -124,9 +90,9 @@ func (db *DB) buildIterator(ctx context.Context, q *CypherQuery) (RowIterator, e
 		return newSliceIterator(result.Columns, result.Rows), nil
 	}
 
-	// OPTIONAL MATCH, row pipelines, multi-part/multi-stage MATCH and SKIP
-	// fall back to materialized execution so they share full engine semantics.
-	if q.OptionalMatch != nil || q.hasRowPipeline() || q.Skip > 0 ||
+	// OPTIONAL MATCH, row pipelines, multi-part/multi-stage MATCH, SKIP and
+	// LIMIT 0 fall back to materialized execution so they share full engine semantics.
+	if q.OptionalMatch != nil || q.hasRowPipeline() || q.Skip > 0 || q.ZeroLimit ||
 		len(q.Match.Parts) > 0 || len(q.ExtraMatches) > 0 || q.With != nil || q.Unwind != nil {
 		result, err := db.executeCypherNormal(ctx, q)
 		if err != nil {

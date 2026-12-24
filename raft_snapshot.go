@@ -7,10 +7,9 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"path/filepath"
 	"sync"
 
-	bolt "go.etcd.io/bbolt"
+	bolt "github.com/mstrYoda/goraphdb/internal/bbolt"
 )
 
 // ---------------------------------------------------------------------------
@@ -127,28 +126,24 @@ func (db *DB) RestoreRaftSnapshot(r io.Reader) error {
 	db.raftFSM.mu.Lock()
 	defer db.raftFSM.mu.Unlock()
 	s.swapMu.Lock()
-	if err := s.bdb().Close(); err != nil {
-		s.swapMu.Unlock()
-		os.Remove(tmp)
-		return fmt.Errorf("graphdb: restore: close: %w", err)
-	}
-	if err := os.Rename(tmp, s.path); err != nil {
-		// Keep serving the old file.
-		if old, oerr := bolt.Open(s.path, 0600, s.boltOpts); oerr == nil {
-			tuneBolt(old, s.boltOpts.NoSync)
-			s.handle.Store(old)
-		}
-		s.swapMu.Unlock()
-		return fmt.Errorf("graphdb: restore: rename: %w", err)
-	}
-	syncDir(filepath.Dir(s.path))
-	nb, err := bolt.Open(s.path, 0600, s.boltOpts)
-	if err != nil {
+	old, err := s.swapFile(tmp)
+	if errors.Is(err, errSwapped) {
 		s.swapMu.Unlock()
 		db.raftFatal(fmt.Errorf("reopen after restore: %w", err))
 	}
-	tuneBolt(nb, s.boltOpts.NoSync)
-	s.handle.Store(nb)
+	if err != nil {
+		s.swapMu.Unlock()
+		return fmt.Errorf("graphdb: restore: %w", err) // still serving the old file
+	}
+	if old != nil {
+		// Waits for reads that still use the old file; the restore does not
+		// have to.
+		go func() {
+			if err := old.Close(); err != nil {
+				db.log.Error("raft snapshot: closing the replaced file", "error", err)
+			}
+		}()
+	}
 	if err := s.initBuckets(); err != nil {
 		s.swapMu.Unlock()
 		db.raftFatal(err)

@@ -4,8 +4,8 @@ import (
 	"bytes"
 	"fmt"
 
+	bolt "github.com/mstrYoda/goraphdb/internal/bbolt"
 	"github.com/vmihailenco/msgpack/v5"
-	bolt "go.etcd.io/bbolt"
 )
 
 // txReader caches bucket handles and cursors for one read transaction.

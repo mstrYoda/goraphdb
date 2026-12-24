@@ -3,7 +3,7 @@ package graphdb
 import (
 	"fmt"
 
-	bolt "go.etcd.io/bbolt"
+	bolt "github.com/mstrYoda/goraphdb/internal/bbolt"
 )
 
 // NodePage holds a page of nodes returned by cursor-based pagination.

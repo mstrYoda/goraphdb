@@ -6,7 +6,7 @@ import (
 	"fmt"
 	"sort"
 
-	bolt "go.etcd.io/bbolt"
+	bolt "github.com/mstrYoda/goraphdb/internal/bbolt"
 )
 
 // AddEdge creates a directed, labeled edge from one node to another.
@@ -496,6 +496,7 @@ func (db *DB) deleteEdgeInternal(edge *Edge) error {
 }
 
 // UpdateEdge updates the properties of an existing edge (merge).
+// A nil value removes the property.
 func (db *DB) UpdateEdge(id EdgeID, props Props) error {
 	if db.isClosed() {
 		return fmt.Errorf("graphdb: database is closed")
@@ -514,12 +515,7 @@ func (db *DB) UpdateEdge(id EdgeID, props Props) error {
 	}
 
 	// Merge props.
-	if edge.Props == nil {
-		edge.Props = make(Props)
-	}
-	for k, v := range props {
-		edge.Props[k] = v
-	}
+	edge.Props = mergeProps(edge.Props, props)
 
 	s := db.shardForEdge(edge.From)
 	err = s.writeUpdate(context.Background(), func(tx *bolt.Tx) error {

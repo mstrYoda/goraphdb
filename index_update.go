@@ -3,7 +3,7 @@ package graphdb
 import (
 	"reflect"
 
-	bolt "go.etcd.io/bbolt"
+	bolt "github.com/mstrYoda/goraphdb/internal/bbolt"
 )
 
 func changedProps(oldProps, newProps Props) map[string]bool {

@@ -3,7 +3,7 @@ package graphdb
 import (
 	"bytes"
 
-	bolt "go.etcd.io/bbolt"
+	bolt "github.com/mstrYoda/goraphdb/internal/bbolt"
 )
 
 // orderedLookupSequentialGap is the largest ID gap for which a reused cursor

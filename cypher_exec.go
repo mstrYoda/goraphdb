@@ -6,12 +6,14 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
+	"slices"
 	"sort"
 	"strings"
 	"time"
 	"unicode/utf8"
 
-	bolt "go.etcd.io/bbolt"
+	bolt "github.com/mstrYoda/goraphdb/internal/bbolt"
 )
 
 // errLimitReached is a sentinel used to stop ForEachNode early when LIMIT is satisfied.
@@ -43,84 +45,66 @@ type CypherResult struct {
 //
 // Identical read query strings are cached after the first parse (lock-free).
 // Safe for concurrent use.
+//
+// A query that uses $parameters must be run with CypherWithParams.
 func (db *DB) Cypher(ctx context.Context, query string) (*CypherResult, error) {
-	if db.isClosed() {
-		return nil, fmt.Errorf("graphdb: database is closed")
+	return db.CypherWithParams(ctx, query, nil)
+}
+
+// runParsed is the single execution path for a parsed statement: it binds
+// parameters and dispatches to the read or write executor.
+func (db *DB) runParsed(ctx context.Context, query string, parsed *parsedCypher, params map[string]any) (*CypherResult, error) {
+	parsed, err := parsed.bind(db, params)
+	if err != nil {
+		return nil, err
 	}
-
-	// Panic recovery: any panic inside query execution is caught and
-	// returned as an error wrapping ErrQueryPanic, keeping the DB operational.
-	return safeExecuteResult(func() (*CypherResult, error) {
-		// Apply default query timeout if the caller didn't set a deadline.
-		ctx, cancel := db.governor.wrapContext(ctx)
-		defer cancel()
-
-		// Try cache first (read and write queries are cached).
-		ast, writeAst := db.cache.getAny(query)
-		if ast != nil {
-			return db.executeCypherRead(ctx, query, ast)
+	switch {
+	case parsed.write != nil:
+		return db.executeCypherWrite(ctx, parsed.write)
+	case parsed.merge != nil:
+		if parsed.explainOnly() {
+			return explainWrite("MERGE"), nil
 		}
-		if writeAst != nil {
-			return db.executeCypherWrite(ctx, writeAst)
-		}
-
-		// Parse — may be read or write.
-		parsed, err := parseCypher(query)
-		if err != nil {
+		return db.withQueryMetrics(func() (*CypherResult, error) {
+			return db.executeMerge(ctx, parsed.merge)
+		})
+	case parsed.isWrite() && !parsed.explainOnly():
+		// MATCH ... SET / REMOVE / DELETE
+		if err := db.writeGuard(); err != nil {
 			return nil, err
 		}
+		return db.withQueryMetrics(func() (*CypherResult, error) {
+			return db.executeCypherMutating(ctx, parsed.read)
+		})
+	}
+	return db.executeCypherRead(ctx, query, parsed.read)
+}
 
-		// CREATE query — cache and execute write path.
-		if parsed.write != nil {
-			db.cache.putWrite(query, parsed.write)
-			return db.executeCypherWrite(ctx, parsed.write)
+// withQueryMetrics runs fn and records its duration and outcome.
+func (db *DB) withQueryMetrics(fn func() (*CypherResult, error)) (*CypherResult, error) {
+	start := time.Now()
+	result, err := fn()
+	if db.metrics != nil {
+		db.metrics.QueriesTotal.Add(1)
+		db.metrics.recordQueryDuration(time.Since(start))
+		if err != nil {
+			db.metrics.QueryErrorTotal.Add(1)
 		}
+	}
+	return result, err
+}
 
-		// MERGE query — match-or-create path.
-		if parsed.merge != nil {
-			start := time.Now()
-			result, err := db.executeMerge(ctx, parsed.merge)
-			elapsed := time.Since(start)
-			if db.metrics != nil {
-				db.metrics.QueriesTotal.Add(1)
-				db.metrics.recordQueryDuration(elapsed)
-				if err != nil {
-					db.metrics.QueryErrorTotal.Add(1)
-				}
-			}
-			return result, err
-		}
-
-		// MATCH ... SET / DELETE — write path that needs writeGuard.
-		if len(parsed.read.Set) > 0 || len(parsed.read.Delete) > 0 {
-			if err := db.writeGuard(); err != nil {
-				return nil, err
-			}
-			start := time.Now()
-			result, err := db.executeCypherMutating(ctx, parsed.read)
-			elapsed := time.Since(start)
-			if db.metrics != nil {
-				db.metrics.QueriesTotal.Add(1)
-				db.metrics.recordQueryDuration(elapsed)
-				if err != nil {
-					db.metrics.QueryErrorTotal.Add(1)
-				}
-			}
-			return result, err
-		}
-
-		// MATCH query — cache the AST and execute read path.
-		db.cache.put(query, parsed.read)
-		return db.executeCypherRead(ctx, query, parsed.read)
-	})
+// explainWrite is the EXPLAIN result of a CREATE or MERGE statement.
+func explainWrite(clause string) *CypherResult {
+	return &CypherResult{Plan: &QueryPlan{
+		Root: &PlanNode{Operator: OpProduceResult, Details: clause},
+	}}
 }
 
 // executeCypherWrite runs a parsed CREATE query with metrics.
 func (db *DB) executeCypherWrite(ctx context.Context, w *CypherWrite) (*CypherResult, error) {
 	if w.Explain == ExplainOnly {
-		return &CypherResult{Plan: &QueryPlan{
-			Root: &PlanNode{Operator: OpProduceResult, Details: "CREATE"},
-		}}, nil
+		return explainWrite("CREATE"), nil
 	}
 	start := time.Now()
 	cr, err := db.executeCreate(ctx, w)
@@ -196,9 +180,10 @@ func collectMatchClauseVars(mc MatchClause, seen map[string]bool, out *[]string)
 	collectPatternVars(mc.Pattern, seen, out)
 }
 
-// collectQueryVars returns every variable needed to apply SET/DELETE and
-// evaluate the final projection of a mutating query.
-func collectQueryVars(q *CypherQuery) []string {
+// collectQueryVars returns every variable needed to apply SET/REMOVE/DELETE and
+// evaluate the final projection of a mutating query. It is an error if SET,
+// REMOVE or DELETE names a variable that the query does not match.
+func collectQueryVars(q *CypherQuery) ([]string, error) {
 	seen := make(map[string]bool)
 	var vars []string
 	collectMatchClauseVars(q.Match, seen, &vars)
@@ -209,26 +194,55 @@ func collectQueryVars(q *CypherQuery) []string {
 		collectMatchClauseVars(*q.OptionalMatch, seen, &vars)
 	}
 	for _, si := range q.Set {
-		if si.Variable != "" && !seen[si.Variable] {
-			seen[si.Variable] = true
-			vars = append(vars, si.Variable)
+		if !seen[si.Variable] {
+			return nil, fmt.Errorf("cypher exec: SET/REMOVE variable %q is not defined", si.Variable)
 		}
 	}
 	for _, v := range q.Delete {
-		if v != "" && !seen[v] {
-			seen[v] = true
-			vars = append(vars, v)
+		if !seen[v] {
+			return nil, fmt.Errorf("cypher exec: DELETE variable %q is not defined", v)
 		}
 	}
-	return vars
+	return vars, nil
 }
 
-// executeCypherMutating handles MATCH ... SET / DELETE — queries that read
+// applySetItem writes one SET or REMOVE item to cw and to the row's own copy
+// of the node or relationship.
+func applySetItem(cw cypherWriter, si *SetItem, row map[string]any) error {
+	target, err := setTarget(row, si.Variable)
+	if err != nil || target == nil {
+		return err
+	}
+	if len(si.RemoveLabels) > 0 {
+		n, ok := target.(*Node)
+		if !ok {
+			return fmt.Errorf("cypher exec: REMOVE %s:%s: a relationship has no labels", si.Variable, si.RemoveLabels[0])
+		}
+		if err := cw.removeLabels(n.ID, si.RemoveLabels); err != nil {
+			return fmt.Errorf("cypher exec: REMOVE labels of %s failed: %w", si.Variable, err)
+		}
+		n.Labels = slices.DeleteFunc(n.Labels, func(l string) bool { return slices.Contains(si.RemoveLabels, l) })
+		return nil
+	}
+	val, err := evalExpr(&si.Value, row)
+	if err != nil {
+		return fmt.Errorf("cypher exec: SET value eval: %w", err)
+	}
+	if err := writeSet(cw, target, Props{si.Property: val}); err != nil {
+		return fmt.Errorf("cypher exec: SET %s.%s failed: %w", si.Variable, si.Property, err)
+	}
+	return nil
+}
+
+// executeCypherMutating handles MATCH ... SET / REMOVE / DELETE — queries that read
 // first, then mutate. Matching is collected as full variable bindings rather
 // than projected RETURN rows, so mutations work even when RETURN does not
 // include the mutated variable (e.g. RETURN 1 or RETURN p.name).
 func (db *DB) executeCypherMutating(ctx context.Context, q *CypherQuery) (*CypherResult, error) {
-	vars := collectQueryVars(q)
+	vars, err := collectQueryVars(q)
+	if err != nil {
+		return nil, err
+	}
 
 	bindingQ := *q
 	bindingQ.Set = nil
@@ -238,6 +252,7 @@ func (db *DB) executeCypherMutating(ctx context.Context, q *CypherQuery) (*Cyphe
 	bindingQ.OrderBy = nil
 	bindingQ.Skip = 0
 	bindingQ.Limit = 0
+	bindingQ.ZeroLimit = false // LIMIT 0 hides the rows, it does not stop the write
 	bindingQ.Explain = ExplainNone
 	bindingQ.Return = ReturnClause{}
 	for _, v := range vars {
@@ -258,6 +273,7 @@ func (db *DB) executeCypherMutating(ctx context.Context, q *CypherQuery) (*Cyphe
 	// Rows may hold node objects shared with the node cache: replace them with
 	// private copies so a failed write leaves no trace and RETURN reflects SET.
 	copies := map[*Node]*Node{}
+	edges := map[EdgeID]*Edge{} // one object per edge, so every row sees a SET
 	for _, row := range bindings {
 		for k, v := range row {
 			if n, ok := v.(*Node); ok && n != nil {
@@ -268,6 +284,18 @@ func (db *DB) executeCypherMutating(ctx context.Context, q *CypherQuery) (*Cyphe
 				}
 				row[k] = c
 			}
+			if e, ok := v.(*Edge); ok && e != nil {
+				c, seen := edges[e.ID]
+				if !seen {
+					copied := *e
+					c = &copied
+					if c.Props = maps.Clone(e.Props); c.Props == nil {
+						c.Props = Props{}
+					}
+					edges[e.ID] = c
+				}
+				row[k] = c
+			}
 		}
 	}
 
@@ -275,26 +303,21 @@ func (db *DB) executeCypherMutating(ctx context.Context, q *CypherQuery) (*Cyphe
 	// are proposed together at the end (all or nothing).
 	cw := db.newCypherWriter(ctx)
 
-	// Apply SET mutations to each matched binding.
-	for _, row := range bindings {
-		for _, si := range q.Set {
-			nodeVal, ok := row[si.Variable]
-			if !ok {
-				continue
-			}
-			node, ok := nodeVal.(*Node)
-			if !ok || node == nil {
-				continue
-			}
-			val, err := evalExpr(&si.Value, row)
-			if err != nil {
-				return nil, fmt.Errorf("cypher exec: SET value eval: %w", err)
-			}
-			if err := cw.updateNode(node.ID, Props{si.Property: val}); err != nil {
-				return nil, fmt.Errorf("cypher exec: SET %s.%s failed: %w", si.Variable, si.Property, err)
-			}
-			node.Props[si.Property] = val
+	// Apply SET and REMOVE. A clause finishes for every row before the next
+	// one starts: rows may share nodes.
+	for items := q.Set; len(items) > 0; {
+		n := 1
+		for n < len(items) && items[n].Clause == items[0].Clause {
+			n++
 		}
+		for _, row := range bindings {
+			for i := range items[:n] {
+				if err := applySetItem(cw, &items[i], row); err != nil {
+					return nil, err
+				}
+			}
+		}
+		items = items[n:]
 	}
 
 	// Apply DELETE mutations.
@@ -326,13 +349,17 @@ func (db *DB) executeCypherMutating(ctx context.Context, q *CypherQuery) (*Cyphe
 		return nil, err
 	}
 
+	if len(q.Return.Items) == 0 { // no RETURN clause
+		return &CypherResult{Columns: []string{}, Rows: []map[string]any{}}, nil
+	}
 	// Project the original RETURN/ORDER BY/SKIP/LIMIT over the mutated bindings.
 	return db.projectQueryRows(q, bindings)
 }
 
 // CypherWithParams parses and executes a parameterized Cypher query.
 // Accepts a context.Context for timeout/cancellation.
-// Parameters are referenced in the query as $name and resolved from the params map.
+// Parameters are referenced in the query as $name and resolved from the params
+// map, in reads and writes alike. A $name missing from params is an error.
 //
 // Example:
 //
@@ -345,260 +372,19 @@ func (db *DB) CypherWithParams(ctx context.Context, query string, params map[str
 		return nil, fmt.Errorf("graphdb: database is closed")
 	}
 
+	// Panic recovery: any panic inside query execution is caught and
+	// returned as an error wrapping ErrQueryPanic, keeping the DB operational.
 	return safeExecuteResult(func() (*CypherResult, error) {
+		// Apply default query timeout if the caller didn't set a deadline.
 		ctx, cancel := db.governor.wrapContext(ctx)
 		defer cancel()
 
-		ast := db.cache.get(query)
-		if ast == nil {
-			parsed, err := parseCypher(query)
-			if err != nil {
-				return nil, err
-			}
-			if parsed.write != nil {
-				return nil, fmt.Errorf("cypher exec: parameterized CREATE queries are not supported")
-			}
-			ast = parsed.read
-			db.cache.put(query, ast)
-		}
-
-		// Deep-copy and resolve parameters so the cached AST is not mutated.
-		resolved := cloneCypherQuery(ast)
-		if err := resolveParams(resolved, params); err != nil {
+		parsed, err := db.parseCached(query)
+		if err != nil {
 			return nil, err
 		}
-
-		start := time.Now()
-		result, err := db.executeCypher(ctx, resolved)
-		elapsed := time.Since(start)
-
-		if db.metrics != nil {
-			db.metrics.QueriesTotal.Add(1)
-			db.metrics.recordQueryDuration(elapsed)
-			if err != nil {
-				db.metrics.QueryErrorTotal.Add(1)
-			}
-		}
-
-		if err == nil {
-			db.slowQueryCheck(query, elapsed, len(result.Rows))
-		}
-
-		return result, err
+		return db.runParsed(ctx, query, parsed, params)
 	})
-}
-
-// resolveParams substitutes $param references in the AST with actual values.
-func resolveParams(q *CypherQuery, params map[string]any) error {
-	if err := resolveMatchClauseParams(&q.Match, params); err != nil {
-		return err
-	}
-	if q.Where != nil {
-		if err := resolveExprParams(q.Where, params); err != nil {
-			return err
-		}
-	}
-	for i := range q.ExtraMatches {
-		if err := resolveMatchClauseParams(&q.ExtraMatches[i].Match, params); err != nil {
-			return err
-		}
-		if q.ExtraMatches[i].Where != nil {
-			if err := resolveExprParams(q.ExtraMatches[i].Where, params); err != nil {
-				return err
-			}
-		}
-	}
-	if q.OptionalMatch != nil {
-		if err := resolveMatchClauseParams(q.OptionalMatch, params); err != nil {
-			return err
-		}
-	}
-	if q.OptionalWhere != nil {
-		if err := resolveExprParams(q.OptionalWhere, params); err != nil {
-			return err
-		}
-	}
-	for i := range q.Set {
-		if err := resolveExprParams(&q.Set[i].Value, params); err != nil {
-			return err
-		}
-	}
-
-	// Resolve params in WITH clause.
-	if q.With != nil {
-		for i := range q.With.Items {
-			if err := resolveExprParams(&q.With.Items[i].Expr, params); err != nil {
-				return err
-			}
-		}
-		if q.With.Where != nil {
-			if err := resolveExprParams(q.With.Where, params); err != nil {
-				return err
-			}
-		}
-		for i := range q.With.OrderBy {
-			if err := resolveExprParams(&q.With.OrderBy[i].Expr, params); err != nil {
-				return err
-			}
-		}
-	}
-
-	// Resolve params in additional WITH stages.
-	for _, w := range q.ExtraWiths {
-		if err := resolveWithParams(w, params); err != nil {
-			return err
-		}
-	}
-	if q.UnionNext != nil {
-		if err := resolveParams(q.UnionNext, params); err != nil {
-			return err
-		}
-	}
-
-	// Resolve params in UNWIND.
-	if q.Unwind != nil {
-		if err := resolveExprParams(&q.Unwind.Expr, params); err != nil {
-			return err
-		}
-	}
-
-	// Resolve params in RETURN expressions and ORDER BY.
-	for i := range q.Return.Items {
-		if err := resolveExprParams(&q.Return.Items[i].Expr, params); err != nil {
-			return err
-		}
-	}
-	for i := range q.OrderBy {
-		if err := resolveExprParams(&q.OrderBy[i].Expr, params); err != nil {
-			return err
-		}
-	}
-
-	return nil
-}
-
-func resolveWithParams(w *WithClause, params map[string]any) error {
-	if w == nil {
-		return nil
-	}
-	for i := range w.Items {
-		if err := resolveExprParams(&w.Items[i].Expr, params); err != nil {
-			return err
-		}
-	}
-	if w.Where != nil {
-		if err := resolveExprParams(w.Where, params); err != nil {
-			return err
-		}
-	}
-	for i := range w.OrderBy {
-		if err := resolveExprParams(&w.OrderBy[i].Expr, params); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-func resolveMatchClauseParams(mc *MatchClause, params map[string]any) error {
-	if len(mc.Parts) > 0 {
-		for i := range mc.Parts {
-			if err := resolvePatternParams(&mc.Parts[i].Pattern, params); err != nil {
-				return err
-			}
-		}
-		return nil
-	}
-	return resolvePatternParams(&mc.Pattern, params)
-}
-
-func resolvePatternParams(pat *Pattern, params map[string]any) error {
-	for i := range pat.Nodes {
-		for k, v := range pat.Nodes[i].Props {
-			if ref, ok := v.(paramRef); ok {
-				val, exists := params[string(ref)]
-				if !exists {
-					return fmt.Errorf("graphdb: missing parameter $%s", string(ref))
-				}
-				pat.Nodes[i].Props[k] = val
-			}
-		}
-	}
-	for i := range pat.Rels {
-		for k, v := range pat.Rels[i].Props {
-			if ref, ok := v.(paramRef); ok {
-				val, exists := params[string(ref)]
-				if !exists {
-					return fmt.Errorf("graphdb: missing parameter $%s", string(ref))
-				}
-				pat.Rels[i].Props[k] = val
-			}
-		}
-	}
-	return nil
-}
-
-// resolveExprParams recursively resolves $param references in an expression tree.
-func resolveExprParams(expr *Expression, params map[string]any) error {
-	if expr == nil {
-		return nil
-	}
-
-	switch expr.Kind {
-	case ExprParam:
-		val, exists := params[expr.ParamName]
-		if !exists {
-			return fmt.Errorf("graphdb: missing parameter $%s", expr.ParamName)
-		}
-		// Replace the param expression with a literal.
-		expr.Kind = ExprLiteral
-		expr.LitValue = val
-		expr.ParamName = ""
-
-	case ExprComparison:
-		if err := resolveExprParams(expr.Left, params); err != nil {
-			return err
-		}
-		if err := resolveExprParams(expr.Right, params); err != nil {
-			return err
-		}
-
-	case ExprAnd, ExprOr, ExprList:
-		for i := range expr.Operands {
-			if err := resolveExprParams(&expr.Operands[i], params); err != nil {
-				return err
-			}
-		}
-
-	case ExprNot:
-		if err := resolveExprParams(expr.Inner, params); err != nil {
-			return err
-		}
-
-	case ExprFuncCall:
-		for i := range expr.Args {
-			if err := resolveExprParams(&expr.Args[i], params); err != nil {
-				return err
-			}
-		}
-
-	case ExprCase:
-		if err := resolveExprParams(expr.CaseOperand, params); err != nil {
-			return err
-		}
-		for i := range expr.CaseWhens {
-			if err := resolveExprParams(&expr.CaseWhens[i].When, params); err != nil {
-				return err
-			}
-			if err := resolveExprParams(&expr.CaseWhens[i].Then, params); err != nil {
-				return err
-			}
-		}
-		if err := resolveExprParams(expr.CaseElse, params); err != nil {
-			return err
-		}
-	}
-
-	return nil
 }
 
 // executeCypher runs a parsed AST against the database.
@@ -642,6 +428,11 @@ func (db *DB) executeCypherNormal(ctx context.Context, q *CypherQuery) (*CypherR
 		return db.executeCypherUnion(ctx, q)
 	}
 
+	// LIMIT 0: nothing to read. Handled here once, before any fast path.
+	if q.ZeroLimit {
+		return q.noRows(), nil
+	}
+
 	// Standalone UNWIND row source: UNWIND [...] AS x RETURN ...
 	if q.Unwind != nil && q.With == nil && len(q.Match.Pattern.Nodes) == 0 {
 		return db.projectQueryRows(q, []map[string]any{{}})
@@ -661,6 +452,9 @@ func (db *DB) executeCypherNormal(ctx context.Context, q *CypherQuery) (*CypherR
 	pat := q.Match.Pattern
 
 	if res, handled, err := db.tryExecGroupedSingleHopLimit(ctx, q); handled {
+		return res, err
+	}
+	if res, handled, err := db.tryVectorTopK(ctx, q); handled {
 		return res, err
 	}
 
@@ -2638,6 +2432,9 @@ func evalExpr(e *Expression, bindings map[string]any) (any, error) {
 		return getProperty(obj, e.Property), nil
 
 	case ExprFuncCall:
+		if isVectorFunc(e.FuncName) {
+			return evalVectorFunc(e, bindings)
+		}
 		return evalFunc(e.FuncName, e.Args, bindings)
 
 	case ExprComparison:

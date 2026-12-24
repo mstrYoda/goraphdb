@@ -4,9 +4,10 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"maps"
 
+	bolt "github.com/mstrYoda/goraphdb/internal/bbolt"
 	"github.com/vmihailenco/msgpack/v5"
-	bolt "go.etcd.io/bbolt"
 )
 
 // batchCypherWriter buffers every mutation of a standalone single-shard
@@ -27,6 +28,9 @@ const (
 	directOpAddNode directWriteOpKind = iota
 	directOpAddEdge
 	directOpUpdateNode
+	directOpUpdateEdge
+	directOpRemoveLabels
+	directOpSetVector
 	directOpDeleteNode
 	directOpDeleteEdge
 )
@@ -43,6 +47,7 @@ type directWriteOp struct {
 	nodeData  []byte // pre-encoded outside the write transaction
 	labelData []byte
 	edgeData  []byte
+	vecData   []byte // vector stored under property label
 }
 
 type directWriteStats struct {
@@ -116,6 +121,28 @@ func (d *batchCypherWriter) updateNode(id NodeID, props Props) error {
 		nodeID: id,
 		props:  props,
 	})
+	return nil
+}
+
+func (d *batchCypherWriter) updateEdge(id EdgeID, props Props) error {
+	if d.goneEdges[id] {
+		return fmt.Errorf("graphdb: edge %d not found", id)
+	}
+	d.ops = append(d.ops, directWriteOp{kind: directOpUpdateEdge, edgeID: id, props: maps.Clone(props)})
+	return nil
+}
+
+func (d *batchCypherWriter) removeLabels(id NodeID, labels []string) error {
+	d.ops = append(d.ops, directWriteOp{kind: directOpRemoveLabels, nodeID: id, labels: labels})
+	return nil
+}
+
+func (d *batchCypherWriter) setVector(id NodeID, property string, v Vector) error {
+	data, err := encodeVector(v)
+	if err != nil {
+		return err
+	}
+	d.ops = append(d.ops, directWriteOp{kind: directOpSetVector, nodeID: id, label: property, vecData: data})
 	return nil
 }
 
@@ -289,13 +316,10 @@ func (db *DB) applyDirectWriteOp(tx *bolt.Tx, op *directWriteOp, stats *directWr
 			return err
 		}
 		labels := loadLabels(tx, op.nodeID)
-		newProps := make(Props, len(oldProps)+len(op.props))
-		for k, v := range oldProps {
-			newProps[k] = v
+		if err := deleteNilVectors(tx, op.nodeID, op.props); err != nil {
+			return err
 		}
-		for k, v := range op.props {
-			newProps[k] = v
-		}
+		newProps := mergeProps(oldProps, op.props)
 		if len(labels) > 0 {
 			if err := db.checkUniqueConstraintsInTx(tx, labels, newProps, op.nodeID); err != nil {
 				return err
@@ -309,6 +333,32 @@ func (db *DB) applyDirectWriteOp(tx *bolt.Tx, op *directWriteOp, stats *directWr
 			return err
 		}
 		if err := db.updateNodePropsAndIndexes(tx, op.nodeID, labels, oldProps, newProps); err != nil {
+			return err
+		}
+		stats.touched = append(stats.touched, op.nodeID)
+		stats.updatedNodes = append(stats.updatedNodes, op.nodeID)
+
+	case directOpUpdateEdge:
+		edgeBucket := tx.Bucket(bucketEdges)
+		data := edgeBucket.Get(encodeEdgeID(op.edgeID))
+		if data == nil {
+			return fmt.Errorf("graphdb: edge %d not found", op.edgeID)
+		}
+		edge, err := decodeEdge(data)
+		if err != nil {
+			return err
+		}
+		edge.Props = mergeProps(edge.Props, op.props)
+		if data, err = encodeEdge(edge); err != nil {
+			return err
+		}
+		return edgeBucket.Put(encodeEdgeID(op.edgeID), data)
+
+	case directOpSetVector:
+		return setVectorInTx(tx, op.nodeID, op.label, op.vecData)
+
+	case directOpRemoveLabels:
+		if _, err := db.removeLabelsInTx(tx, op.nodeID, op.labels); err != nil {
 			return err
 		}
 		stats.touched = append(stats.touched, op.nodeID)
@@ -379,6 +429,9 @@ func (db *DB) applyDirectWriteOp(tx *bolt.Tx, op *directWriteOp, stats *directWr
 				_ = idxBucket.Delete(encodeLabelIndexKey(l, op.nodeID))
 			}
 			_ = tx.Bucket(bucketNodeLabels).Delete(key)
+		}
+		if err := deleteNodeVectors(tx, op.nodeID); err != nil {
+			return err
 		}
 		if err := nodeBucket.Delete(key); err != nil {
 			return err

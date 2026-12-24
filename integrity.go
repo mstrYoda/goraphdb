@@ -3,7 +3,7 @@ package graphdb
 import (
 	"fmt"
 
-	bolt "go.etcd.io/bbolt"
+	bolt "github.com/mstrYoda/goraphdb/internal/bbolt"
 )
 
 // IntegrityError describes a single data corruption issue found during verification.

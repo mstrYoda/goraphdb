@@ -127,7 +127,7 @@ func buildPlan(q *CypherQuery, db *DB) *PlanNode {
 	if len(q.OrderBy) > 0 {
 		top = &PlanNode{Operator: OpSort, Details: formatOrderBy(q.OrderBy), Children: []*PlanNode{top}}
 	}
-	if q.Limit > 0 {
+	if q.Limit > 0 || q.ZeroLimit {
 		top = &PlanNode{Operator: OpLimitOp, Details: fmt.Sprintf("%d", q.Limit), Children: []*PlanNode{top}}
 	}
 

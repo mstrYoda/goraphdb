@@ -4,7 +4,7 @@ import (
 	"context"
 	"fmt"
 
-	bolt "go.etcd.io/bbolt"
+	bolt "github.com/mstrYoda/goraphdb/internal/bbolt"
 )
 
 // AddNode creates a new node with the given arbitrary properties.
@@ -285,7 +285,8 @@ func (db *DB) getNodeMode(id NodeID, shared bool) (*Node, error) {
 }
 
 // UpdateNode updates the properties of an existing node.
-// The update is a merge: existing properties are kept unless overwritten.
+// The update is a merge: existing properties are kept unless overwritten, and
+// a nil value removes the property or the vector of that name.
 // Secondary indexes are updated automatically for changed indexed properties.
 func (db *DB) UpdateNode(id NodeID, props Props) error {
 	if db.isClosed() {
@@ -318,13 +319,7 @@ func (db *DB) UpdateNode(id NodeID, props Props) error {
 
 		// Merge properties into a new map so oldProps remains available for
 		// diffing index changes.
-		newProps := make(Props, len(oldProps)+len(props))
-		for k, v := range oldProps {
-			newProps[k] = v
-		}
-		for k, v := range props {
-			newProps[k] = v
-		}
+		newProps := mergeProps(oldProps, props)
 
 		// Enforce unique constraints on the merged properties.
 		if len(labels) > 0 {
@@ -338,6 +333,9 @@ func (db *DB) UpdateNode(id NodeID, props Props) error {
 			return err
 		}
 		if err := b.Put(key, data); err != nil {
+			return err
+		}
+		if err := deleteNilVectors(tx, id, props); err != nil {
 			return err
 		}
 		return db.updateNodePropsAndIndexes(tx, id, labels, oldProps, newProps)
@@ -354,7 +352,8 @@ func (db *DB) UpdateNode(id NodeID, props Props) error {
 	return nil
 }
 
-// SetNodeProps replaces all properties of a node (full overwrite).
+// SetNodeProps replaces all properties of a node (full overwrite). Vectors are
+// not properties and stay.
 // Secondary indexes are updated automatically.
 func (db *DB) SetNodeProps(id NodeID, props Props) error {
 	if db.isClosed() {
@@ -469,10 +468,10 @@ func (db *DB) DeleteNode(id NodeID) error {
 			_ = tx.Bucket(bucketNodeLabels).Delete(encodeNodeID(id))
 		}
 
-		if err := b.Delete(key); err != nil {
+		if err := deleteNodeVectors(tx, id); err != nil {
 			return err
 		}
-		return nil
+		return b.Delete(key)
 	})
 	if err != nil {
 		db.log.Error("failed to delete node", "id", id, "error", err)

@@ -13,8 +13,8 @@ import (
 	"strconv"
 	"sync"
 
+	bolt "github.com/mstrYoda/goraphdb/internal/bbolt"
 	"github.com/vmihailenco/msgpack/v5"
-	bolt "go.etcd.io/bbolt"
 )
 
 func syncMapNonEmpty(m *sync.Map) bool {
@@ -36,32 +36,27 @@ func (db *DB) hasAnyNodeIndexes() bool {
 		syncMapNonEmpty(&db.uniqueConstraints)
 }
 
-// propValueEqual compares a stored property value with a lookup value,
-// avoiding string formatting for same-type scalar matches and falling back to
-// the canonical valueString comparison (preserving prior semantics).
+// propValueEqual compares a stored property value with a lookup value. Values
+// of the same scalar type are compared directly. Others are compared by their
+// canonical valueString, like a scan without an index does: a number may have
+// a different Go type than the one it is looked up with (storage returns small
+// integers as int8, for example, and Cypher literals are int64).
 func propValueEqual(actual, expected any) bool {
 	switch e := expected.(type) {
 	case string:
 		a, ok := actual.(string)
 		return ok && a == e
-	case int64:
-		a, ok := actual.(int64)
-		return ok && a == e
-	case int:
-		a, ok := actual.(int)
-		return ok && a == e
-	case int32:
-		a, ok := actual.(int32)
-		return ok && a == e
-	case uint64:
-		a, ok := actual.(uint64)
-		return ok && a == e
-	case float64:
-		a, ok := actual.(float64)
-		return ok && a == e
 	case bool:
 		a, ok := actual.(bool)
 		return ok && a == e
+	case int64:
+		if a, ok := actual.(int64); ok {
+			return a == e
+		}
+	case float64:
+		if a, ok := actual.(float64); ok {
+			return a == e
+		}
 	}
 	return valueString(actual) == valueString(expected)
 }

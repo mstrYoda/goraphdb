@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -442,8 +443,40 @@ type graphEdge struct {
 	Label string `json:"label" msgpack:"label"`
 }
 
+// paramQuerier is a WriteForwarder that can run parameterized queries.
+type paramQuerier interface {
+	QueryWithParams(ctx context.Context, query string, params map[string]any) (*graphdb.CypherResult, error)
+}
+
+// runCypher executes a query through the router if there is one (it forwards
+// writes to the leader when this node is a follower), else on the local DB.
+func (s *Server) runCypher(ctx context.Context, query string, params map[string]any) (*graphdb.CypherResult, error) {
+	switch {
+	case s.router == nil:
+		return s.db.CypherWithParams(ctx, query, params)
+	case len(params) == 0:
+		return s.router.Query(ctx, query)
+	}
+	pq, ok := s.router.(paramQuerier)
+	if !ok {
+		return nil, errors.New("query parameters are not supported by this node's router")
+	}
+	return pq.QueryWithParams(ctx, query, params)
+}
+
+// writeQueryError reports a failed query. A panic is a server bug: its stack
+// trace goes to the log, not to the client.
+func writeQueryError(w http.ResponseWriter, err error) {
+	if errors.Is(err, graphdb.ErrQueryPanic) {
+		slog.Error("query panicked", "error", err)
+		writeError(w, http.StatusInternalServerError, graphdb.ErrQueryPanic.Error())
+		return
+	}
+	writeError(w, writeErrStatus(err, 400), err.Error())
+}
+
 func (s *Server) handleCypher(w http.ResponseWriter, r *http.Request) {
-	query, err := decodeCypherQueryRequest(r)
+	query, params, err := decodeCypherQueryRequest(r)
 	if err != nil {
 		writeError(w, 400, "invalid JSON body")
 		return
@@ -455,18 +488,11 @@ func (s *Server) handleCypher(w http.ResponseWriter, r *http.Request) {
 
 	start := time.Now()
 
-	// Use router if available — it transparently forwards write queries
-	// to the leader when this node is a follower.
-	var result *graphdb.CypherResult
-	if s.router != nil {
-		result, err = s.router.Query(r.Context(), query)
-	} else {
-		result, err = s.db.Cypher(r.Context(), query)
-	}
+	result, err := s.runCypher(r.Context(), query, params)
 	elapsed := time.Since(start)
 
 	if err != nil {
-		writeError(w, writeErrStatus(err, 400), err.Error())
+		writeQueryError(w, err)
 		return
 	}
 
@@ -479,13 +505,10 @@ type cypherBatchResponse struct {
 	ExecTimeMs float64          `json:"execTimeMs" msgpack:"execTimeMs"`
 }
 
-type batchCypherQuerier interface {
-	CypherBatch(ctx context.Context, queries []string) ([]*graphdb.CypherResult, error)
-}
-
 func (s *Server) handleCypherBatch(w http.ResponseWriter, r *http.Request) {
 	var req struct {
-		Queries []string `json:"queries"`
+		Queries []string      `json:"queries"`
+		Params  []queryParams `json:"params"` // optional; params[i] belongs to queries[i]
 	}
 	if err := decodeJSONRequestBody(r, &req); err != nil {
 		writeError(w, 400, "invalid JSON body")
@@ -501,30 +524,36 @@ func (s *Server) handleCypherBatch(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	params := make([]map[string]any, len(req.Queries))
+	if req.Params != nil {
+		if len(req.Params) != len(req.Queries) {
+			writeError(w, 400, "params must have one entry per query")
+			return
+		}
+		for i, p := range req.Params {
+			params[i] = p
+		}
+	}
 
 	start := time.Now()
 	var results []*graphdb.CypherResult
 	var err error
 	if s.router != nil {
-		if bq, ok := s.router.(batchCypherQuerier); ok {
-			results, err = bq.CypherBatch(r.Context(), req.Queries)
-		} else {
-			results = make([]*graphdb.CypherResult, 0, len(req.Queries))
-			for _, q := range req.Queries {
-				res, qerr := s.router.Query(r.Context(), q)
-				if qerr != nil {
-					err = qerr
-					break
-				}
-				results = append(results, res)
+		results = make([]*graphdb.CypherResult, 0, len(req.Queries))
+		for i, q := range req.Queries {
+			res, qerr := s.runCypher(r.Context(), q, params[i])
+			if qerr != nil {
+				err = qerr
+				break
 			}
+			results = append(results, res)
 		}
 	} else {
-		results, err = s.db.CypherBatch(r.Context(), req.Queries)
+		results, err = s.db.CypherBatchWithParams(r.Context(), req.Queries, params)
 	}
 	elapsed := time.Since(start)
 	if err != nil {
-		writeError(w, writeErrStatus(err, 400), err.Error())
+		writeQueryError(w, err)
 		return
 	}
 
@@ -681,8 +710,8 @@ func nodeLabel(props map[string]any) string {
 
 func (s *Server) handleCypherStream(w http.ResponseWriter, r *http.Request) {
 	var req struct {
-		Query  string         `json:"query"`
-		Params map[string]any `json:"params"`
+		Query  string      `json:"query"`
+		Params queryParams `json:"params"`
 	}
 	if err := decodeJSONRequestBody(r, &req); err != nil {
 		writeError(w, 400, "invalid JSON body")
@@ -693,15 +722,9 @@ func (s *Server) handleCypherStream(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	var iter graphdb.RowIterator
-	var err error
-	if len(req.Params) > 0 {
-		iter, err = s.db.CypherStreamWithParams(r.Context(), req.Query, req.Params)
-	} else {
-		iter, err = s.db.CypherStream(r.Context(), req.Query)
-	}
+	iter, err := s.db.CypherStreamWithParams(r.Context(), req.Query, req.Params)
 	if err != nil {
-		writeError(w, 400, err.Error())
+		writeQueryError(w, err)
 		return
 	}
 	defer iter.Close()
@@ -768,8 +791,8 @@ func (s *Server) handleCypherPrepare(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleCypherExecute(w http.ResponseWriter, r *http.Request) {
 	var req struct {
-		StmtID string         `json:"stmt_id"`
-		Params map[string]any `json:"params"`
+		StmtID string      `json:"stmt_id"`
+		Params queryParams `json:"params"`
 	}
 	if err := decodeJSONRequestBody(r, &req); err != nil {
 		writeError(w, 400, "invalid JSON body")
@@ -792,15 +815,16 @@ func (s *Server) handleCypherExecute(w http.ResponseWriter, r *http.Request) {
 	start := time.Now()
 	var result *graphdb.CypherResult
 	var err error
-	if len(req.Params) > 0 {
-		result, err = s.db.ExecutePreparedWithParams(r.Context(), pq, req.Params)
+	if s.router != nil {
+		// The text is already in the plan cache, so this does not re-parse.
+		result, err = s.runCypher(r.Context(), pq.String(), req.Params)
 	} else {
-		result, err = s.db.ExecutePrepared(r.Context(), pq)
+		result, err = s.db.ExecutePreparedWithParams(r.Context(), pq, req.Params)
 	}
 	elapsed := time.Since(start)
 
 	if err != nil {
-		writeError(w, writeErrStatus(err, 400), err.Error())
+		writeQueryError(w, err)
 		return
 	}
 

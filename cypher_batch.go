@@ -20,6 +20,15 @@ func (w sharedBatchCypherWriter) addEdge(from, to NodeID, label string, props Pr
 func (w sharedBatchCypherWriter) updateNode(id NodeID, props Props) error {
 	return w.b.updateNode(id, props)
 }
+func (w sharedBatchCypherWriter) updateEdge(id EdgeID, props Props) error {
+	return w.b.updateEdge(id, props)
+}
+func (w sharedBatchCypherWriter) removeLabels(id NodeID, labels []string) error {
+	return w.b.removeLabels(id, labels)
+}
+func (w sharedBatchCypherWriter) setVector(id NodeID, property string, v Vector) error {
+	return w.b.setVector(id, property, v)
+}
 func (w sharedBatchCypherWriter) deleteNode(id NodeID) error { return w.b.deleteNode(id) }
 func (w sharedBatchCypherWriter) deleteEdge(id EdgeID) error { return w.b.deleteEdge(id) }
 func (w sharedBatchCypherWriter) commit() error              { return nil }
@@ -36,6 +45,18 @@ func (w sharedBatchCypherWriter) commit() error              { return nil }
 // In Raft and multi-shard/WAL modes, statements execute sequentially through
 // Cypher as a backward-compatible fallback.
 func (db *DB) CypherBatch(ctx context.Context, queries []string) ([]*CypherResult, error) {
+	return db.CypherBatchWithParams(ctx, queries, nil)
+}
+
+// CypherBatchWithParams is CypherBatch with parameters: params[i] belongs to
+// queries[i]. params may be nil if no statement uses parameters.
+func (db *DB) CypherBatchWithParams(ctx context.Context, queries []string, params []map[string]any) ([]*CypherResult, error) {
+	if params == nil {
+		params = make([]map[string]any, len(queries))
+	}
+	if len(params) != len(queries) {
+		return nil, fmt.Errorf("graphdb: batch has %d queries but %d parameter sets", len(queries), len(params))
+	}
 	if db.isClosed() {
 		return nil, fmt.Errorf("graphdb: database is closed")
 	}
@@ -47,8 +68,8 @@ func (db *DB) CypherBatch(ctx context.Context, queries []string) ([]*CypherResul
 	}
 	if db.RaftMode() || len(db.shards) != 1 || db.wal != nil {
 		results := make([]*CypherResult, 0, len(queries))
-		for _, query := range queries {
-			res, err := db.Cypher(ctx, query)
+		for i, query := range queries {
+			res, err := db.CypherWithParams(ctx, query, params[i])
 			if err != nil {
 				return nil, err
 			}
@@ -60,8 +81,8 @@ func (db *DB) CypherBatch(ctx context.Context, queries []string) ([]*CypherResul
 	batch := db.newBatchCypherWriter(ctx)
 	batchCtx := context.WithValue(ctx, sharedCypherBatchKey{}, batch)
 	results := make([]*CypherResult, 0, len(queries))
-	for _, query := range queries {
-		res, err := db.Cypher(batchCtx, query)
+	for i, query := range queries {
+		res, err := db.CypherWithParams(batchCtx, query, params[i])
 		if err != nil {
 			return nil, err
 		}

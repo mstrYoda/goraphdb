@@ -5,7 +5,7 @@ import (
 	"fmt"
 	"testing"
 
-	bolt "go.etcd.io/bbolt"
+	bolt "github.com/mstrYoda/goraphdb/internal/bbolt"
 )
 
 func countBucketKeys(t *testing.T, db *DB, bucket []byte) int {
@@ -129,4 +129,44 @@ func TestCreateIndexesBulkAPI(t *testing.T) {
 	if err != nil || len(res.Rows) != 1 || res.Rows[0]["p.name"] != "B_5" {
 		t.Fatalf("Cypher point lookup = %v err=%v", res, err)
 	}
+}
+
+// An index must not change which nodes match, whatever Go type a number was
+// stored with.
+func TestIndexedNumberLookupIgnoresGoType(t *testing.T) {
+	dir := t.TempDir()
+	db, err := Open(dir, DefaultOptions())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { db.Close() }()
+	if err := db.CreateIndex("k"); err != nil {
+		t.Fatal(err)
+	}
+	values := []any{int(3), int8(3), int32(3), int64(3), uint16(3), uint64(3), float64(3), "3", int64(4), 3.5}
+	for _, v := range values {
+		if _, err := db.AddNodeWithLabels([]string{"L"}, Props{"k": v}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	check := func(when string) {
+		t.Helper()
+		for _, q := range []string{"MATCH (n:L {k: 3}) RETURN n.k", "MATCH (n:L) WHERE n.k = 3 RETURN n.k"} {
+			res, err := db.Cypher(context.Background(), q)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(res.Rows) != 7 {
+				t.Errorf("%s: %s: %d rows, want 7: %v", when, q, len(res.Rows), res.Rows)
+			}
+		}
+	}
+	check("fresh")
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if db, err = Open(dir, DefaultOptions()); err != nil {
+		t.Fatal(err)
+	}
+	check("reopened")
 }

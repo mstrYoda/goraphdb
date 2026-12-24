@@ -6,10 +6,13 @@
 //   - neo4j:    Bolt protocol via the official neo4j-go-driver
 //   - age:      PostgreSQL protocol, ag_catalog.cypher(...)
 //
-// The same logical Cypher query is run against every backend (literal variants
-// from a fixed pool so query-plan caches can warm up, exactly as with
-// parameterized queries). Latency is measured sequentially; throughput with
-// N concurrent workers. Feature-gap queries are run once each.
+// Every backend runs the same Cypher text with bound parameters. Keys are drawn
+// at random from -keys persons, and every write stores a value that was not
+// there before: engines may skip a SET that changes nothing, so rewriting the
+// same value does not measure a write. Latency is measured sequentially;
+// throughput with N concurrent workers. Feature-gap queries are run once each.
+//
+// With -aggregate, it instead merges reports of repeated runs into medians.
 package main
 
 import (
@@ -19,8 +22,10 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"hash/fnv"
 	"io"
 	"math"
+	"math/rand/v2"
 	"net/http"
 	"os"
 	"sort"
@@ -42,7 +47,7 @@ const graphName = "social"
 
 type Backend interface {
 	Name() string
-	Exec(ctx context.Context, cypher string, cols int) (int, error)
+	Exec(ctx context.Context, cypher string, params map[string]any, cols int) (int, error)
 	Close()
 	Setup(ctx context.Context) error
 }
@@ -64,8 +69,8 @@ func (b *goraphdbBackend) Setup(context.Context) error {
 	return nil // indexes are created by the loader
 }
 
-func (b *goraphdbBackend) Exec(ctx context.Context, cypher string, _ int) (int, error) {
-	payload, _ := json.Marshal(map[string]string{"query": cypher})
+func (b *goraphdbBackend) Exec(ctx context.Context, cypher string, params map[string]any, _ int) (int, error) {
+	payload, _ := json.Marshal(map[string]any{"query": cypher, "params": params})
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, b.url+"/api/cypher", bytes.NewReader(payload))
 	if err != nil {
 		return 0, err
@@ -130,21 +135,21 @@ func (b *neo4jBackend) Setup(ctx context.Context) error {
 		`CALL db.awaitIndexes(300)`,
 	}
 	for _, s := range stmts {
-		if _, err := b.Exec(ctx, s, 0); err != nil {
+		if _, err := b.Exec(ctx, s, nil, 0); err != nil {
 			return fmt.Errorf("%s: %w", s, err)
 		}
 	}
 	return nil
 }
 
-func (b *neo4jBackend) Exec(ctx context.Context, cypher string, _ int) (int, error) {
+func (b *neo4jBackend) Exec(ctx context.Context, cypher string, params map[string]any, _ int) (int, error) {
 	session := b.driver.NewSession(ctx, neo4j.SessionConfig{
 		DatabaseName: "neo4j",
 		AccessMode:   neo4j.AccessModeWrite,
 	})
 	defer session.Close(ctx)
 
-	result, err := session.Run(ctx, cypher, nil)
+	result, err := session.Run(ctx, cypher, params)
 	if err != nil {
 		return 0, err
 	}
@@ -161,7 +166,16 @@ func (b *neo4jBackend) Exec(ctx context.Context, cypher string, _ int) (int, err
 // ---------- age ----------
 
 type ageBackend struct {
-	pool *pgxpool.Pool
+	pool     *pgxpool.Pool
+	prepared sync.Map // preparedKey -> true
+	planMode sync.Map // *pgx.Conn -> plan_cache_mode
+
+	customPlans bool // plan every call (-age-custom-plans)
+}
+
+type preparedKey struct {
+	conn *pgx.Conn
+	name string
 }
 
 func newAgeBackend(ctx context.Context, dsn string, maxConns int) (*ageBackend, error) {
@@ -188,7 +202,14 @@ func (b *ageBackend) Name() string                { return "age" }
 func (b *ageBackend) Close()                      { b.pool.Close() }
 func (b *ageBackend) Setup(context.Context) error { return nil }
 
-func (b *ageBackend) Exec(ctx context.Context, cypher string, cols int) (int, error) {
+// Exec runs a statement without parameters as is, and one with parameters as a
+// server-side prepared statement, which is how AGE accepts them.
+func (b *ageBackend) Exec(ctx context.Context, cypher string, params map[string]any, cols int) (int, error) {
+	conn, err := b.pool.Acquire(ctx)
+	if err != nil {
+		return 0, err
+	}
+	defer conn.Release()
 	if cols < 1 {
 		cols = 1
 	}
@@ -196,9 +217,40 @@ func (b *ageBackend) Exec(ctx context.Context, cypher string, cols int) (int, er
 	for i := range colDefs {
 		colDefs[i] = fmt.Sprintf("c%d agtype", i)
 	}
-	sql := fmt.Sprintf("SELECT * FROM ag_catalog.cypher('%s', $age$ %s $age$) AS (%s)",
-		graphName, cypher, strings.Join(colDefs, ", "))
-	rows, err := b.pool.Query(ctx, sql)
+	call := func(arg string) string {
+		return fmt.Sprintf("SELECT * FROM ag_catalog.cypher('%s', $age$ %s $age$%s) AS (%s)",
+			graphName, cypher, arg, strings.Join(colDefs, ", "))
+	}
+	sql := call("")
+	if len(params) > 0 {
+		h := fnv.New64a()
+		h.Write([]byte(cypher))
+		name := fmt.Sprintf("q%x", h.Sum64())
+		key := preparedKey{conn.Conn(), name}
+		if _, ok := b.prepared.Load(key); !ok {
+			if _, err := conn.Exec(ctx, "PREPARE "+name+"(agtype) AS "+call(", $1"), pgx.QueryExecModeSimpleProtocol); err != nil {
+				return 0, stripPGError(err)
+			}
+			b.prepared.Store(key, true)
+		}
+		arg, _ := json.Marshal(params)
+		sql = fmt.Sprintf("EXECUTE %s('%s')", name, arg)
+		// PostgreSQL may switch a prepared statement to a cached generic plan.
+		// That is cheaper for single-node lookups, but for relationship
+		// patterns it scans instead of using the index (~40 ms instead of
+		// ~0.2 ms), so those are planned for each call.
+		mode := "auto"
+		if b.customPlans || strings.Contains(cypher, "]->") {
+			mode = "force_custom_plan"
+		}
+		if last, _ := b.planMode.Load(conn.Conn()); last != mode {
+			if _, err := conn.Exec(ctx, "SET plan_cache_mode = "+mode, pgx.QueryExecModeSimpleProtocol); err != nil {
+				return 0, stripPGError(err)
+			}
+			b.planMode.Store(conn.Conn(), mode)
+		}
+	}
+	rows, err := conn.Query(ctx, sql, pgx.QueryExecModeSimpleProtocol)
 	if err != nil {
 		return 0, stripPGError(err)
 	}
@@ -219,72 +271,75 @@ func (b *ageBackend) Exec(ctx context.Context, cypher string, cols int) (int, er
 // ---------------------------------------------------------------------------
 
 type QueryCase struct {
-	ID       string
-	Cols     int
-	MinRows  int
-	MaxRows  int // -1 = unlimited
-	Variants int
-	Render   func(v int) string
+	ID      string
+	Cols    int
+	MinRows int
+	MaxRows int // -1 = unlimited
+	Text    string
+	Params  func(r *rand.Rand) map[string]any // nil = no parameters
 }
+
+func (q QueryCase) params(r *rand.Rand) map[string]any {
+	if q.Params == nil {
+		return nil
+	}
+	return q.Params(r)
+}
+
+var (
+	keys = 100_000    // persons that queries choose from (-keys)
+	seq  atomic.Int64 // source of values never written before
+)
 
 func person(i int) string { return fmt.Sprintf("Person_%d", i) }
 
+func byName(r *rand.Rand) map[string]any { return map[string]any{"name": person(r.IntN(keys))} }
+func byID(r *rand.Rand) map[string]any   { return map[string]any{"id": r.IntN(keys)} }
+
+// Only the first half of the persons acted in a movie.
+func actorName(r *rand.Rand) map[string]any {
+	return map[string]any{"name": person(r.IntN((keys + 1) / 2))}
+}
+
+func nameAndNewAge(r *rand.Rand) map[string]any {
+	return map[string]any{"name": person(r.IntN(keys)), "age": 1000 + seq.Add(1)}
+}
+
 var readQueries = []QueryCase{
-	{"point_name", 1, 1, 1, 16, func(v int) string {
-		return fmt.Sprintf(`MATCH (p:Person {name: "Person_%d"}) RETURN p.name`, v)
+	{"point_name", 1, 1, 1, `MATCH (p:Person {name: $name}) RETURN p.name`, byName},
+	{"point_id", 1, 1, 1, `MATCH (p:Person {id: $id}) RETURN p.name`, byID},
+	{"where_name", 1, 1, 1, `MATCH (p:Person) WHERE p.name = $name RETURN p.name`, byName},
+	{"one_hop", 1, 5, 5, `MATCH (p:Person {name: $name})-[:FOLLOWS]->(f) RETURN f.name LIMIT 20`, byName},
+	{"two_hop", 1, 1, -1, `MATCH (p:Person {name: $name})-[:FOLLOWS*2..2]->(x) RETURN x.name LIMIT 50`, byName},
+	{"three_hop", 1, 1, -1, `MATCH (a:Person {name: $name})-[:FOLLOWS*3..3]->(x) RETURN x.name LIMIT 50`, byName},
+	{"var_len_1_2", 1, 1, -1, `MATCH (p:Person {name: $name})-[:FOLLOWS*1..2]->(x) RETURN x.name LIMIT 50`, byName},
+	{"neighborhood", 2, 1, -1, `MATCH (p:Person {name: $name})-[r]->(n) RETURN type(r), n.name LIMIT 50`, byName},
+	{"acted_in", 1, 1, 1, `MATCH (p:Person {name: $name})-[:ACTED_IN]->(m:Movie) RETURN m.title LIMIT 20`, actorName},
+	{"optional_match", 1, 1, 1, `MATCH (p:Person {name: $name}) OPTIONAL MATCH (p)-[:ACTED_IN]->(m:Movie) RETURN m.title`, byName},
+	{"label_scan", 1, 20, 20, `MATCH (p:Person) RETURN p.name LIMIT 20`, nil},
+	{"filter_scan", 1, 20, 20, `MATCH (p:Person) WHERE p.age > 50 RETURN p.name LIMIT 20`, nil},
+	{"order_limit", 2, 10, 10, `MATCH (p:Person) RETURN p.name, p.age ORDER BY p.age DESC LIMIT 10`, nil},
+}
+
+// Every write must report exactly one row, so an engine that silently does
+// nothing fails validation instead of looking fast.
+var writeQueries = []QueryCase{
+	{"create_node", 1, 1, 1, `CREATE (e:Event {k: $k, v: $v}) RETURN e.k`, func(*rand.Rand) map[string]any {
+		n := seq.Add(1)
+		return map[string]any{"k": fmt.Sprintf("k_%d", n), "v": n}
 	}},
-	{"point_id", 1, 1, 1, 16, func(v int) string {
-		return fmt.Sprintf(`MATCH (p:Person {id: %d}) RETURN p.name`, v)
-	}},
-	{"where_name", 1, 1, 1, 16, func(v int) string {
-		return fmt.Sprintf(`MATCH (p:Person) WHERE p.name = "Person_%d" RETURN p.name`, v)
-	}},
-	{"one_hop", 1, 5, 5, 16, func(v int) string {
-		return fmt.Sprintf(`MATCH (p:Person {name: "Person_%d"})-[:FOLLOWS]->(f) RETURN f.name LIMIT 20`, v)
-	}},
-	{"two_hop", 1, 1, -1, 16, func(v int) string {
-		return fmt.Sprintf(`MATCH (p:Person {name: "Person_%d"})-[:FOLLOWS*2..2]->(x) RETURN x.name LIMIT 50`, v)
-	}},
-	{"three_hop", 1, 1, -1, 16, func(v int) string {
-		return fmt.Sprintf(`MATCH (a:Person {name: "Person_%d"})-[:FOLLOWS*3..3]->(x) RETURN x.name LIMIT 50`, v)
-	}},
-	{"var_len_1_2", 1, 1, -1, 16, func(v int) string {
-		return fmt.Sprintf(`MATCH (p:Person {name: "Person_%d"})-[:FOLLOWS*1..2]->(x) RETURN x.name LIMIT 50`, v)
-	}},
-	{"neighborhood", 2, 1, -1, 16, func(v int) string {
-		return fmt.Sprintf(`MATCH (p:Person {name: "Person_%d"})-[r]->(n) RETURN type(r), n.name LIMIT 50`, v)
-	}},
-	{"acted_in", 1, 1, 1, 16, func(v int) string {
-		return fmt.Sprintf(`MATCH (p:Person {name: "Person_%d"})-[:ACTED_IN]->(m:Movie) RETURN m.title LIMIT 20`, v)
-	}},
-	{"optional_match", 1, 1, 1, 16, func(v int) string {
-		return fmt.Sprintf(`MATCH (p:Person {name: "Person_%d"}) OPTIONAL MATCH (p)-[:ACTED_IN]->(m:Movie) RETURN m.title`, v)
-	}},
-	{"label_scan", 1, 20, 20, 1, func(int) string {
-		return `MATCH (p:Person) RETURN p.name LIMIT 20`
-	}},
-	{"filter_scan", 1, 20, 20, 1, func(int) string {
-		return `MATCH (p:Person) WHERE p.age > 50 RETURN p.name LIMIT 20`
-	}},
-	{"order_limit", 2, 10, 10, 1, func(int) string {
-		return `MATCH (p:Person) RETURN p.name, p.age ORDER BY p.age DESC LIMIT 10`
+	{"set_prop", 1, 1, 1, `MATCH (p:Person {name: $name}) SET p.age = $age RETURN p.name`, nameAndNewAge},
+	{"merge_upsert", 1, 1, 1, `MERGE (p:Person {name: $name}) ON MATCH SET p.age = $age RETURN p.name`, nameAndNewAge},
+	{"create_edge", 1, 1, 1, `MATCH (a:Person {name: $a}) MATCH (b:Person {name: $b}) CREATE (a)-[:FOLLOWS {since: 2026}]->(b) RETURN 1`, func(r *rand.Rand) map[string]any {
+		a := r.IntN(keys)
+		return map[string]any{"a": person(a), "b": person((a + 1 + r.IntN(keys-1)) % keys)}
 	}},
 }
 
-var writeQueries = []QueryCase{
-	{"create_node", 1, 0, 0, 16, func(v int) string {
-		return fmt.Sprintf(`CREATE (e:Event {k: "k_%d", v: %d}) RETURN e.k`, v, v)
-	}},
-	{"set_prop", 1, 0, 0, 16, func(v int) string {
-		return fmt.Sprintf(`MATCH (p:Person {name: "Person_%d"}) SET p.age = %d RETURN p.name`, v, 20+v)
-	}},
-	{"merge_upsert", 1, 0, 0, 16, func(v int) string {
-		return fmt.Sprintf(`MERGE (p:Person {name: "Person_%d"}) ON MATCH SET p.age = %d RETURN p.name`, v, 20+v)
-	}},
-	{"create_edge", 1, 0, 0, 16, func(v int) string {
-		return fmt.Sprintf(`MATCH (a:Person {name: "Person_%d"}) MATCH (b:Person {name: "Person_%d"}) CREATE (a)-[:FOLLOWS {since: 2026}]->(b) RETURN 1`, v, (v+1)%16)
-	}},
-}
+// Mixed traffic: 80% reads (point and one-hop, half each), 20% SET.
+var mixedReads = []string{"point_name", "one_hop"}
+
+const mixedWrite, mixedWritePct = "set_prop", 20
 
 type FeatureCase struct {
 	ID      string
@@ -300,13 +355,14 @@ var featureQueries = []FeatureCase{
 	{"with_agg", 1, 0, `MATCH (p:Person)-[:FOLLOWS]->(f) WITH p, count(f) AS deg WHERE deg >= 5 RETURN p.name LIMIT 10`},
 	{"unwind", 1, 3, `UNWIND [1,2,3] AS x RETURN x`},
 	{"collect", 1, 1, `MATCH (p:Person {name: "Person_0"})-[:FOLLOWS]->(f) RETURN collect(f.name)`},
-	{"shortest_path", 1, 1, `MATCH (a:Person {name: "Person_0"}), (b:Person {name: "Person_5"}), p = shortestPath((a)-[:FOLLOWS*..5]->(b)) RETURN length(p)`},
+	// Person_2739 is three hops away in the generated dataset.
+	{"shortest_path", 1, 1, `MATCH (a:Person {name: "Person_0"}), (b:Person {name: "Person_2739"}), p = shortestPath((a)-[:FOLLOWS*..5]->(b)) RETURN length(p)`},
 	{"contains", 1, 1, `MATCH (p:Person) WHERE p.name CONTAINS "Person_1" RETURN p.name LIMIT 5`},
 	{"range_where", 1, 1, `MATCH (p:Person) WHERE p.age >= 30 AND p.age <= 35 RETURN p.name LIMIT 20`},
 	{"create_path", 1, 1, `CREATE (a:Person {name: "PathA"})-[:FOLLOWS]->(b:Person {name: "PathB"}) RETURN a.name`},
 	{"merge_create", 1, 1, `MERGE (p:Person {name: "NewMergePerson"}) ON CREATE SET p.age = 42 RETURN p.name`},
 	{"update_prop", 1, 1, `MATCH (p:Person {name: "Person_1"}) SET p.note = "updated" RETURN p.note`},
-	{"delete_node", 1, 0, `MATCH (e:Event {k: "k_0"}) DELETE e RETURN 1`},
+	{"delete_node", 1, 0, `MATCH (e:Event {k: "k_1"}) DELETE e RETURN 1`},
 }
 
 // ---------------------------------------------------------------------------
@@ -315,6 +371,7 @@ var featureQueries = []FeatureCase{
 
 type Stats struct {
 	Ops       int     `json:"ops"`
+	Errors    int     `json:"errors,omitempty"`
 	OpsPerSec float64 `json:"ops_per_sec"`
 	MeanMs    float64 `json:"mean_ms"`
 	MinMs     float64 `json:"min_ms"`
@@ -400,19 +457,27 @@ type StressResult struct {
 	FirstError  string  `json:"first_error,omitempty"`
 }
 
+// MixedResult reports reads and writes that ran at the same time.
+type MixedResult struct {
+	Reads  Stats  `json:"reads"`
+	Writes Stats  `json:"writes"`
+	Error  string `json:"error,omitempty"`
+}
+
 type Report struct {
 	Backend     string          `json:"backend"`
 	Timestamp   string          `json:"timestamp"`
 	WarmupSec   float64         `json:"warmup_sec"`
 	DurationSec float64         `json:"duration_sec"`
 	Concurrency int             `json:"concurrency"`
+	Keys        int             `json:"keys"`
+	Rounds      int             `json:"rounds,omitempty"` // > 1: medians of this many runs
 	Reads       []QueryResult   `json:"reads"`
 	Writes      []QueryResult   `json:"writes"`
+	Mixed       *MixedResult    `json:"mixed,omitempty"`
 	Features    []FeatureResult `json:"features"`
 	Stress      *StressResult   `json:"stress,omitempty"`
 }
-
-type execFunc func(ctx context.Context, variant int) (int, error)
 
 func main() {
 	backendName := flag.String("backend", "goraphdb", "goraphdb | neo4j | age")
@@ -422,12 +487,24 @@ func main() {
 	password := flag.String("password", "benchpass", "Neo4j password")
 	out := flag.String("out", "", "output JSON report path")
 	warmup := flag.Duration("warmup", time.Second, "warmup per query")
-	prewarm := flag.Duration("prewarm", time.Second, "global warmup before reads and before writes")
+	prewarm := flag.Duration("prewarm", 10*time.Second, "warmup with all queries before reads and before writes (a JVM needs seconds to compile its hot paths)")
 	duration := flag.Duration("duration", 3*time.Second, "measurement window per query")
 	conc := flag.Int("concurrency", 16, "concurrent workers for throughput phase")
-	only := flag.String("only", "reads,writes,features,stress", "comma-separated phases to run")
+	only := flag.String("only", "reads,writes,mixed,features,stress", "comma-separated phases to run")
 	setupOnly := flag.Bool("setup", false, "only create indexes/constraints (neo4j) and exit")
+	ageCustom := flag.Bool("age-custom-plans", false, "age: plan every call instead of only relationship patterns")
+	flag.IntVar(&keys, "keys", keys, "number of persons to query (min 2); small values keep all data hot")
+	aggregate := flag.Bool("aggregate", false, "write the medians of the report files given as arguments to -out and exit")
 	flag.Parse()
+	if *aggregate {
+		if err := aggregateReports(*out, flag.Args()); err != nil {
+			fatal(err)
+		}
+		return
+	}
+	if keys < 2 {
+		fatal(errors.New("-keys must be at least 2"))
+	}
 
 	ctx := context.Background()
 	var backend Backend
@@ -457,6 +534,7 @@ func main() {
 		if err != nil {
 			fatal(err)
 		}
+		ab.customPlans = *ageCustom
 		backend = ab
 	default:
 		fatal(fmt.Errorf("unknown backend %q", *backendName))
@@ -477,6 +555,7 @@ func main() {
 		WarmupSec:   warmup.Seconds(),
 		DurationSec: duration.Seconds(),
 		Concurrency: *conc,
+		Keys:        keys,
 		Reads:       []QueryResult{},
 		Writes:      []QueryResult{},
 		Features:    []FeatureResult{},
@@ -488,9 +567,9 @@ func main() {
 
 	if phases["reads"] {
 		fmt.Printf("[%s] reads\n", backend.Name())
-		prewarmAll(ctx, backend, readQueries, *prewarm)
+		prewarmAll(ctx, backend, readQueries, *prewarm, *conc)
 		for _, q := range readQueries {
-			res := runQuery(ctx, backend, q, *warmup, *duration, *conc, false)
+			res := runQuery(ctx, backend, q, *warmup, *duration, *conc)
 			report.Reads = append(report.Reads, res)
 			printResult(q.ID, res)
 		}
@@ -498,19 +577,26 @@ func main() {
 
 	if phases["writes"] {
 		fmt.Printf("[%s] writes\n", backend.Name())
-		prewarmAll(ctx, backend, writeQueries, *prewarm)
+		prewarmAll(ctx, backend, writeQueries, *prewarm, *conc)
 		for _, q := range writeQueries {
-			res := runQuery(ctx, backend, q, *warmup, *duration, *conc, true)
+			res := runQuery(ctx, backend, q, *warmup, *duration, *conc)
 			report.Writes = append(report.Writes, res)
 			printResult(q.ID, res)
 		}
+	}
+
+	if phases["mixed"] {
+		report.Mixed = runMixed(ctx, backend, *warmup, *duration, *conc)
+		m := report.Mixed
+		fmt.Printf("[%s] mixed 80/20: reads %.0f/s p99=%.3fms  writes %.0f/s p99=%.3fms  errors=%d %s\n", backend.Name(),
+			m.Reads.OpsPerSec, m.Reads.P99Ms, m.Writes.OpsPerSec, m.Writes.P99Ms, m.Reads.Errors+m.Writes.Errors, m.Error)
 	}
 
 	if phases["features"] {
 		fmt.Printf("[%s] features\n", backend.Name())
 		for _, f := range featureQueries {
 			t0 := time.Now()
-			rows, err := backend.Exec(ctx, f.Query, f.Cols)
+			rows, err := backend.Exec(ctx, f.Query, nil, f.Cols)
 			ms := float64(time.Since(t0).Microseconds()) / 1000
 			fr := FeatureResult{ID: f.ID, Rows: rows, Ms: round(ms)}
 			if err != nil {
@@ -559,7 +645,7 @@ func runStress(ctx context.Context, backend Backend) StressResult {
 
 	for w := 0; w < workers; w++ {
 		wg.Add(1)
-		go func(w int) {
+		go func() {
 			defer wg.Done()
 			<-startCh
 			deadline := time.Now().Add(window)
@@ -567,8 +653,8 @@ func runStress(ctx context.Context, backend Backend) StressResult {
 				if time.Now().After(deadline) {
 					return
 				}
-				q := fmt.Sprintf(`MATCH (p:Person {name: "Person_0"}) SET p.age = %d RETURN p.name`, 20+w)
-				if _, err := backend.Exec(ctx, q, 1); err != nil {
+				params := map[string]any{"name": person(0), "age": 1000 + seq.Add(1)}
+				if _, err := backend.Exec(ctx, `MATCH (p:Person {name: $name}) SET p.age = $age RETURN p.name`, params, 1); err != nil {
 					errCount.Add(1)
 					if firstErr.CompareAndSwap(nil, err.Error()) {
 						// keep counting errors for throughput context
@@ -577,7 +663,7 @@ func runStress(ctx context.Context, backend Backend) StressResult {
 				}
 				okCount.Add(1)
 			}
-		}(w)
+		}()
 	}
 	start := time.Now()
 	close(startCh)
@@ -594,165 +680,260 @@ func runStress(ctx context.Context, backend Backend) StressResult {
 	return res
 }
 
-// makeExec returns the execution closure for one query case.
-func makeExec(backend Backend, q QueryCase) (execFunc, error) {
-	return func(ctx context.Context, v int) (int, error) {
-		return backend.Exec(ctx, q.Render(v%q.Variants), q.Cols)
-	}, nil
-}
-
-// prewarmAll runs each query once (variant 0) in a loop for the given window,
-// warming driver/JIT/plan caches so the first measured query does not absorb
-// cold-start cost. Errors are ignored (feature gaps are reported later).
-func prewarmAll(ctx context.Context, backend Backend, queries []QueryCase, dur time.Duration) {
-	if dur <= 0 {
-		return
-	}
-	execs := make([]execFunc, 0, len(queries))
-	for _, q := range queries {
-		if e, err := makeExec(backend, q); err == nil {
-			execs = append(execs, e)
-		}
-	}
+// prewarmAll cycles through the queries with conc workers for the given time,
+// so the first measured query does not absorb cold driver, JIT and plan
+// caches. Errors are ignored (feature gaps are reported later).
+func prewarmAll(ctx context.Context, backend Backend, queries []QueryCase, dur time.Duration, conc int) {
 	deadline := time.Now().Add(dur)
-	for time.Now().Before(deadline) {
-		for _, e := range execs {
-			if time.Now().After(deadline) {
-				return
+	var wg sync.WaitGroup
+	for w := 0; w < conc; w++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			r := rand.New(rand.NewPCG(1, uint64(w)))
+			for i := w; time.Now().Before(deadline); i++ {
+				q := queries[i%len(queries)]
+				_, _ = backend.Exec(ctx, q.Text, q.params(r), q.Cols)
 			}
-			_, _ = e(ctx, 0)
-		}
+		}()
 	}
+	wg.Wait()
 }
 
-func runQuery(ctx context.Context, backend Backend, q QueryCase, warmup, duration time.Duration, conc int, isWrite bool) QueryResult {
-	exec, err := makeExec(backend, q)
-	if err != nil {
-		return QueryResult{ID: q.ID, Status: "error", Error: err.Error()}
-	}
-
+func runQuery(ctx context.Context, backend Backend, q QueryCase, warmup, duration time.Duration, conc int) QueryResult {
 	// Validation run.
-	rows, err := exec(ctx, 0)
+	rows, err := backend.Exec(ctx, q.Text, q.params(rand.New(rand.NewPCG(2, 2))), q.Cols)
 	if err != nil {
 		return QueryResult{ID: q.ID, Status: "error", Error: "validation: " + truncate(err.Error(), 500)}
 	}
-	if !isWrite && (rows < q.MinRows || (q.MaxRows >= 0 && rows > q.MaxRows)) {
+	if rows < q.MinRows || (q.MaxRows >= 0 && rows > q.MaxRows) {
 		return QueryResult{ID: q.ID, Status: "unexpected", ValidationRows: rows,
 			Error: fmt.Sprintf("expected rows in [%d,%d], got %d", q.MinRows, q.MaxRows, rows)}
 	}
 
-	// Sequential latency phase.
-	latSamples, latWall, err := runClosedLoop(ctx, exec, 1, q.Variants, warmup, duration)
-	if err != nil {
-		return QueryResult{ID: q.ID, Status: "error", ValidationRows: rows, Error: "latency: " + truncate(err.Error(), 500)}
+	pick := func(*rand.Rand) (QueryCase, int) { return q, 0 }
+	res := QueryResult{ID: q.ID, Status: "ok", ValidationRows: rows}
+	lat, latErr := runClosedLoop(ctx, backend, pick, 1, warmup, duration)
+	thr, thrErr := runClosedLoop(ctx, backend, pick, conc, warmup, duration)
+	res.Latency, res.Throughput = &lat[0], &thr[0]
+	if err := errors.Join(latErr, thrErr); err != nil {
+		res.Status = "partial"
+		res.Error = truncate(err.Error(), 500)
 	}
-	latStats := computeStats(latSamples, latWall)
-
-	// Concurrent throughput phase.
-	thrSamples, thrWall, err := runClosedLoop(ctx, exec, conc, q.Variants, warmup, duration)
-	if err != nil {
-		res := QueryResult{ID: q.ID, Status: "partial", ValidationRows: rows, Latency: &latStats,
-			Error: "throughput: " + truncate(err.Error(), 500)}
-		return res
-	}
-	thrStats := computeStats(thrSamples, thrWall)
-
-	return QueryResult{
-		ID:             q.ID,
-		Status:         "ok",
-		ValidationRows: rows,
-		Latency:        &latStats,
-		Throughput:     &thrStats,
-	}
+	return res
 }
 
-func runClosedLoop(ctx context.Context, exec execFunc, workers, variants int, warmup, duration time.Duration) ([]time.Duration, time.Duration, error) {
-	// Sequential warmup (also warms the server-side plan/query caches).
-	{
-		deadline := time.Now().Add(warmup)
-		for i := 0; ; i++ {
-			if time.Now().After(deadline) {
-				break
-			}
-			if _, err := exec(ctx, i%variants); err != nil {
-				return nil, 0, err
-			}
+func runMixed(ctx context.Context, backend Backend, warmup, duration time.Duration, conc int) *MixedResult {
+	byID := map[string]QueryCase{}
+	for _, q := range append(append([]QueryCase{}, readQueries...), writeQueries...) {
+		byID[q.ID] = q
+	}
+	stats, err := runClosedLoop(ctx, backend, func(r *rand.Rand) (QueryCase, int) {
+		if r.IntN(100) < mixedWritePct {
+			return byID[mixedWrite], 1
 		}
+		return byID[mixedReads[r.IntN(len(mixedReads))]], 0
+	}, conc, warmup, duration)
+	res := &MixedResult{Reads: stats[0], Writes: stats[1]}
+	if err != nil {
+		res.Error = truncate(err.Error(), 500)
 	}
+	return res
+}
 
-	perWorker := make([][]time.Duration, workers)
-	startCh := make(chan struct{})
-	var wg, warmReady sync.WaitGroup
-	var firstErr error
-	var errOnce sync.Once
-	workerWarmup := warmup
-	if workerWarmup > 200*time.Millisecond {
-		workerWarmup = 200 * time.Millisecond
-	}
-
+// runClosedLoop keeps workers busy with queries chosen by pick, which also
+// assigns each query to one of two result groups. Operations that start
+// during warmup are not counted. Failed operations are counted as errors and
+// excluded from the timings; the first error is returned.
+func runClosedLoop(ctx context.Context, backend Backend, pick func(*rand.Rand) (QueryCase, int), workers int, warmup, duration time.Duration) ([2]Stats, error) {
+	var (
+		mu       sync.Mutex
+		samples  [2][]time.Duration
+		errCount [2]int
+		firstErr error
+		wg       sync.WaitGroup
+	)
+	start := time.Now().Add(warmup)
+	end := start.Add(duration)
+	seed := uint64(seq.Add(1)) // different keys in every phase
 	for w := 0; w < workers; w++ {
 		wg.Add(1)
-		warmReady.Add(1)
-		go func(w int) {
+		go func() {
 			defer wg.Done()
-			// Short warmup for each worker so its pooled connection is hot.
-			// Each worker walks a disjoint slice of the variant pool:
-			// v = w + workers*k (mod variants), so workers do not artificially
-			// contend on the same rows while all variants stay hot.
-			warmEnd := time.Now().Add(workerWarmup)
-			for k := 0; time.Now().Before(warmEnd); k++ {
-				if _, err := exec(ctx, (w+workers*k)%variants); err != nil {
-					errOnce.Do(func() { firstErr = err })
-					warmReady.Done()
-					return
-				}
-			}
-			warmReady.Done()
-			<-startCh
-
-			local := make([]time.Duration, 0, 1024)
-			deadline := time.Now().Add(duration)
-			for k := 0; ; k++ {
-				if time.Now().After(deadline) {
-					break
-				}
-				v := (w + workers*k) % variants
+			r := rand.New(rand.NewPCG(seed, uint64(w)))
+			var local [2][]time.Duration
+			var errs [2]int
+			var first error
+			for time.Now().Before(end) {
+				q, group := pick(r)
+				params := q.params(r)
 				t0 := time.Now()
-				if _, err := exec(ctx, v); err != nil {
-					errOnce.Do(func() { firstErr = err })
-					return
+				rows, err := backend.Exec(ctx, q.Text, params, q.Cols)
+				d := time.Since(t0)
+				if t0.Before(start) {
+					continue
 				}
-				local = append(local, time.Since(t0))
+				if err == nil && rows < q.MinRows {
+					err = fmt.Errorf("%s returned %d rows, want at least %d", q.ID, rows, q.MinRows)
+				}
+				if err != nil {
+					errs[group]++
+					if first == nil {
+						first = err
+					}
+					continue
+				}
+				local[group] = append(local[group], d)
 			}
-			perWorker[w] = local
-		}(w)
+			mu.Lock()
+			defer mu.Unlock()
+			for g := range local {
+				samples[g] = append(samples[g], local[g]...)
+				errCount[g] += errs[g]
+			}
+			if firstErr == nil {
+				firstErr = first
+			}
+		}()
 	}
-
-	warmReady.Wait()
-	start := time.Now()
-	close(startCh)
 	wg.Wait()
 	wall := time.Since(start)
-	if firstErr != nil {
-		return nil, 0, firstErr
+	var out [2]Stats
+	for g := range out {
+		out[g] = computeStats(samples[g], wall)
+		out[g].Errors = errCount[g]
 	}
-
-	total := 0
-	for _, s := range perWorker {
-		total += len(s)
-	}
-	all := make([]time.Duration, 0, total)
-	for _, s := range perWorker {
-		all = append(all, s...)
-	}
-	return all, wall, nil
+	return out, firstErr
 }
 
-func minDuration(a, b time.Duration) time.Duration {
-	if a < b {
-		return a
+// ---------------------------------------------------------------------------
+// Aggregation of repeated runs
+// ---------------------------------------------------------------------------
+
+// aggregateReports writes a report whose numbers are the medians, field by
+// field, of the same numbers in the given reports. Error counts are summed,
+// and a query keeps the worst status it had in any run.
+func aggregateReports(out string, paths []string) error {
+	if len(paths) == 0 || out == "" {
+		return errors.New("-aggregate needs -out and at least one report file")
 	}
-	return b
+	reports := make([]Report, len(paths))
+	for i, p := range paths {
+		data, err := os.ReadFile(p)
+		if err != nil {
+			return err
+		}
+		if err := json.Unmarshal(data, &reports[i]); err != nil {
+			return fmt.Errorf("%s: %w", p, err)
+		}
+		a, b := reports[0], reports[i]
+		if a.Backend != b.Backend || a.Keys != b.Keys || a.Concurrency != b.Concurrency || a.DurationSec != b.DurationSec ||
+			len(a.Reads) != len(b.Reads) || len(a.Writes) != len(b.Writes) || len(a.Features) != len(b.Features) ||
+			(a.Mixed == nil) != (b.Mixed == nil) || (a.Stress == nil) != (b.Stress == nil) {
+			return fmt.Errorf("%s was not run with the same settings as %s", p, paths[0])
+		}
+	}
+	res := reports[0]
+	res.Rounds = len(reports)
+	pick := func(get func(*Report) *Stats) *Stats {
+		var all []Stats
+		for i := range reports {
+			if s := get(&reports[i]); s != nil {
+				all = append(all, *s)
+			}
+		}
+		return medianStats(all)
+	}
+	merge := func(list func(*Report) []QueryResult) []QueryResult {
+		merged := make([]QueryResult, len(list(&reports[0])))
+		for q := range merged {
+			merged[q] = list(&reports[0])[q]
+			for i := range reports {
+				if r := list(&reports[i])[q]; merged[q].Status == "ok" && r.Status != "ok" {
+					merged[q].Status, merged[q].Error = r.Status, r.Error
+				}
+			}
+			merged[q].Latency = pick(func(r *Report) *Stats { return list(r)[q].Latency })
+			merged[q].Throughput = pick(func(r *Report) *Stats { return list(r)[q].Throughput })
+		}
+		return merged
+	}
+	res.Reads = merge(func(r *Report) []QueryResult { return r.Reads })
+	res.Writes = merge(func(r *Report) []QueryResult { return r.Writes })
+	if res.Mixed != nil {
+		res.Mixed = &MixedResult{
+			Reads:  *pick(func(r *Report) *Stats { return &r.Mixed.Reads }),
+			Writes: *pick(func(r *Report) *Stats { return &r.Mixed.Writes }),
+			Error:  res.Mixed.Error,
+		}
+	}
+	res.Features = append([]FeatureResult(nil), res.Features...)
+	for f := range res.Features {
+		var ms []float64
+		for i := range reports {
+			r := reports[i].Features[f]
+			ms = append(ms, r.Ms)
+			if res.Features[f].Status == "ok" && r.Status != "ok" {
+				res.Features[f].Status, res.Features[f].Error = r.Status, r.Error
+			}
+		}
+		res.Features[f].Ms = median(ms)
+	}
+	if res.Stress != nil {
+		st := *res.Stress
+		var ops []float64
+		st.Ops, st.Errors = 0, 0
+		for i := range reports {
+			ops = append(ops, reports[i].Stress.OpsPerSec)
+			st.Ops += reports[i].Stress.Ops
+			st.Errors += reports[i].Stress.Errors
+		}
+		st.OpsPerSec = median(ops)
+		res.Stress = &st
+	}
+	data, err := json.MarshalIndent(res, "", "  ")
+	if err != nil {
+		return err
+	}
+	return os.WriteFile(out, data, 0o644)
+}
+
+func medianStats(all []Stats) *Stats {
+	if len(all) == 0 {
+		return nil
+	}
+	of := func(get func(Stats) float64) float64 {
+		v := make([]float64, len(all))
+		for i, s := range all {
+			v[i] = get(s)
+		}
+		return median(v)
+	}
+	out := &Stats{
+		Ops:       int(of(func(s Stats) float64 { return float64(s.Ops) })),
+		OpsPerSec: of(func(s Stats) float64 { return s.OpsPerSec }),
+		MeanMs:    of(func(s Stats) float64 { return s.MeanMs }),
+		MinMs:     of(func(s Stats) float64 { return s.MinMs }),
+		P50Ms:     of(func(s Stats) float64 { return s.P50Ms }),
+		P90Ms:     of(func(s Stats) float64 { return s.P90Ms }),
+		P95Ms:     of(func(s Stats) float64 { return s.P95Ms }),
+		P99Ms:     of(func(s Stats) float64 { return s.P99Ms }),
+		MaxMs:     of(func(s Stats) float64 { return s.MaxMs }),
+	}
+	for _, s := range all {
+		out.Errors += s.Errors
+	}
+	return out
+}
+
+func median(v []float64) float64 {
+	v = append([]float64(nil), v...)
+	sort.Float64s(v)
+	mid := len(v) / 2
+	if len(v)%2 == 1 {
+		return v[mid]
+	}
+	return round((v[mid-1] + v[mid]) / 2)
 }
 
 // ---------------------------------------------------------------------------
@@ -787,9 +968,9 @@ func truncate(s string, n int) string {
 
 func printResult(id string, r QueryResult) {
 	if r.Status != "ok" {
-		if r.Latency != nil {
-			fmt.Printf("  %-16s %-10s lat p50=%-8.3fms p99=%-8.3fms  %s\n",
-				id, r.Status, r.Latency.P50Ms, r.Latency.P99Ms, r.Error)
+		if r.Throughput != nil {
+			fmt.Printf("  %-16s %-10s lat p50=%-8.3fms p99=%-8.3fms  thr %9.1f/s errors=%d  %s\n",
+				id, r.Status, r.Latency.P50Ms, r.Latency.P99Ms, r.Throughput.OpsPerSec, r.Latency.Errors+r.Throughput.Errors, r.Error)
 		} else {
 			fmt.Printf("  %-16s %-10s %s\n", id, r.Status, r.Error)
 		}

@@ -5,8 +5,8 @@ import (
 	"fmt"
 	"sync"
 
+	bolt "github.com/mstrYoda/goraphdb/internal/bbolt"
 	"github.com/vmihailenco/msgpack/v5"
-	bolt "go.etcd.io/bbolt"
 )
 
 // Tx is a user-facing read-write transaction that groups multiple
@@ -436,6 +436,7 @@ func (t *Tx) GetNode(id NodeID) (*Node, error) {
 }
 
 // UpdateNode merges properties on an existing node within the transaction.
+// A nil value removes the property.
 func (t *Tx) UpdateNode(id NodeID, props Props) error {
 	t.mu.Lock()
 	defer t.mu.Unlock()
@@ -469,11 +470,11 @@ func (t *Tx) UpdateNode(id NodeID, props Props) error {
 		return err
 	}
 
-	for k, v := range props {
-		oldProps[k] = v
+	if err := deleteNilVectors(btx, id, props); err != nil {
+		return err
 	}
-
-	data, err := encodeProps(oldProps)
+	newProps := mergeProps(oldProps, props)
+	data, err := encodeProps(newProps)
 	if err != nil {
 		return err
 	}
@@ -481,7 +482,7 @@ func (t *Tx) UpdateNode(id NodeID, props Props) error {
 		return err
 	}
 
-	if err := t.db.indexNodeProps(btx, id, oldProps); err != nil {
+	if err := t.db.indexNodeProps(btx, id, newProps); err != nil {
 		return err
 	}
 	t.record(OpUpdateNode, WALUpdateNode{ID: id, Props: props}, id)
@@ -530,6 +531,9 @@ func (t *Tx) DeleteNode(id NodeID) error {
 		_ = btx.Bucket(bucketNodeLabels).Delete(key)
 	}
 
+	if err := deleteNodeVectors(btx, id); err != nil {
+		return err
+	}
 	if err := b.Delete(key); err != nil {
 		return err
 	}

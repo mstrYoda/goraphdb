@@ -9,12 +9,20 @@
 #   ./run.sh age
 #
 # Environment overrides:
-#   WARMUP=1s DURATION=3s CONCURRENCY=16 ./run.sh
+#   WARMUP=1s DURATION=3s CONCURRENCY=16 KEYS=100000 ./run.sh
+#   ROUNDS=3 RESULTS=results/2026-12-23-x ./run.sh all
+#
+# With ROUNDS > 1 every round uses fresh volumes, its files go to
+# $RESULTS/round-N, and $RESULTS/<backend>.json holds the medians.
 set -euo pipefail
 
 cd "$(dirname "$0")"
 ROOT=$(cd .. && pwd)
-mkdir -p results bin
+ROUNDS=${ROUNDS:-1}
+RESULTS=${RESULTS:-results}
+KEYS=${KEYS:-100000}
+OUT=$RESULTS
+mkdir -p "$RESULTS" bin
 
 WARMUP=${WARMUP:-1s}
 DURATION=${DURATION:-3s}
@@ -82,8 +90,8 @@ container_of() { compose ps -q "$1"; }
 # capture_resources <service> <disk-path> <volume-name> <phase>
 capture_resources() {
   local svc=$1 diskpath=$2 vol=$3 phase=${4:-idle}
-  local out="results/resources-${svc}.txt"
-  [ "$phase" = "idle" ] || out="results/resources-${svc}-post.txt"
+  local out="$OUT/resources-${svc}.txt"
+  [ "$phase" = "idle" ] || out="$OUT/resources-${svc}-post.txt"
   : >"$out"
   local cid
   cid=$(container_of "$svc")
@@ -123,9 +131,9 @@ run_goraphdb() {
   local t0 t1
   t0=$(now_ms)
   compose run --rm --entrypoint /usr/local/bin/loader goraphdb -data /data -dataset /dataset \
-    | tee results/load-goraphdb.txt
+    | tee "$OUT"/load-goraphdb.txt
   t1=$(now_ms)
-  echo "{\"wall_ms\": $((t1 - t0))}" >> results/load-goraphdb.txt
+  echo "{\"wall_ms\": $((t1 - t0))}" >> "$OUT"/load-goraphdb.txt
 
   echo "==> starting goraphdb"
   compose up -d "$svc"
@@ -133,8 +141,8 @@ run_goraphdb() {
   capture_resources "$svc" /data "$vol"
 
   echo "==> running benchmark"
-  "$BENCH" -backend goraphdb -out results/goraphdb.json \
-    -warmup "$WARMUP" -duration "$DURATION" -concurrency "$CONCURRENCY"
+  "$BENCH" -backend goraphdb -out "$OUT"/goraphdb.json \
+    -warmup "$WARMUP" -duration "$DURATION" -concurrency "$CONCURRENCY" -keys "$KEYS"
   capture_resources "$svc" /data "$vol" post-bench
 
   compose stop "$svc" >/dev/null 2>&1 || true
@@ -157,9 +165,9 @@ run_neo4j() {
     --nodes=/dataset/neo4j/persons.csv \
     --nodes=/dataset/neo4j/movies.csv \
     --relationships=/dataset/neo4j/follows.csv \
-    --relationships=/dataset/neo4j/acted.csv 2>&1 | tee results/load-neo4j.txt
+    --relationships=/dataset/neo4j/acted.csv 2>&1 | tee "$OUT"/load-neo4j.txt
   t1=$(now_ms)
-  echo "import_wall_ms=$((t1 - t0))" | tee -a results/load-neo4j.txt
+  echo "import_wall_ms=$((t1 - t0))" | tee -a "$OUT"/load-neo4j.txt
 
   echo "==> starting neo4j"
   compose up -d "$svc"
@@ -169,13 +177,13 @@ run_neo4j() {
   t0=$(now_ms)
   "$BENCH" -backend neo4j -url bolt://127.0.0.1:7476 -setup
   t1=$(now_ms)
-  echo "setup_indexes_wall_ms=$((t1 - t0))" | tee -a results/load-neo4j.txt
+  echo "setup_indexes_wall_ms=$((t1 - t0))" | tee -a "$OUT"/load-neo4j.txt
 
   capture_resources "$svc" /data "$vol"
 
   echo "==> running benchmark"
-  "$BENCH" -backend neo4j -url bolt://127.0.0.1:7476 -out results/neo4j.json \
-    -warmup "$WARMUP" -duration "$DURATION" -concurrency "$CONCURRENCY"
+  "$BENCH" -backend neo4j -url bolt://127.0.0.1:7476 -out "$OUT"/neo4j.json \
+    -warmup "$WARMUP" -duration "$DURATION" -concurrency "$CONCURRENCY" -keys "$KEYS"
   capture_resources "$svc" /data "$vol" post-bench
 
   compose stop "$svc" >/dev/null 2>&1 || true
@@ -198,15 +206,15 @@ run_age() {
   local t0 t1
   t0=$(now_ms)
   "$(pwd)/bin/age-loader" -dsn "postgres://bench:bench@localhost:5455/bench?sslmode=disable" \
-    -dataset "$DATASET" | tee results/load-age.txt
+    -dataset "$DATASET" | tee "$OUT"/load-age.txt
   t1=$(now_ms)
-  echo "{\"wall_ms\": $((t1 - t0))}" >> results/load-age.txt
+  echo "{\"wall_ms\": $((t1 - t0))}" >> "$OUT"/load-age.txt
 
   capture_resources "$svc" /var/lib/postgresql/data "$vol"
 
   echo "==> running benchmark"
-  "$BENCH" -backend age -out results/age.json \
-    -warmup "$WARMUP" -duration "$DURATION" -concurrency "$CONCURRENCY"
+  "$BENCH" -backend age -out "$OUT"/age.json \
+    -warmup "$WARMUP" -duration "$DURATION" -concurrency "$CONCURRENCY" -keys "$KEYS"
   capture_resources "$svc" /var/lib/postgresql/data "$vol" post-bench
 
   compose stop "$svc" >/dev/null 2>&1 || true
@@ -214,13 +222,29 @@ run_age() {
   docker volume rm -f "$vol" >/dev/null 2>&1 || true
 }
 
+# rounds <backend>...: run each backend ROUNDS times, alternating backends so
+# that slow drift of the host affects all of them.
+rounds() {
+  if [ "$ROUNDS" -le 1 ]; then
+    for b in "$@"; do "run_$b"; done
+    return
+  fi
+  local n b
+  for n in $(seq "$ROUNDS"); do
+    OUT="$RESULTS/round-$n"
+    mkdir -p "$OUT"
+    for b in "$@"; do "run_$b"; done
+  done
+  for b in "$@"; do
+    "$BENCH" -aggregate -out "$RESULTS/$b.json" "$RESULTS"/round-*/"$b.json"
+  done
+}
+
 target=${1:-all}
 case "$target" in
   build) build ;;
   gen) gen ;;
-  goraphdb) build; run_goraphdb ;;
-  neo4j) build; run_neo4j ;;
-  age) build; run_age ;;
-  all) build; gen; run_goraphdb; run_neo4j; run_age ;;
+  goraphdb|neo4j|age) build; rounds "$target" ;;
+  all) build; gen; rounds goraphdb neo4j age ;;
   *) echo "usage: $0 [all|build|gen|goraphdb|neo4j|age]" >&2; exit 2 ;;
 esac

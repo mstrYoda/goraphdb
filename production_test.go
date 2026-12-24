@@ -6,9 +6,13 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
+	"strings"
 	"sync"
 	"testing"
 	"time"
+
+	bolt "github.com/mstrYoda/goraphdb/internal/bbolt"
 )
 
 // ---------------------------------------------------------------------------
@@ -363,6 +367,82 @@ func TestCompaction_Basic(t *testing.T) {
 	}
 
 	db.Close()
+}
+
+// Deleted data must give its space back, and everything else must survive,
+// including indexes and the ID allocators.
+func TestCompaction_ReclaimsSpace(t *testing.T) {
+	dir := t.TempDir()
+	db, err := Open(dir, Options{Durability: DurabilityStrict})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.CreateIndex("k"); err != nil {
+		t.Fatal(err)
+	}
+	var ids []NodeID
+	for i := 0; i < 300; i++ {
+		id, err := db.AddNodeWithLabels([]string{"L"}, Props{"k": i, "pad": strings.Repeat("x", 20000)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		ids = append(ids, id)
+	}
+	if _, err := db.AddEdge(ids[0], ids[1], "T", nil); err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range ids[10:] {
+		if err := db.DeleteNode(id); err != nil {
+			t.Fatal(err)
+		}
+	}
+	contents := func() map[string]string {
+		m := map[string]string{}
+		if err := db.shards[0].view(func(tx *bolt.Tx) error {
+			return tx.ForEach(func(name []byte, b *bolt.Bucket) error {
+				m[string(name)] = "bucket"
+				return b.ForEach(func(k, v []byte) error {
+					m[string(name)+"/"+string(k)] = string(v)
+					return nil
+				})
+			})
+		}); err != nil {
+			t.Fatal(err)
+		}
+		return m
+	}
+	want := contents()
+	if r := db.shards[0].freeRatio(); r < 0.5 {
+		t.Fatalf("free ratio %.2f after deleting nearly everything", r)
+	}
+	before, _ := db.shards[0].fileSize()
+	saved, err := db.Compact()
+	if err != nil {
+		t.Fatal(err)
+	}
+	after, _ := db.shards[0].fileSize()
+	if after > before/4 || saved != before-after {
+		t.Fatalf("size %d -> %d, reported %d saved", before, after, saved)
+	}
+	if got := contents(); !reflect.DeepEqual(got, want) {
+		t.Fatalf("contents differ: %d entries, want %d", len(got), len(want))
+	}
+	id, err := db.AddNode(nil)
+	if err != nil || id <= ids[len(ids)-1] {
+		t.Fatalf("new id %d (%v), last was %d", id, err, ids[len(ids)-1])
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	db, err = Open(dir, Options{Durability: DurabilityStrict})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	res, err := db.Cypher(context.Background(), "MATCH (n:L {k: 3}) RETURN n.k")
+	if err != nil || len(res.Rows) != 1 {
+		t.Fatalf("after reopen: %v %v", res, err)
+	}
 }
 
 func TestCompaction_PreservesData(t *testing.T) {

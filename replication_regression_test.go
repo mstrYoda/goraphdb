@@ -13,8 +13,8 @@ import (
 	"testing"
 	"time"
 
+	bolt "github.com/mstrYoda/goraphdb/internal/bbolt"
 	"github.com/vmihailenco/msgpack/v5"
-	bolt "go.etcd.io/bbolt"
 )
 
 // Regression tests for replication / HA bugs found in the 2026-12 audit.

@@ -933,3 +933,22 @@ func decodeEdgePayload(payload []byte) (*Edge, error) {
 	}
 	return e, nil
 }
+
+// mergeProps returns old updated with set. A nil value removes the property,
+// as SET n.x = null does in Cypher. Neither argument is modified.
+//
+// The replicated log relies on this too: an update op carries a removal as nil.
+func mergeProps(old, set Props) Props {
+	out := make(Props, len(old)+len(set))
+	for k, v := range old {
+		out[k] = v
+	}
+	for k, v := range set {
+		if v == nil {
+			delete(out, k)
+		} else {
+			out[k] = v
+		}
+	}
+	return out
+}

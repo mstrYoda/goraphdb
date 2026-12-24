@@ -27,6 +27,7 @@ func (db *DB) executeCypherUnion(ctx context.Context, q *CypherQuery) (*CypherRe
 	finalOrder := last.OrderBy
 	finalSkip := last.Skip
 	finalLimit := last.Limit
+	finalZero := last.ZeroLimit
 
 	var cols []string
 	var combined []map[string]any
@@ -42,6 +43,7 @@ func (db *DB) executeCypherUnion(ctx context.Context, q *CypherQuery) (*CypherRe
 			branchQ.OrderBy = nil
 			branchQ.Skip = 0
 			branchQ.Limit = 0
+			branchQ.ZeroLimit = false
 		}
 		res, err := db.executeCypherNormal(ctx, &branchQ)
 		if err != nil {
@@ -65,7 +67,9 @@ func (db *DB) executeCypherUnion(ctx context.Context, q *CypherQuery) (*CypherRe
 		}
 	}
 
-	if len(finalOrder) > 0 || finalSkip > 0 || finalLimit > 0 {
+	if finalZero {
+		combined = nil
+	} else if len(finalOrder) > 0 || finalSkip > 0 || finalLimit > 0 {
 		proj := make([]projectedRow, len(combined))
 		for i, row := range combined {
 			proj[i] = projectedRow{row: row}

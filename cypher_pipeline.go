@@ -1386,6 +1386,9 @@ func expandUnwindRows(un *UnwindClause, rows []map[string]any) ([]map[string]any
 // projectQueryRows runs the post-MATCH row pipeline: optional WITH, optional
 // UNWIND, then RETURN with grouping/DISTINCT/ORDER BY/SKIP/LIMIT.
 func (db *DB) projectQueryRows(q *CypherQuery, bindings []map[string]any) (*CypherResult, error) {
+	if q.ZeroLimit { // only writes get here with LIMIT 0
+		return q.noRows(), nil
+	}
 	rows := bindings
 	applyWith := func(w *WithClause) error {
 		_, out, err := projectRows(rows, w.Items, w.Distinct, w.Where, w.OrderBy, w.Skip, w.Limit)

@@ -7,8 +7,8 @@ import (
 	"sync"
 	"sync/atomic"
 
+	bolt "github.com/mstrYoda/goraphdb/internal/bbolt"
 	"github.com/vmihailenco/msgpack/v5"
-	bolt "go.etcd.io/bbolt"
 )
 
 // appliedLSNPersistInterval is the minimum number of LSNs the watermark must
@@ -301,6 +301,8 @@ func (a *Applier) applyOp(entry *WALEntry) error {
 		err = a.applyAddNodeWithLabels(entry.Payload)
 	case OpAddLabel:
 		err = a.applyAddLabel(entry.Payload)
+	case OpSetVector:
+		err = a.applySetVector(entry.Payload)
 	case OpRemoveLabel:
 		err = a.applyRemoveLabel(entry.Payload)
 	case OpCreateIndex:
@@ -450,18 +452,18 @@ func (a *Applier) applyUpdateNode(payload []byte) error {
 			return err
 		}
 
-		for k, v := range p.Props {
-			oldProps[k] = v
+		if err := deleteNilVectors(tx, p.ID, p.Props); err != nil {
+			return err
 		}
-
-		data, err := encodeProps(oldProps)
+		newProps := mergeProps(oldProps, p.Props)
+		data, err := encodeProps(newProps)
 		if err != nil {
 			return err
 		}
 		if err := b.Put(key, data); err != nil {
 			return err
 		}
-		return a.db.indexNodeProps(tx, p.ID, oldProps)
+		return a.db.indexNodeProps(tx, p.ID, newProps)
 	})
 }
 
@@ -524,6 +526,9 @@ func (a *Applier) applyDeleteNode(payload []byte) error {
 				_ = idxBucket.Delete(encodeLabelIndexKey(l, p.ID))
 			}
 			_ = tx.Bucket(bucketNodeLabels).Delete(encodeNodeID(p.ID))
+		}
+		if err := deleteNodeVectors(tx, p.ID); err != nil {
+			return err
 		}
 
 		if err := b.Delete(key); err != nil {
@@ -685,6 +690,20 @@ func (a *Applier) applyDeleteEdge(payload []byte) error {
 	})
 }
 
+func (a *Applier) applySetVector(payload []byte) error {
+	var p WALSetVector
+	if err := msgpack.Unmarshal(payload, &p); err != nil {
+		return err
+	}
+	return a.db.shardFor(p.ID).writeUpdate(context.Background(), func(tx *bolt.Tx) error {
+		err := setVectorInTx(tx, p.ID, p.Property, p.Data)
+		if errors.Is(err, ErrNotFound) {
+			return fmt.Errorf("applier: node %d: %w", p.ID, errMissingTarget)
+		}
+		return err
+	})
+}
+
 func (a *Applier) applyUpdateEdge(payload []byte) error {
 	var p WALUpdateEdge
 	if err := msgpack.Unmarshal(payload, &p); err != nil {
@@ -702,12 +721,7 @@ func (a *Applier) applyUpdateEdge(payload []byte) error {
 		if err != nil {
 			return err
 		}
-		if edge.Props == nil {
-			edge.Props = make(Props)
-		}
-		for k, v := range p.Props {
-			edge.Props[k] = v
-		}
+		edge.Props = mergeProps(edge.Props, p.Props)
 
 		newData, err := encodeEdge(edge)
 		if err != nil {
@@ -831,37 +845,8 @@ func (a *Applier) applyRemoveLabel(payload []byte) error {
 		if tx.Bucket(bucketNodes).Get(encodeNodeID(p.ID)) == nil {
 			return nil // node already gone — idempotent
 		}
-
-		existing := loadLabels(tx, p.ID)
-		removeSet := make(map[string]bool, len(p.Labels))
-		for _, l := range p.Labels {
-			removeSet[l] = true
-		}
-
-		var kept []string
-		for _, l := range existing {
-			if !removeSet[l] {
-				kept = append(kept, l)
-			}
-		}
-
-		if len(kept) == 0 {
-			_ = tx.Bucket(bucketNodeLabels).Delete(encodeNodeID(p.ID))
-		} else {
-			labelData, err := msgpack.Marshal(kept)
-			if err != nil {
-				return err
-			}
-			if err := tx.Bucket(bucketNodeLabels).Put(encodeNodeID(p.ID), labelData); err != nil {
-				return err
-			}
-		}
-
-		idxBucket := tx.Bucket(bucketIdxNodeLabel)
-		for _, l := range p.Labels {
-			_ = idxBucket.Delete(encodeLabelIndexKey(l, p.ID))
-		}
-		return nil
+		_, err := a.db.removeLabelsInTx(tx, p.ID, p.Labels)
+		return err
 	})
 }
 

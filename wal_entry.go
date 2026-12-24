@@ -41,6 +41,7 @@ const (
 	OpReserveIDs                               // Raft mode: reserve a block of node/edge IDs for the leader
 	OpDetachDeleteNode                         // Raft mode: delete a node and all its edges (FSM-side cascade)
 	OpSetClusterPeer                           // Raft mode: record (or remove) a member's HTTP address
+	OpSetVector                                // store or remove a node's vector
 )
 
 // String returns a human-readable name for the operation type.
@@ -88,6 +89,8 @@ func (op OpType) String() string {
 		return "DetachDeleteNode"
 	case OpSetClusterPeer:
 		return "SetClusterPeer"
+	case OpSetVector:
+		return "SetVector"
 	default:
 		return "Unknown"
 	}
@@ -128,7 +131,7 @@ type WALBatchNode struct {
 	Props Props  `msgpack:"props"`
 }
 
-// WALUpdateNode is the payload for OpUpdateNode (merge update).
+// WALUpdateNode is the payload for OpUpdateNode (merge update; nil removes a property).
 type WALUpdateNode struct {
 	ID    NodeID `msgpack:"id"`
 	Props Props  `msgpack:"props"` // properties to merge into existing
@@ -176,7 +179,7 @@ type WALDeleteEdge struct {
 	Label string `msgpack:"label"`
 }
 
-// WALUpdateEdge is the payload for OpUpdateEdge.
+// WALUpdateEdge is the payload for OpUpdateEdge (merge update; nil removes a property).
 type WALUpdateEdge struct {
 	ID    EdgeID `msgpack:"id"`
 	From  NodeID `msgpack:"from"` // needed to locate the edge's shard
@@ -188,6 +191,14 @@ type WALAddNodeWithLabels struct {
 	ID     NodeID   `msgpack:"id"`
 	Labels []string `msgpack:"labels"`
 	Props  Props    `msgpack:"props"`
+}
+
+// WALSetVector is the payload for OpSetVector. Data is the encoded vector (see
+// vector.go); empty removes it.
+type WALSetVector struct {
+	ID       NodeID `msgpack:"id"`
+	Property string `msgpack:"prop"`
+	Data     []byte `msgpack:"data,omitempty"`
 }
 
 // WALAddLabel is the payload for OpAddLabel.

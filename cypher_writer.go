@@ -6,7 +6,7 @@ import (
 )
 
 // cypherWriter is the mutation surface used by Cypher write queries
-// (CREATE, MERGE, MATCH ... SET / DELETE).
+// (CREATE, MERGE, MATCH ... SET / REMOVE / DELETE).
 //
 // In Raft mode it is a raftBatch: the whole query becomes one Raft command
 // at commit, so a query that fails midway applies nothing on any node. In
@@ -20,6 +20,9 @@ type cypherWriter interface {
 	addNode(labels []string, props Props) (*Node, error)
 	addEdge(from, to NodeID, label string, props Props) (*Edge, error)
 	updateNode(id NodeID, props Props) error
+	updateEdge(id EdgeID, props Props) error
+	removeLabels(id NodeID, labels []string) error
+	setVector(id NodeID, property string, v Vector) error
 	deleteNode(id NodeID) error
 	deleteEdge(id EdgeID) error
 	commit() error
@@ -51,6 +54,17 @@ func (w raftCypherWriter) addEdge(from, to NodeID, label string, props Props) (*
 }
 func (w raftCypherWriter) updateNode(id NodeID, props Props) error {
 	return w.b.updateNode(id, props, true)
+}
+func (w raftCypherWriter) updateEdge(id EdgeID, props Props) error { return w.b.updateEdge(id, props) }
+func (w raftCypherWriter) removeLabels(id NodeID, labels []string) error {
+	return w.b.removeLabels(id, labels)
+}
+func (w raftCypherWriter) setVector(id NodeID, property string, v Vector) error {
+	data, err := encodeVector(v)
+	if err != nil {
+		return err
+	}
+	return w.b.setVector(id, property, data)
 }
 func (w raftCypherWriter) deleteNode(id NodeID) error { return w.b.deleteNode(id) }
 func (w raftCypherWriter) deleteEdge(id EdgeID) error { return w.b.deleteEdge(id) }
@@ -92,6 +106,18 @@ func (d *directCypherWriter) addEdge(from, to NodeID, label string, props Props)
 
 func (d *directCypherWriter) updateNode(id NodeID, props Props) error {
 	return d.w.UpdateNode(id, props)
+}
+
+func (d *directCypherWriter) updateEdge(id EdgeID, props Props) error {
+	return d.w.UpdateEdge(id, props)
+}
+
+func (d *directCypherWriter) removeLabels(id NodeID, labels []string) error {
+	return d.w.RemoveLabel(id, labels...)
+}
+
+func (d *directCypherWriter) setVector(id NodeID, property string, v Vector) error {
+	return d.db.SetVector(d.w.ctx, id, property, v)
 }
 
 func (d *directCypherWriter) deleteNode(id NodeID) error {

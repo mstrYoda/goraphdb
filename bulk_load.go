@@ -4,8 +4,8 @@ import (
 	"context"
 	"fmt"
 
+	bolt "github.com/mstrYoda/goraphdb/internal/bbolt"
 	"github.com/vmihailenco/msgpack/v5"
-	bolt "go.etcd.io/bbolt"
 )
 
 // nodeWriteScratch holds reusable buffers for one batch loader transaction.

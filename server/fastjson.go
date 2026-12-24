@@ -43,34 +43,52 @@ func decodeJSONRequestBody(r *http.Request, v any) error {
 	return err
 }
 
+// queryParams is the "params" object of a Cypher request. Integers decode to
+// int64 rather than float64, so they match the type of integer literals and
+// keep their full precision.
+type queryParams map[string]any
+
+func (p *queryParams) UnmarshalJSON(data []byte) error {
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.UseNumber()
+	var m map[string]any
+	if err := dec.Decode(&m); err != nil {
+		return err
+	}
+	*p = m // json.Number values are converted when the query is bound
+	return nil
+}
+
 // decodeCypherQueryRequest decodes the common {"query":"..."} request shape
 // without invoking encoding/json reflection. Anything more complex (extra
 // fields, duplicate keys, unusual escapes) falls back to json.Unmarshal so
 // validation semantics stay identical.
-func decodeCypherQueryRequest(r *http.Request) (string, error) {
+func decodeCypherQueryRequest(r *http.Request) (string, queryParams, error) {
 	buf := requestBufferPool.Get().(*bytes.Buffer)
 	buf.Reset()
 	_, err := io.Copy(buf, r.Body)
 	if err != nil {
 		requestBufferPool.Put(buf)
-		return "", err
+		return "", nil, err
 	}
 	data := buf.Bytes()
+	var params queryParams
 	query, ok := parseSimpleCypherQueryJSON(data)
 	if !ok {
 		var req struct {
-			Query string `json:"query"`
+			Query  string      `json:"query"`
+			Params queryParams `json:"params"`
 		}
 		err = json.Unmarshal(data, &req)
 		if err == nil {
-			query = req.Query
+			query, params = req.Query, req.Params
 		}
 	}
 	if buf.Cap() <= 1<<20 {
 		buf.Reset()
 		requestBufferPool.Put(buf)
 	}
-	return query, err
+	return query, params, err
 }
 
 func skipJSONSpace(data []byte, i int) int {

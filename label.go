@@ -4,9 +4,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 
+	bolt "github.com/mstrYoda/goraphdb/internal/bbolt"
 	"github.com/vmihailenco/msgpack/v5"
-	bolt "go.etcd.io/bbolt"
 )
 
 // AddNodeWithLabels creates a new node with labels and properties.
@@ -202,46 +203,8 @@ func (db *DB) RemoveLabel(id NodeID, labels ...string) error {
 
 	s := db.shardFor(id)
 	err := s.writeUpdate(context.Background(), func(tx *bolt.Tx) error {
-		if tx.Bucket(bucketNodes).Get(encodeNodeID(id)) == nil {
-			return fmt.Errorf("graphdb: node %d not found", id)
-		}
-
-		existing := loadLabels(tx, id)
-		removeSet := make(map[string]bool, len(labels))
-		for _, l := range labels {
-			removeSet[l] = true
-		}
-
-		var kept []string
-		for _, l := range existing {
-			if !removeSet[l] {
-				kept = append(kept, l)
-			}
-		}
-
-		// Persist updated labels.
-		if len(kept) == 0 {
-			if err := tx.Bucket(bucketNodeLabels).Delete(encodeNodeID(id)); err != nil {
-				return err
-			}
-		} else {
-			data, err := msgpack.Marshal(kept)
-			if err != nil {
-				return err
-			}
-			if err := tx.Bucket(bucketNodeLabels).Put(encodeNodeID(id), data); err != nil {
-				return err
-			}
-		}
-
-		// Remove index entries.
-		idxBucket := tx.Bucket(bucketIdxNodeLabel)
-		for _, l := range labels {
-			if err := idxBucket.Delete(encodeLabelIndexKey(l, id)); err != nil {
-				return err
-			}
-		}
-		return nil
+		_, err := db.removeLabelsInTx(tx, id, labels)
+		return err
 	})
 	if err != nil {
 		db.log.Error("failed to remove labels", "id", id, "labels", labels, "error", err)
@@ -253,6 +216,54 @@ func (db *DB) RemoveLabel(id NodeID, labels ...string) error {
 	db.ncache.Invalidate(id)
 	db.log.Debug("labels removed", "id", id, "labels", labels)
 	return nil
+}
+
+// removeLabelsInTx removes labels from a node together with their label-index
+// and unique-constraint entries. It reports whether the node had any of them.
+func (db *DB) removeLabelsInTx(tx *bolt.Tx, id NodeID, labels []string) (bool, error) {
+	key := encodeNodeID(id)
+	nodeData := tx.Bucket(bucketNodes).Get(key)
+	if nodeData == nil {
+		return false, fmt.Errorf("%w: node %d", ErrNotFound, id)
+	}
+	var kept, removed []string
+	for _, l := range loadLabels(tx, id) {
+		if slices.Contains(labels, l) {
+			removed = append(removed, l)
+		} else {
+			kept = append(kept, l)
+		}
+	}
+	if len(removed) == 0 {
+		return false, nil
+	}
+	// Unique constraints are scoped to a label: the node no longer holds the
+	// values for labels it lost.
+	props, err := decodeProps(nodeData)
+	if err != nil {
+		return false, err
+	}
+	if err := db.unindexUniqueConstraints(tx, id, removed, props); err != nil {
+		return false, err
+	}
+	if len(kept) == 0 {
+		err = tx.Bucket(bucketNodeLabels).Delete(key)
+	} else {
+		var data []byte
+		if data, err = marshalSorted(kept); err == nil {
+			err = tx.Bucket(bucketNodeLabels).Put(key, data)
+		}
+	}
+	if err != nil {
+		return false, err
+	}
+	idx := tx.Bucket(bucketIdxNodeLabel)
+	for _, l := range removed {
+		if err := idx.Delete(encodeLabelIndexKey(l, id)); err != nil {
+			return false, err
+		}
+	}
+	return true, nil
 }
 
 // GetLabels returns the labels for a node.

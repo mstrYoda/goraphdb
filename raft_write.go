@@ -8,7 +8,7 @@ import (
 	"sync"
 	"sync/atomic"
 
-	bolt "go.etcd.io/bbolt"
+	bolt "github.com/mstrYoda/goraphdb/internal/bbolt"
 )
 
 // ---------------------------------------------------------------------------
@@ -373,6 +373,13 @@ func (w Writer) SetNodeProps(id NodeID, props Props) error {
 		return w.db.raftOp(w.ctx, OpSetNodeProps, WALSetNodeProps{ID: id, Props: props})
 	}
 	return w.db.SetNodeProps(id, props)
+}
+
+func (w Writer) RemoveLabel(id NodeID, labels ...string) error {
+	if w.raft() {
+		return w.db.raftOp(w.ctx, OpRemoveLabel, WALRemoveLabel{ID: id, Labels: labels})
+	}
+	return w.db.RemoveLabel(id, labels...)
 }
 
 func (w Writer) DeleteNode(id NodeID) error {

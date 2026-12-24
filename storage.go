@@ -12,7 +12,7 @@ import (
 	"sync/atomic"
 	"time"
 
-	bolt "go.etcd.io/bbolt"
+	bolt "github.com/mstrYoda/goraphdb/internal/bbolt"
 )
 
 // Group commit note: concurrent durable writers are coalesced into one bbolt
@@ -46,6 +46,7 @@ var (
 	bucketIdxComposite = []byte("idx_composite")  // composite property index
 	bucketIdxUnique    = []byte("idx_unique")     // unique constraint value index
 	bucketUniqueMeta   = []byte("unique_meta")    // unique constraint metadata
+	bucketVectors      = []byte("vectors")        // property + "\x00" + nodeID → vector (vector.go)
 
 	// Meta keys
 	metaNextNodeID = []byte("next_node_id")
@@ -72,6 +73,7 @@ var allBuckets = [][]byte{
 	bucketIdxUnique,
 	bucketSchema,
 	bucketUniqueMeta,
+	bucketVectors,
 }
 
 // shardSyncInterval is how often the background goroutine calls db.Sync()
@@ -87,6 +89,10 @@ type shard struct {
 	handle atomic.Pointer[bolt.DB]
 	path   string
 	owner  *DB // owning DB (set after Open); used to bump read caches on writes
+
+	// pinned is set only on the private shards of a Snapshot: every read uses
+	// this transaction and handle is nil. See Snapshot for its lifetime.
+	pinned *bolt.Tx
 
 	// Atomic counters cached in memory for fast ID generation.
 	nextNodeID atomic.Uint64
@@ -171,6 +177,10 @@ func openShard(path string, opts Options) (*shard, error) {
 	// Data/meta pages are still fsynced according to NoSync.
 	boltOpts.NoFreelistSync = true
 	boltOpts.FreelistType = bolt.FreelistMapType
+	// Durable commits go through our bbolt fork's page log: one sync per
+	// commit instead of two. After a clean close the file is an ordinary
+	// bbolt file again.
+	boltOpts.PageLog = !opts.NoSync
 	if opts.MmapSize > 0 {
 		boltOpts.InitialMmapSize = opts.MmapSize
 	}
@@ -236,13 +246,16 @@ func (s *shard) bdb() *bolt.DB { return s.handle.Load() }
 
 // view runs a read transaction on the current file.
 //
-// Reads take no lock in the common case. Compaction and snapshot restore
-// swap the file under swapMu (write side): bbolt's Close waits for read
-// transactions still open on the old file, and a read that starts after the
-// close fails with ErrDatabaseNotOpen before running fn. Such a read waits
-// for the swap to finish and runs again on the new file. If the handle did
-// not change, the database itself was closed and the error is returned.
+// Reads take no lock in the common case and may be nested. Compaction and
+// snapshot restore replace the handle and then close the old one, which waits
+// for its open read transactions. A read that starts on the old handle after
+// that fails with ErrDatabaseNotOpen before running fn, and runs again on the
+// new file. If the handle did not change, the database itself was closed and
+// the error is returned.
 func (s *shard) view(fn func(tx *bolt.Tx) error) error {
+	if s.pinned != nil {
+		return fn(s.pinned)
+	}
 	for {
 		h := s.bdb()
 		err := h.View(fn)
@@ -255,6 +268,10 @@ func (s *shard) view(fn func(tx *bolt.Tx) error) error {
 // beginRead opens a long-lived read transaction (iterators, snapshots) with
 // the same swap handling as view.
 func (s *shard) beginRead() (*bolt.Tx, error) {
+	if s.pinned != nil {
+		// The caller would close it under the snapshot's other readers.
+		return nil, errors.New("graphdb: cannot open a transaction on a snapshot")
+	}
 	for {
 		h := s.bdb()
 		tx, err := h.Begin(false)
@@ -267,6 +284,9 @@ func (s *shard) beginRead() (*bolt.Tx, error) {
 // waitSwap waits for an in-progress file swap and reports whether the
 // handle changed from old (true: retry on the new file).
 func (s *shard) waitSwap(old *bolt.DB) bool {
+	if s.bdb() != old {
+		return true // no lock: the swap may be waiting for the caller
+	}
 	s.swapMu.RLock()
 	h := s.bdb()
 	s.swapMu.RUnlock()

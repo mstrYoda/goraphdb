@@ -41,6 +41,11 @@ func (db *DB) executeCreate(ctx context.Context, w *CypherWrite) (*CypherCreateR
 	if db.isClosed() {
 		return nil, fmt.Errorf("graphdb: database is closed")
 	}
+	// A follower may hold stale data: it must never conclude from it that the
+	// write has nothing to do, but leave the statement to the leader.
+	if err := db.writeGuard(); err != nil {
+		return nil, err
+	}
 
 	// Determine the match rows supplying endpoint bindings for CREATE.
 	// Standalone CREATE executes once with an empty binding map.
@@ -129,7 +134,11 @@ func (db *DB) executeCreatePattern(ctx context.Context, cw cypherWriter, cp Crea
 		}
 
 		// Labelled nodes are checked against unique constraints.
+		props, vectors := splitVectors(props)
 		node, err := cw.addNode(np.Labels, props)
+		if err == nil {
+			err = writeVectors(cw, node.ID, vectors)
+		}
 		if err != nil {
 			return fmt.Errorf("cypher exec: CREATE node failed: %w", err)
 		}
@@ -165,6 +174,9 @@ func (db *DB) executeCreatePattern(ctx context.Context, cw cypherWriter, cp Crea
 		// Edge properties.
 		var edgeProps Props
 		if len(rp.Props) > 0 {
+			if _, vectors := splitVectors(rp.Props); len(vectors) > 0 {
+				return errEdgeVector
+			}
 			edgeProps = Props(rp.Props)
 		}
 		edge, err := cw.addEdge(fromID, toID, label, edgeProps)
@@ -201,6 +213,11 @@ func (db *DB) executeCreatePattern(ctx context.Context, cw cypherWriter, cp Crea
 func (db *DB) executeMerge(ctx context.Context, m *CypherMerge) (*CypherResult, error) {
 	if db.isClosed() {
 		return nil, fmt.Errorf("graphdb: database is closed")
+	}
+	// A follower may hold stale data: it must never conclude from it that the
+	// write has nothing to do, but leave the statement to the leader.
+	if err := db.writeGuard(); err != nil {
+		return nil, err
 	}
 
 	baseBindings := []map[string]any{{}}
@@ -377,32 +394,56 @@ func (db *DB) applyMergeSetItems(cw cypherWriter, setItems []SetItem, bindings m
 	if err := db.writeGuard(); err != nil {
 		return err
 	}
-	perNode := make(map[*Node]Props)
-	var order []*Node
+	perTarget := make(map[any]Props) // by *Node or *Edge
+	var order []any
 	for _, si := range setItems {
 		val, err := evalExpr(&si.Value, bindings)
 		if err != nil {
 			return fmt.Errorf("cypher exec: MERGE SET value eval: %w", err)
 		}
-		n, ok := bindings[si.Variable].(*Node)
-		if !ok || n == nil {
-			continue // relationship SET not supported (matches SET semantics)
+		target, err := setTarget(bindings, si.Variable)
+		if err != nil {
+			return err
 		}
-		if perNode[n] == nil {
-			perNode[n] = make(Props)
-			order = append(order, n)
+		if target == nil {
+			continue
 		}
-		perNode[n][si.Property] = val
+		if perTarget[target] == nil {
+			perTarget[target] = make(Props)
+			order = append(order, target)
+		}
+		perTarget[target][si.Property] = val
 	}
-	for _, n := range order {
-		if err := cw.updateNode(n.ID, perNode[n]); err != nil {
+	for _, target := range order {
+		if err := writeSet(cw, target, perTarget[target]); err != nil {
 			return fmt.Errorf("cypher exec: MERGE SET failed: %w", err)
-		}
-		for k, v := range perNode[n] {
-			n.Props[k] = v
 		}
 	}
 	return nil
+}
+
+// setTarget returns the *Node or *Edge that a SET or REMOVE item changes, or nil if
+// the variable is null, as after an OPTIONAL MATCH without a match.
+func setTarget(row map[string]any, variable string) (any, error) {
+	val, ok := row[variable]
+	if !ok {
+		return nil, fmt.Errorf("cypher exec: SET/REMOVE variable %q is not defined", variable)
+	}
+	switch v := val.(type) {
+	case nil:
+		return nil, nil
+	case *Node:
+		if v == nil {
+			return nil, nil
+		}
+		return v, nil
+	case *Edge:
+		if v == nil {
+			return nil, nil
+		}
+		return v, nil
+	}
+	return nil, fmt.Errorf("cypher exec: SET/REMOVE variable %q is not a node or relationship", variable)
 }
 
 // executeMergeRelationship matches or creates a relationship between the
@@ -582,17 +623,19 @@ func (db *DB) CypherCreate(ctx context.Context, query string) (*CypherCreateResu
 	}
 
 	return safeExecuteResult(func() (*CypherCreateResult, error) {
-		w := db.cache.getWrite(query)
-		if w == nil {
-			parsed, err := parseCypher(query)
-			if err != nil {
-				return nil, err
-			}
-			if parsed.write == nil {
-				return nil, fmt.Errorf("cypher exec: expected CREATE query, got MATCH")
-			}
-			w = parsed.write
-			db.cache.putWrite(query, w)
+		parsed, err := db.parseCached(query)
+		if err != nil {
+			return nil, err
+		}
+		if parsed.write == nil {
+			return nil, fmt.Errorf("cypher exec: expected a CREATE query")
+		}
+		if parsed, err = parsed.bind(db, nil); err != nil {
+			return nil, err
+		}
+		w := parsed.write
+		if w.Explain == ExplainOnly {
+			return &CypherCreateResult{}, nil
 		}
 
 		start := time.Now()
