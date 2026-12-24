@@ -885,6 +885,7 @@ optional sharding.
 
 ### How it works
 
+<!-- diagram: raft-flow (drawn as an animation on goraphdb.com/docs) -->
 ```
  client ─► any node ─(follower: HTTP forward)─► leader
                                                │ validate, build one command
@@ -1081,6 +1082,7 @@ and existing ones should convert with `-migrate-to-raft` (above).
 
 ## Architecture
 
+<!-- diagram: layer-map (drawn as an animation on goraphdb.com/docs) -->
 ```
 ┌──────────────────────────────────────────────────────────────┐
 │                     Management UI                            │
@@ -1130,6 +1132,7 @@ and existing ones should convert with `-migrate-to-raft` (above).
 | `idx_node_label` | `"label" \| nodeID` | ∅ | Label → node index |
 | `idx_unique` | `"label\0property\0value"` | `uint64 nodeID` | Unique constraint value index |
 | `unique_meta` | `"label\0property"` | ∅ | Unique constraint metadata |
+| `vectors` | `"property\0" \| nodeID` | `float32` list | Embeddings for [vector search](#vector-search) |
 | `meta` | `"node_counter"` / `"edge_counter"` | `uint64` | ID allocation counters |
 
 ### Concurrency Model

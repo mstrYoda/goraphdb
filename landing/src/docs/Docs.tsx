@@ -1,9 +1,15 @@
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ComponentType } from 'react'
+import { createPortal } from 'react-dom'
 import { Github, Pencil } from 'lucide-react'
 import Nav from '../components/Nav'
 import Footer from '../components/Footer'
 import { renderDocs, type TocItem } from './render'
 import { GITHUB } from '../site'
+import RaftFlow from './diagrams/RaftFlow'
+import LayerMap from './diagrams/LayerMap'
+
+// Interactive versions of the README's text drawings, by marker name.
+const diagrams: Record<string, ComponentType> = { 'raft-flow': RaftFlow, 'layer-map': LayerMap }
 
 function groupToc(toc: TocItem[]) {
   const groups: { item: TocItem; children: TocItem[] }[] = []
@@ -19,6 +25,12 @@ export default function Docs() {
   const groups = useMemo(() => groupToc(toc), [toc])
   const [active, setActive] = useState<string>(toc[0]?.id ?? '')
   const ref = useRef<HTMLElement>(null)
+  const content = useMemo(() => ({ __html: html }), [html])
+  const [slots, setSlots] = useState<HTMLElement[]>([])
+
+  useLayoutEffect(() => {
+    setSlots([...(ref.current?.querySelectorAll<HTMLElement>('[data-diagram]') ?? [])])
+  }, [html])
 
   // Scroll-spy: highlight the heading closest to the top of the viewport.
   useEffect(() => {
@@ -147,7 +159,11 @@ export default function Docs() {
               </details>
             </header>
 
-            <article ref={ref} className="doc max-w-3xl" dangerouslySetInnerHTML={{ __html: html }} />
+            <article ref={ref} className="doc max-w-3xl" dangerouslySetInnerHTML={content} />
+            {slots.map((el) => {
+              const Diagram = diagrams[el.dataset.diagram!]
+              return Diagram && createPortal(<Diagram />, el, el.dataset.diagram)
+            })}
           </main>
         </div>
       </div>

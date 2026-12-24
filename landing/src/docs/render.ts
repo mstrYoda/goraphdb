@@ -40,6 +40,9 @@ export function renderDocs(): { html: string; toc: TocItem[] } {
   const source = readme
     .replace(/^# .*\n/, '')
     .replace(/^!\[[^\]]*\]\(assets\/query\.png\)\s*\n/m, '')
+    // A text drawing marked `<!-- diagram: name ... -->` becomes an empty slot;
+    // Docs.tsx renders the interactive version into it. GitHub shows the text.
+    .replace(/^<!-- diagram: ([\w-]+).*-->\n```[^\n]*\n[\s\S]*?\n```$/gm, '<div data-diagram="$1"></div>')
 
   const toc: TocItem[] = []
   const seen = new Map<string, number>()
