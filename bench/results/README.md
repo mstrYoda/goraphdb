@@ -10,7 +10,17 @@ comparison is in
 `2026-12-20-further-optimizations-and-rerun.md`,
 `2026-12-20-competitor-recomparison-and-rerun.md`, `2026-12-19-next-steps-and-rerun.md`).
 
-## Current canonical files
+## Current numbers: `2026-12-24-page-log/`
+
+Median of 3 rounds on the corrected harness (`<backend>.json`), the single
+rounds (`round-N/`) and the log. The report takes AGE's multi-hop reads from the
+longer run in `2026-12-23-params/age-reads-6s.json`.
+See [`the report`](../../docs/benchmarks/2026-12-24-page-log-benchmark.md).
+
+## Last run of the old harness
+
+Kept for history. Its `set_prop` and `merge_upsert` rewrote unchanged values
+and are not comparable with the current numbers.
 
 | File | Contents |
 | --- | --- |

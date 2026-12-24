@@ -66,7 +66,7 @@
 /* ── Rendered Markdown (docs) ──────────────────────────────────────────── */
 .doc { color: theme('colors.ink.300'); font-size: 15.5px; line-height: 1.75; }
 .doc > * + * { margin-top: 1.1em; }
-.doc h2, .doc h3, .doc h4 { position: relative; color: #fff; letter-spacing: -0.02em; font-weight: 600; scroll-margin-top: 90px; }
+.doc h2, .doc h3, .doc h4 { position: relative; color: #fff; letter-spacing: -0.02em; font-weight: 600; scroll-margin-top: 16px; }
 .doc h2 { font-size: 28px; line-height: 1.2; margin-top: 2.6em; padding-top: 1.4em; border-top: 1px solid rgb(255 255 255 / 0.06); }
 .doc h2:first-child { margin-top: 1.2em; border-top: 0; padding-top: 0; }
 .doc h3 { font-size: 20px; margin-top: 2em; }
@@ -81,7 +81,7 @@
 .doc ul { list-style: disc; } .doc ol { list-style: decimal; }
 .doc li + li { margin-top: .4em; }
 .doc li::marker { color: theme('colors.ink.600'); }
-.doc :not(pre) > code { font-family: theme('fontFamily.mono'); font-size: .86em; color: theme('colors.ink.100'); background: rgb(255 255 255 / 0.06); border: 1px solid rgb(255 255 255 / 0.06); border-radius: 6px; padding: .12em .38em; }
+.doc :not(pre) > code { font-family: theme('fontFamily.mono'); font-size: .86em; color: theme('colors.ink.100'); background: rgb(255 255 255 / 0.06); border: 1px solid rgb(255 255 255 / 0.06); border-radius: 6px; padding: .12em .38em; overflow-wrap: break-word; }
 .doc .code { border: 1px solid rgb(255 255 255 / 0.08); border-radius: 14px; background: theme('colors.ink.925'); overflow: hidden; margin-top: 1.3em; margin-bottom: 1.3em; }
 .doc .code-head { display: flex; align-items: center; justify-content: space-between; height: 36px; padding: 0 8px 0 14px; border-bottom: 1px solid rgb(255 255 255 / 0.06); font-family: theme('fontFamily.mono'); font-size: 11.5px; color: theme('colors.ink.500'); }
 .doc .code-head button { height: 24px; padding: 0 8px; border-radius: 6px; color: theme('colors.ink.400'); }

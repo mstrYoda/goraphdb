@@ -40,6 +40,7 @@ const cols = [
     title: 'Product',
     links: [
       ['Features', '/#features'],
+      ['Vector search', '/#vector-search'],
       ['Architecture', '/#architecture'],
       ['Console', '/#console'],
       ['Benchmarks', '/#benchmarks'],

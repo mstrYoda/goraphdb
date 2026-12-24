@@ -29,74 +29,74 @@ type BenchmarkRow = {
 const readRows: BenchmarkRow[] = [
   {
     name: 'Point lookup',
-    query: 'MATCH (p:Person {name: "Person_v"}) RETURN p.name',
+    query: 'MATCH (p:Person {name: $name}) RETURN p.name',
     scores: {
-      goraphdb: { p50: 0.080, ops: 46156 },
-      neo4j: { p50: 0.210, ops: 23244 },
-      age: { p50: 0.083, ops: 47184 },
+      goraphdb: { p50: 0.081, ops: 42122 },
+      neo4j: { p50: 0.191, ops: 26605 },
+      age: { p50: 0.126, ops: 38318 },
     },
   },
   {
     name: 'Indexed property',
-    query: 'MATCH (p:Person {id: v}) RETURN p.name',
+    query: 'MATCH (p:Person {id: $id}) RETURN p.name',
     scores: {
-      goraphdb: { p50: 0.076, ops: 49464 },
-      neo4j: { p50: 0.189, ops: 30013 },
-      age: { p50: 0.084, ops: 43815 },
+      goraphdb: { p50: 0.081, ops: 42551 },
+      neo4j: { p50: 0.189, ops: 27707 },
+      age: { p50: 0.124, ops: 39153 },
     },
   },
   {
     name: '1-hop traversal',
-    query: 'MATCH (p:Person {name: "Person_v"})-[:FOLLOWS]->(f) RETURN f.name LIMIT 20',
+    query: 'MATCH (p:Person {name: $name})-[:FOLLOWS]->(f) RETURN f.name LIMIT 20',
     scores: {
-      goraphdb: { p50: 0.081, ops: 40106 },
-      neo4j: { p50: 0.202, ops: 25531 },
-      age: { p50: 0.104, ops: 42209 },
+      goraphdb: { p50: 0.091, ops: 39327 },
+      neo4j: { p50: 0.203, ops: 25146 },
+      age: { p50: 0.266, ops: 16499 },
     },
   },
   {
     name: '2-hop traversal',
-    query: 'MATCH (p:Person {name: "Person_v"})-[:FOLLOWS*2..2]->(x) RETURN x.name LIMIT 50',
+    query: 'MATCH (p:Person {name: $name})-[:FOLLOWS*2..2]->(x) RETURN x.name LIMIT 50',
     scores: {
-      goraphdb: { p50: 0.102, ops: 31066 },
-      neo4j: { p50: 0.273, ops: 17097 },
-      age: { p50: 137.476, ops: 21 },
+      goraphdb: { p50: 0.111, ops: 31677 },
+      neo4j: { p50: 0.289, ops: 17201 },
+      age: { p50: 136.853, ops: 12 },
     },
   },
   {
     name: '3-hop traversal',
-    query: 'MATCH (p:Person {name: "Person_v"})-[:FOLLOWS*3..3]->(x) RETURN x.name LIMIT 50',
+    query: 'MATCH (p:Person {name: $name})-[:FOLLOWS*3..3]->(x) RETURN x.name LIMIT 50',
     scores: {
-      goraphdb: { p50: 0.126, ops: 24845 },
-      neo4j: { p50: 0.373, ops: 12011 },
-      age: { p50: 249.157, ops: 11 },
+      goraphdb: { p50: 0.147, ops: 25275 },
+      neo4j: { p50: 0.392, ops: 13296 },
+      age: { p50: 251.659, ops: 9 },
     },
   },
   {
     name: 'Neighborhood',
-    query: 'MATCH (p:Person {name: "Person_v"})-[r]->(n) RETURN type(r), n.name LIMIT 50',
+    query: 'MATCH (p:Person {name: $name})-[r]->(n) RETURN type(r), n.name LIMIT 50',
     scores: {
-      goraphdb: { p50: 0.083, ops: 38922 },
-      neo4j: { p50: 0.205, ops: 24916 },
-      age: { p50: 9.867, ops: 314 },
+      goraphdb: { p50: 0.089, ops: 38359 },
+      neo4j: { p50: 0.209, ops: 23521 },
+      age: { p50: 10.055, ops: 283 },
     },
   },
   {
     name: 'Unindexed sort + LIMIT',
     query: 'MATCH (p:Person) RETURN p.name, p.age ORDER BY p.age DESC LIMIT 10',
     scores: {
-      goraphdb: { p50: 1.325, ops: 963 },
-      neo4j: { p50: 9.540, ops: 354 },
-      age: { p50: 61.557, ops: 27 },
+      goraphdb: { p50: 1.317, ops: 939 },
+      neo4j: { p50: 8.787, ops: 359 },
+      age: { p50: 61.685, ops: 20 },
     },
   },
   {
     name: 'Label scan + LIMIT',
     query: 'MATCH (p:Person) RETURN p.name LIMIT 20',
     scores: {
-      goraphdb: { p50: 0.084, ops: 35405 },
-      neo4j: { p50: 0.258, ops: 16526 },
-      age: { p50: 0.090, ops: 46268 },
+      goraphdb: { p50: 0.087, ops: 36093 },
+      neo4j: { p50: 0.243, ops: 20409 },
+      age: { p50: 0.112, ops: 41781 },
     },
   },
 ]
@@ -104,38 +104,38 @@ const readRows: BenchmarkRow[] = [
 const writeRows: BenchmarkRow[] = [
   {
     name: 'CREATE node',
-    query: 'CREATE (e:Event {k: "k_v", v: v}) RETURN e.k',
+    query: 'CREATE (e:Event {k: $k, v: $v}) RETURN e.k',
     scores: {
-      goraphdb: { p50: 1.59, ops: 4723 },
-      neo4j: { p50: 0.87, ops: 8588 },
-      age: { p50: 0.638, ops: 11185 },
+      goraphdb: { p50: 0.743, ops: 8763 },
+      neo4j: { p50: 0.739, ops: 10204 },
+      age: { p50: 0.625, ops: 12789 },
     },
   },
   {
     name: 'SET property',
-    query: 'MATCH (p:Person {name: "Person_v"}) SET p.age = 20+v RETURN p.name',
+    query: 'MATCH (p:Person {name: $name}) SET p.age = $age RETURN p.name',
     scores: {
-      goraphdb: { p50: 1.415, ops: 5519 },
-      neo4j: { p50: 0.217, ops: 25172 },
-      age: { p50: 2.339, ops: 3792 },
+      goraphdb: { p50: 0.668, ops: 8807 },
+      neo4j: { p50: 0.716, ops: 9728 },
+      age: { p50: 3.302, ops: 1606 },
     },
   },
   {
     name: 'MERGE upsert',
-    query: 'MERGE (p:Person {name: "Person_v"}) ON MATCH SET p.age = 20+v RETURN p.name',
+    query: 'MERGE (p:Person {name: $name}) ON MATCH SET p.age = $age RETURN p.name',
     scores: {
-      goraphdb: { p50: 1.426, ops: 5440 },
-      neo4j: { p50: 0.216, ops: 25650 },
+      goraphdb: { p50: 0.648, ops: 9027 },
+      neo4j: { p50: 0.771, ops: 3105 },
       age: null,
     },
   },
   {
     name: 'CREATE edge',
-    query: 'MATCH (a:Person {name: "Person_v"}) MATCH (b:Person {name: "Person_v+1"}) CREATE (a)-[:FOLLOWS {since: 2026}]->(b)',
+    query: 'MATCH (a:Person {name: $a}) MATCH (b:Person {name: $b}) CREATE (a)-[:FOLLOWS {since: 2026}]->(b)',
     scores: {
-      goraphdb: { p50: 1.589, ops: 2766 },
-      neo4j: { p50: 0.831, ops: 8491 },
-      age: { p50: 2.819, ops: 2095 },
+      goraphdb: { p50: 0.731, ops: 3608 },
+      neo4j: { p50: 2.098, ops: 8822 },
+      age: { p50: 6.863, ops: 678 },
     },
   },
 ]
@@ -144,22 +144,27 @@ const loadRows: { label: string; sub: string; values: Record<EngineId, string> }
   {
     label: 'Load time',
     sub: '110k nodes + 550k edges',
-    values: { goraphdb: '3.46 s engine / 3.88 s wall', neo4j: '3.82 s import', age: '3.83 s engine / 4.42 s wall' },
+    values: { goraphdb: '3.23 s engine / 3.68 s wall', neo4j: '3.58 s import', age: '3.80 s engine / 3.89 s wall' },
   },
   {
     label: 'Index setup',
     sub: 'unique constraints + secondary indexes',
-    values: { goraphdb: '107 ms unique · 144 ms indexes', neo4j: '560 ms all indexes', age: '689 ms index step' },
+    values: { goraphdb: '95 ms unique · 136 ms indexes', neo4j: '568 ms all indexes', age: '704 ms index step' },
   },
   {
     label: 'Disk usage',
     sub: 'loaded graph on disk',
-    values: { goraphdb: '284.7 MB', neo4j: '596.3 MB', age: '324.0 MB' },
+    values: { goraphdb: '285.0 MB', neo4j: '596.2 MB', age: '324.0 MB' },
   },
   {
     label: 'Idle memory',
     sub: 'container footprint before queries',
-    values: { goraphdb: '28.4 MiB', neo4j: '2.35 GiB', age: '164.1 MiB' },
+    values: { goraphdb: '23.7 MiB', neo4j: '2.34 GiB', age: '164.2 MiB' },
+  },
+  {
+    label: 'Memory under load',
+    sub: 'container footprint after the benchmark',
+    values: { goraphdb: '426 MiB', neo4j: '2.56 GiB', age: '191 MiB' },
   },
   {
     label: 'Cypher feature checks',
@@ -328,10 +333,10 @@ export default function Benchmarks() {
         <Reveal className="max-w-4xl">
           <h2 className="h2">Measured against Neo4j and Apache AGE.</h2>
           <p className="lede mt-5 max-w-3xl">
-            Same 100k-node, 550k-edge graph. Same 4 CPU / 4 GiB box. GoraphDB runs with strict durable
-            commits and still lands writes in 1.4–1.6 ms p50, serves point reads at 46–49k ops/s under 16-way
-            concurrency, and answers an unindexed 100k-node <span className="text-ink-200">ORDER BY + LIMIT</span> in
-            1.3 ms.
+            Same 100k-node, 550k-edge graph. Same 4 CPU / 4 GiB box. GoraphDB serves point reads at 42k ops/s
+            under 16-way concurrency and answers 3-hop traversals in 0.15 ms p50, ahead of Neo4j on every read
+            we measured. Durable single-client writes are level with Neo4j at about 0.7 ms p50. With 16 writers
+            Neo4j still leads on most of them, by the widest margin on creating edges.
           </p>
         </Reveal>
 
@@ -340,7 +345,7 @@ export default function Benchmarks() {
           <span aria-hidden="true" className="w-1 h-1 rounded-full bg-ink-700" />
           <span>4 CPUs · 4 GiB RAM</span>
           <span aria-hidden="true" className="w-1 h-1 rounded-full bg-ink-700" />
-          <span>1s warmup · 5s run · c=16</span>
+          <span>random keys · median of 3 runs · c=16</span>
           <span aria-hidden="true" className="w-1 h-1 rounded-full bg-ink-700" />
           <span className="text-ink-400">GoraphDB default: strict durability</span>
         </Reveal>

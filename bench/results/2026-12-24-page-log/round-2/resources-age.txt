@@ -1,0 +1,11 @@
+backend=age
+phase=idle
+timestamp=2026-12-23T23:13:54Z
+container=graphbench-age-1
+image=apache/age:release_PG17_1.7.0
+mem_limit=4294967296
+nano_cpus=4000000000
+--- docker stats (idle) ---
+164.2MiB / 4GiB | 4.01% | 0.04% | 79MB / 364MB
+--- disk usage ---
+324004559	/var/lib/postgresql/data

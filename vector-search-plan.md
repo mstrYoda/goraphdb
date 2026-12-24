@@ -1,149 +1,112 @@
 # Vector Search Plan for GoraphDB
 
-## Architecture
+Goal: let an application (typically an AI agent's memory) ask "what is most
+similar to this, **within this part of the graph**" in one query, on one small
+server.
 
-In-memory HNSW index + bbolt persistence (per shard):
+## Decisions
 
-```
-                    ┌─────────────────────────┐
-  VectorSearch()    │   In-Memory HNSW Index   │  ← fast ANN queries (~ms)
-        │           │   (per-shard, in RAM)     │
-        ▼           └────────────┬──────────────┘
-   k-nearest IDs                 │ rebuilt on startup
-        │           ┌────────────▼──────────────┐
-        ▼           │   bbolt "vectors" bucket   │  ← durable storage
-   GetNode(id)      │   nodeID → float32 vector  │
-   + graph ops      └───────────────────────────┘
-```
+- **Exact search first, approximate index later.** Agent-memory queries are
+  usually limited to one user, project or topic. Comparing every vector of such
+  a subset is fast, always finds the true best matches, accepts any filter and
+  needs no index to build, tune or rebuild after a restart.
+- **Vectors are stored apart from properties**, in their own bucket. Reading or
+  updating a node does not touch its embedding, and `RETURN n` does not send
+  thousands of numbers.
+- **Cypher is the interface.** No new endpoint: vectors travel through the
+  existing query API, so parameters, follower forwarding, read consistency and
+  the SDK work unchanged. Go programs also get a direct API.
+- **Function names and scores follow Neo4j** (`vector.similarity.cosine`,
+  `vector.similarity.euclidean`, both 0 to 1).
+- **The client computes embeddings.** The server never calls an AI provider.
+- **No new dependencies.**
 
-## Data Layout
+## Step 1: storage and exact search
 
-New bbolt bucket per shard:
+Usage:
 
-```go
-bucketVectors = []byte("vectors")   // nodeID+propName → float32 vector bytes
+```cypher
+// store
+CREATE (m:Memory {text: $text, embedding: vector($v)})
+MATCH (m:Memory {id: $id}) SET m.embedding = vector($v)
+MERGE (m:Memory {id: $id}) ON CREATE SET m.embedding = vector($v)
 
-// Key encoding: nodeID (8 bytes) + propName bytes
-// Value: dimension (4 bytes) + float32 array (dim * 4 bytes)
-```
+// search one user's memories
+MATCH (u:User {id: $user})-[:HAS]->(m:Memory)
+RETURN m.text, vector.similarity.cosine(m.embedding, $q) AS score
+ORDER BY score DESC LIMIT 10
 
-The in-memory HNSW index is rebuilt at startup by scanning `bucketVectors` (same pattern as bloom filter rebuild from `adj_out` in `bloom.go`).
+// search a whole label (parallel scan)
+MATCH (m:Memory)
+RETURN m.text, vector.similarity.cosine(m.embedding, $q) AS score
+ORDER BY score DESC LIMIT 10
 
-## Public API
-
-```go
-// Store a vector embedding for a node
-db.SetVector(ctx, nodeID, "embedding", []float32{0.1, 0.23, ...})
-
-// Find the 10 nearest neighbors by cosine similarity
-results, err := db.VectorSearch(ctx, VectorSearchOptions{
-    Property:    "embedding",
-    Vector:      queryVector,      // []float32
-    K:           10,               // top-k results
-    Metric:      CosineSimilarity,
-    MinScore:    0.7,              // optional threshold
-    LabelFilter: "Product",       // optional: only search nodes with this label
-})
-
-// Each result: {NodeID, Score, Node}
-for _, r := range results {
-    fmt.Printf("Node %d (score: %.3f): %v\n", r.NodeID, r.Score, r.Node.Props)
-
-    // Traverse the graph from similar nodes
-    edges, _ := db.OutEdges(r.NodeID, "BOUGHT_BY")
-}
-
-// Combined: vector search + graph traversal in Cypher (Phase 4)
-// CALL db.vectorSearch('embedding', $queryVec, 10) YIELD node, score
-// MATCH (node)-[:SIMILAR_TO]->(rec)
-// RETURN rec, score
+// read back, remove
+MATCH (m:Memory {id: $id}) RETURN vector(m.embedding)
+MATCH (m:Memory {id: $id}) REMOVE m.embedding
 ```
 
-## WAL & Replication
+Go: `SetVector`, `SetVectors`, `GetVector`, `DeleteVector`, `VectorSearch`
+(by label, or among given node IDs) and `Tx.SetVector`.
 
-Follows existing WAL/applier pattern:
+Storage: bucket `vectors`, key `property \0 nodeID`, value an 8-byte header
+(format version, vector length) followed by little-endian float32 values. All
+vectors of a property are contiguous, so a search is a sequential scan split
+across cores. The version byte leaves room for the compressed format of step 2.
 
-```go
-// New WAL operations (wal_entry.go)
-OpSetVector    OpType = iota + 19  // store/update vector
-OpDeleteVector                      // remove vector
+Rules:
 
-// Payload structs
-type WALSetVector struct {
-    NodeID   NodeID    `msgpack:"id"`
-    Property string    `msgpack:"prop"`
-    Vector   []float32 `msgpack:"vec"`
-}
+- 1 to 4096 finite numbers, not all zero. All vectors of a property have the
+  same number of dimensions; a write with another number fails. To change the
+  embedding model, use a new property name or remove the old vectors first.
+- Deleting a node deletes its vectors.
+- A node without a vector scores null, which sorts last with `DESC`.
+- Replication: one new log operation, `OpSetVector`. Followers that run an older
+  version do not know it, so **upgrade every node before storing vectors**.
 
-type WALDeleteVector struct {
-    NodeID   NodeID `msgpack:"id"`
-    Property string `msgpack:"prop"`
-}
+Status: **done** (2026-12-24).
 
-// In applier.go
-case OpSetVector:
-    var p WALSetVector
-    decodeWALPayload(entry.Payload, &p)
-    // Write to bbolt + update in-memory HNSW
+- [x] Storage, log operation, Raft state machine, WAL applier, transactions
+- [x] Node deletion, `REMOVE`, migration to Raft, snapshots, compaction, restart
+- [x] Cypher: write, read back, similarity functions, whole-label fast path with
+      `WHERE` (the filter only runs for nodes whose score would make the result)
+- [x] Go API
+- [x] Tests against a naive reference in standalone, sharded and Raft mode;
+      three-node cluster with the leader killed
+- [x] Measured speed
 
-case OpDeleteVector:
-    var p WALDeleteVector
-    decodeWALPayload(entry.Payload, &p)
-    // Remove from bbolt + remove from in-memory HNSW
-```
+One query at a time through Cypher, top 10, Apple M4 Pro, up to 8 cores, data in
+memory (`go test -bench VectorSearch -run XXX .`):
 
-## New Files
+| Search | 10k x 384 | 100k x 384 | 100k x 1536 |
+|---|---|---|---|
+| Whole label | 0.3 ms | 2.3 ms | 5.9 ms |
+| Whole label, `WHERE` keeps all | 0.4 ms | 2.5 ms | 6.0 ms |
+| Whole label, `WHERE` keeps few (100 nodes per 10k) | 4.0 ms | 19 ms | 27 ms |
+| 1,000 nodes found by a traversal | 1.7 ms | 1.6 ms | 1.9 ms |
 
-| New File           | Purpose                                                                  | Estimated Lines |
-| ------------------ | ------------------------------------------------------------------------ | --------------- |
-| `vector.go`        | HNSW index, distance functions (cosine, euclidean, dot), SetVector, VectorSearch, DeleteVector | ~500-700        |
-| `vector_test.go`   | Tests for vector operations                                              | ~300-400        |
+Not measured: concurrent searches, more than 100k vectors, vectors that do not
+fit in memory.
 
-## Modified Files
+## Step 2: approximate index (HNSW)
 
-| File             | What Changes                                                  | Size of Change |
-| ---------------- | ------------------------------------------------------------- | -------------- |
-| `storage.go`     | Add `bucketVectors` bucket name, add to `allBuckets`          | ~3 lines       |
-| `types.go`       | Add `VectorSearchResult` type, vector options to `Options`    | ~20 lines      |
-| `graphdb.go`     | Init HNSW index on startup, rebuild from bbolt                | ~30-50 lines   |
-| `wal_entry.go`   | Add `OpSetVector`, `OpDeleteVector`, payload structs          | ~30 lines      |
-| `applier.go`     | Add `applySetVector`, `applyDeleteVector` handlers            | ~40-60 lines   |
-| `node.go`        | Optional: auto-delete vector when node is deleted             | ~5 lines       |
+Only for searching a whole graph above roughly 100k vectors, where the exact
+scan gets slow.
 
-## Optional (Cypher Integration)
+- [ ] Benchmark first: latency and recall against the exact scan at 100k and 1M
+- [ ] One byte per dimension in the index, final ranking with the exact vectors.
+      1M x 1536 dimensions: about 6 GB as float32, 1.5 GB compressed, plus links
+- [ ] Decide: index in memory (rebuilt at startup) or stored in the database file
+- [ ] Deletes and updates must not lower recall over time
+- [ ] Filters: fall back to the exact scan when few nodes pass
+- [ ] Declared in Cypher (`CREATE VECTOR INDEX`), used automatically
 
-| File               | What Changes                                  |
-| ------------------ | --------------------------------------------- |
-| `cypher_parser.go` | Parse `CALL db.vectorSearch(...)` syntax      |
-| `cypher_exec.go`   | Execute vector search as a query source       |
-| `cypher_ast.go`    | AST node for vector search calls              |
+## Step 3: text plus vector search
 
-## Go Libraries for HNSW
+- [ ] Full-text index with BM25 ranking
+- [ ] Combine both rankings in one query
 
-| Library                | CGo? | Notes                                    |
-| ---------------------- | ---- | ---------------------------------------- |
-| `github.com/viterin/vek` | No   | SIMD-optimized vector math in pure Go  |
-| `github.com/coder/hnsw`  | No   | Pure Go HNSW implementation            |
-| Custom HNSW            | No   | ~300-400 lines for a basic implementation |
+## Not planned
 
-## Memory Considerations
-
-| Vectors | Dimensions         | Memory (HNSW, M=16) |
-| ------- | ------------------ | -------------------- |
-| 100K    | 384 (MiniLM)       | ~200 MB              |
-| 100K    | 1536 (OpenAI)      | ~700 MB              |
-| 1M      | 384                | ~2 GB                |
-| 1M      | 1536               | ~7 GB                |
-
-For large datasets, product quantization (PQ) or scalar quantization can reduce memory 4-8x.
-
-## Implementation Phases
-
-| Phase | Work                                           | Files                                  | Time        |
-| ----- | ---------------------------------------------- | -------------------------------------- | ----------- |
-| 1     | Core vector storage + HNSW index + public API  | `vector.go`, `storage.go`, `types.go`  | **3-5 days** |
-| 2     | WAL + replication support                       | `wal_entry.go`, `applier.go`           | **1-2 days** |
-| 3     | Tests                                           | `vector_test.go`                       | **2-3 days** |
-| 4     | (Optional) Cypher integration                   | `cypher_parser.go`, `cypher_exec.go`, `cypher_ast.go` | **3-5 days** |
-
-**Total estimate: ~1-2 weeks**
+- Calling embedding providers from the server
+- Vectors on relationships

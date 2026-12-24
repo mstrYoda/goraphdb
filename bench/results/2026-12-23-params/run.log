@@ -1,0 +1,1263 @@
+==> building bench binaries
+==> building goraphdb image
+ Image graphbench-goraphdb:local Building 
+#1 [internal] load local bake definitions
+#1 reading from stdin 581B done
+#1 DONE 0.0s
+
+#2 [internal] load build definition from Dockerfile.goraphdb
+#2 transferring dockerfile: 729B done
+#2 DONE 0.0s
+
+#3 [internal] load metadata for docker.io/library/golang:1.24-alpine
+#3 DONE 0.0s
+
+#4 [internal] load metadata for gcr.io/distroless/static:nonroot
+#4 DONE 0.5s
+
+#5 [internal] load .dockerignore
+#5 transferring context: 126B done
+#5 DONE 0.0s
+
+#6 [build 1/6] FROM docker.io/library/golang:1.24-alpine
+#6 DONE 0.0s
+
+#7 [stage-1 1/4] FROM gcr.io/distroless/static:nonroot@sha256:8ce6dd87e9823c5b48dcfb2c8604714ccb351ce59607327bcc4957448da279b5
+#7 DONE 0.0s
+
+#8 [internal] load build context
+#8 transferring context: 61.41MB 1.0s done
+#8 DONE 1.0s
+
+#9 [build 2/6] WORKDIR /src
+#9 CACHED
+
+#10 [build 3/6] COPY go.mod go.sum ./
+#10 CACHED
+
+#11 [build 4/6] RUN go mod download
+#11 CACHED
+
+#12 [build 5/6] COPY . .
+#12 DONE 2.4s
+
+#13 [build 6/6] RUN CGO_ENABLED=0 go build -trimpath -o /out/graphdb-ui ./cmd/graphdb-ui  && cd bench && go mod download && CGO_ENABLED=0 go build -trimpath -o /out/loader ./loaders/goraphdb  && mkdir -p /out/data && chown 65532:65532 /out/data
+#13 DONE 6.6s
+
+#14 [stage-1 2/4] COPY --from=build /out/graphdb-ui /usr/local/bin/graphdb-ui
+#14 CACHED
+
+#15 [stage-1 3/4] COPY --from=build /out/loader /usr/local/bin/loader
+#15 CACHED
+
+#16 [stage-1 4/4] COPY --from=build --chown=65532:65532 /out/data /data
+#16 CACHED
+
+#17 exporting to image
+#17 exporting layers done
+#17 writing image sha256:92a1fdfaddd2749b545047a30e941810c054d60fabd1b72fcb8d8e29cb34b0f5 done
+#17 naming to docker.io/library/graphbench-goraphdb:local done
+#17 DONE 0.0s
+
+#18 resolving provenance for metadata file
+#18 DONE 0.0s
+ Image graphbench-goraphdb:local Built 
+==> generating dataset
+dataset written to dataset/out
+
+################ goraphdb ################
+==> loading dataset (public Go API: Tx.AddNodeWithLabels + AddEdgeBatch + indexes)
+ Volume graphbench_goraphdb_data Creating 
+ Volume graphbench_goraphdb_data Creating 
+ Volume graphbench_goraphdb_data Created 
+ Volume graphbench_goraphdb_data Created 
+ Container graphbench-goraphdb-run-f90882d7753b Creating 
+ Container graphbench-goraphdb-run-f90882d7753b Created 
+2026/12/23 20:53:09 INFO bloom filter initialized edges=0 bloom_bits=10048 bloom_memory_bytes=1256
+2026/12/23 20:53:09 INFO database opened dir=/data shards=1 workers=8 cache_budget_bytes=134217728
+loaded 100000 Person nodes
+loaded 10000 Movie nodes
+loaded 500000 FOLLOWS edges
+loaded 50000 ACTED_IN edges
+2026/12/23 20:53:13 INFO unique constraint created label=Person property=name
+unique constraint built in 93.9 ms
+{
+  "acted_in": 50000,
+  "backend": "goraphdb",
+  "edges_loaded": 550000,
+  "follows": 500000,
+  "indexes_ms": 117.626,
+  "movies": 10000,
+  "nodes_loaded": 110000,
+  "open_ms": 3.557,
+  "persons": 100000,
+  "total_ms": 3563.835,
+  "unique_index_ms": 93.892
+}
+2026/12/23 20:53:13 INFO database closed
+==> starting goraphdb
+ Container graphbench-goraphdb-1 Creating 
+ Container graphbench-goraphdb-1 Created 
+ Container graphbench-goraphdb-1 Starting 
+ Container graphbench-goraphdb-1 Started 
+backend=goraphdb
+phase=idle
+timestamp=2026-12-23T20:53:14Z
+container=graphbench-goraphdb-1
+image=graphbench-goraphdb:local
+mem_limit=4294967296
+nano_cpus=4000000000
+--- docker stats (idle) ---
+28.7MiB / 4GiB | 0.70% | 0.00% | 16.9MB / 12.3kB
+--- disk usage ---
+284737562	/data
+==> running benchmark
+[goraphdb] reads
+  point_name       rows=1   lat p50=0.082   ms p99=0.212   ms  thr   42770.7/s p99=0.969   ms
+  point_id         rows=1   lat p50=0.081   ms p99=0.198   ms  thr   42618.7/s p99=1.043   ms
+  where_name       rows=1   lat p50=0.080   ms p99=0.180   ms  thr   43575.4/s p99=0.960   ms
+  one_hop          rows=5   lat p50=0.091   ms p99=0.190   ms  thr   38258.3/s p99=1.185   ms
+  two_hop          rows=25  lat p50=0.111   ms p99=0.250   ms  thr   31165.4/s p99=1.645   ms
+  three_hop        rows=50  lat p50=0.149   ms p99=0.316   ms  thr   25074.7/s p99=2.057   ms
+  var_len_1_2      rows=30  lat p50=0.131   ms p99=0.291   ms  thr   30593.0/s p99=1.677   ms
+  neighborhood     rows=6   lat p50=0.092   ms p99=0.205   ms  thr   39164.5/s p99=1.185   ms
+  acted_in         rows=1   lat p50=0.084   ms p99=0.210   ms  thr   40608.0/s p99=1.154   ms
+  optional_match   rows=1   lat p50=0.084   ms p99=0.192   ms  thr   40719.3/s p99=1.081   ms
+  label_scan       rows=20  lat p50=0.089   ms p99=0.180   ms  thr   36322.9/s p99=1.156   ms
+  filter_scan      rows=20  lat p50=0.098   ms p99=0.238   ms  thr   32652.7/s p99=1.446   ms
+  order_limit      rows=10  lat p50=1.357   ms p99=4.245   ms  thr     897.6/s p99=53.489  ms
+[goraphdb] writes
+  create_node      rows=1   lat p50=1.554   ms p99=2.075   ms  thr    4830.5/s p99=7.291   ms
+  set_prop         rows=1   lat p50=1.387   ms p99=2.482   ms  thr    4172.2/s p99=7.837   ms
+  merge_upsert     rows=1   lat p50=1.355   ms p99=3.064   ms  thr    3756.5/s p99=9.076   ms
+  create_edge      rows=1   lat p50=3.638   ms p99=10.834  ms  thr    2046.3/s p99=12.529  ms
+[goraphdb] mixed 80/20: reads 12936/s p99=0.860ms  writes 3218/s p99=8.294ms  errors=0 
+[goraphdb] features
+  count_nodes      ok         rows=1      18.05ms 
+  group_by         ok         rows=10      9.88ms 
+  distinct         ok         rows=50      8.44ms 
+  with_agg         ok         rows=10      0.22ms 
+  unwind           ok         rows=3       0.11ms 
+  collect          ok         rows=1       0.47ms 
+  shortest_path    ok         rows=1       0.21ms 
+  contains         ok         rows=5       0.11ms 
+  range_where      ok         rows=20      0.14ms 
+  create_path      ok         rows=1       3.24ms 
+  merge_create     ok         rows=1       2.05ms 
+  update_prop      ok         rows=1       1.33ms 
+  delete_node      ok         rows=0      14.57ms 
+[goraphdb] stress overlapping_set: ops=1210 errors=0 (1166/s) 
+wrote results/2026-12-23-params/round-1/goraphdb.json
+backend=goraphdb
+phase=post-bench
+timestamp=2026-12-23T20:55:22Z
+container=graphbench-goraphdb-1
+image=graphbench-goraphdb:local
+mem_limit=4294967296
+nano_cpus=4000000000
+--- docker stats (post-bench) ---
+802.4MiB / 4GiB | 19.59% | 0.00% | 135MB / 1.16GB
+
+################ neo4j ################
+==> bulk import (neo4j-admin database import full)
+ Volume graphbench_neo4j_data Creating 
+ Volume graphbench_neo4j_data Creating 
+ Volume graphbench_neo4j_data Created 
+ Volume graphbench_neo4j_data Created 
+ Container graphbench-neo4j-run-bfeeeecba468 Creating 
+ Container graphbench-neo4j-run-bfeeeecba468 Created 
+Neo4j version: 5.26.35
+Importing the contents of these files into /data/databases/neo4j:
+Nodes:
+  /dataset/neo4j/persons.csv
+  /dataset/neo4j/movies.csv
+
+Relationships:
+  /dataset/neo4j/follows.csv
+  /dataset/neo4j/acted.csv
+
+
+Available resources:
+  Total machine memory: 4.000GiB
+  Free machine memory: 3.623GiB
+  Max heap memory : 910.5MiB
+  Max worker threads: 4
+  Configured max memory: 2.545GiB
+  High parallel IO: true
+
+WARNING: heap size 910.5MiB may be too small to complete this import. Suggested heap size is 1.000GiB
+Import starting 2026-12-23 20:55:26.622+0000
+  Estimated number of nodes: 110.03 k
+  Estimated number of node properties: 540.15 k
+  Estimated number of relationships: 550.58 k
+  Estimated number of relationship properties: 500.58 k
+  Estimated disk space usage: 47.71MiB
+  Estimated required memory usage: 1022MiB
+
+(1/4) Node import 2026-12-23 20:55:26.627+0000
+  Estimated number of nodes: 110.03 k
+  Estimated disk space usage: 10.28MiB
+  Estimated required memory usage: 1022MiB
+-......... .......... .......... .......... ..........   5% ∆409ms [409ms]
+.......... .......... .......... .......... ..........  10% ∆0ms [410ms]
+.......... .......... .......... .......... ..........  15% ∆0ms [410ms]
+.......... .......... .......... .......... ..........  20% ∆0ms [410ms]
+.......... .......... .......... .......... ..........  25% ∆0ms [410ms]
+.......... .......... .......... .......... ..........  30% ∆0ms [410ms]
+.......... .......... .......... .......... ..........  35% ∆0ms [410ms]
+.......... .......... .......... .......... ..........  40% ∆0ms [410ms]
+.......... .......... .......... .......... ..........  45% ∆0ms [411ms]
+.......... .......... .......... .......... ..........  50% ∆0ms [411ms]
+.......... .......... .......... .......... ..........  55% ∆0ms [411ms]
+.......... .......... .......... .......... ..........  60% ∆0ms [411ms]
+.......... .......... .......... .......... ..........  65% ∆0ms [411ms]
+.......... .......... .......... .......... ..........  70% ∆0ms [411ms]
+.......... .......... .......... .......... ..........  75% ∆0ms [411ms]
+.......... .......... .......... .......... ..........  80% ∆0ms [411ms]
+.......... .......... .......... .......... ..........  85% ∆0ms [411ms]
+.......... .......... .......... .......... ..........  90% ∆0ms [411ms]
+.......... .......... .......... .......... ..........  95% ∆0ms [411ms]
+.......... .......... .......... .......... .......... 100% ∆0ms [411ms]
+Node import COMPLETED in 413ms
+
+(2/4) Relationship import 2026-12-23 20:55:27.040+0000
+  Estimated number of relationships: 550.58 k
+  Estimated disk space usage: 37.43MiB
+  Estimated required memory usage: 1.004GiB
+.......... .......... .......... .......... ..........   5% ∆343ms [343ms]
+.......... .......... .......... .......... ..........  10% ∆0ms [343ms]
+.......... .......... .......... .......... ..........  15% ∆0ms [343ms]
+.......... .......... .......... .......... ..........  20% ∆0ms [343ms]
+.......... .......... .......... .......... ..........  25% ∆0ms [343ms]
+.......... .......... .......... .......... ..........  30% ∆0ms [343ms]
+.......... .......... .......... .......... ..........  35% ∆0ms [343ms]
+.......... .......... .......... .......... ..........  40% ∆0ms [343ms]
+.......... .......... .......... .......... ..........  45% ∆0ms [343ms]
+.......... .......... .......... .......... ..........  50% ∆0ms [343ms]
+.......... .......... .......... .......... ..........  55% ∆0ms [344ms]
+.......... .......... .......... .......... ..........  60% ∆0ms [344ms]
+.......... .......... .......... .......... ..........  65% ∆0ms [344ms]
+.......... .......... .......... .......... ..........  70% ∆0ms [344ms]
+.......... .......... .......... .......... ..........  75% ∆0ms [344ms]
+.......... .......... .......... .......... ..........  80% ∆0ms [344ms]
+.......... .......... .......... .......... ..........  85% ∆0ms [344ms]
+.......... .......... .......... .......... ..........  90% ∆0ms [344ms]
+.......... .......... .......... .......... ..........  95% ∆0ms [344ms]
+.......... .......... .......... .......... .......... 100% ∆0ms [344ms]
+Relationship import COMPLETED in 344ms
+
+(3/4) Relationship linking 2026-12-23 20:55:27.384+0000
+  Estimated required memory usage: 1021MiB
+-......... .......... .......... .......... ..........   5% ∆175ms [175ms]
+.......... .......... .......... .......... ..........  10% ∆0ms [175ms]
+.......... .......... .......... .......... ..........  15% ∆0ms [175ms]
+.......... .......... .......... .......... ..........  20% ∆0ms [175ms]
+.......... .......... .......... .......... ..........  25% ∆0ms [175ms]
+.......... .......... .......... .......... ..........  30% ∆0ms [175ms]
+.......... .......... .......... .......... ..........  35% ∆0ms [175ms]
+.......... .......... .......... .......... ..........  40% ∆0ms [175ms]
+.......... .......... .......... .......... ..........  45% ∆0ms [175ms]
+.......... .......... .......... .......... ..........  50% ∆0ms [175ms]
+.......... .......... .......... .......... ..........  55% ∆0ms [175ms]
+.......... .......... .......... .......... ..........  60% ∆0ms [175ms]
+.......... .......... .......... .......... ..........  65% ∆0ms [175ms]
+.......... .......... .......... .......... ..........  70% ∆0ms [175ms]
+.......... .......... .......... .......... ..........  75% ∆0ms [176ms]
+.......... .......... .......... .......... ..........  80% ∆0ms [176ms]
+.......... .......... .......... .......... ..........  85% ∆0ms [176ms]
+.......... .......... .......... .......... ..........  90% ∆0ms [176ms]
+.......... .......... .......... .......... ..........  95% ∆0ms [176ms]
+.......... .......... .......... .......... .......... 100% ∆0ms [176ms]
+Relationship linking COMPLETED in 176ms
+
+(4/4) Post processing 2026-12-23 20:55:27.561+0000
+  Estimated required memory usage: 1020MiB
+-......... .......... .......... .......... ..........   5% ∆318ms [318ms]
+.......... .......... .......... .......... ..........  10% ∆0ms [318ms]
+.......... .......... .......... .......... ..........  15% ∆0ms [318ms]
+.......... .......... .......... .......... ..........  20% ∆0ms [318ms]
+.......... .......... .......... .......... ..........  25% ∆0ms [318ms]
+.......... .......... .......... .......... ..........  30% ∆0ms [318ms]
+.......... .......... .......... .......... ..........  35% ∆0ms [318ms]
+.......... .......... .......... .......... ..........  40% ∆0ms [318ms]
+.......... .......... .......... .......... ..........  45% ∆0ms [318ms]
+.......... .......... .......... .......... ..........  50% ∆0ms [318ms]
+.......... .......... .......... .......... ..........  55% ∆0ms [318ms]
+.......... .......... .......... .......... ..........  60% ∆0ms [318ms]
+.......... .......... .......... .......... ..........  65% ∆0ms [318ms]
+.......... .......... .......... .......... ..........  70% ∆0ms [318ms]
+.......... .......... .......... .......... ..........  75% ∆0ms [319ms]
+.......... .......... .......... .......... ..........  80% ∆0ms [319ms]
+.......... .......... .......... .......... ..........  85% ∆0ms [319ms]
+.......... .......... .......... .......... ..........  90% ∆0ms [319ms]
+.......... .......... .......... .......... ..........  95% ∆0ms [319ms]
+.......... .......... .......... .......... .......... 100% ∆0ms [319ms]
+Post processing COMPLETED in 319ms
+
+
+IMPORT DONE in 1s 456ms. 
+Imported:
+  110000 nodes
+  550000 relationships
+  1040000 properties
+Peak memory usage: 1.004GiB
+import_wall_ms=3588
+==> starting neo4j
+ Container graphbench-neo4j-1 Creating 
+ Container graphbench-neo4j-1 Created 
+ Container graphbench-neo4j-1 Starting 
+ Container graphbench-neo4j-1 Started 
+==> creating constraint + index (online, awaited)
+setup complete
+setup_indexes_wall_ms=587
+backend=neo4j
+phase=idle
+timestamp=2026-12-23T20:55:35Z
+container=graphbench-neo4j-1
+image=neo4j:5.26-community
+mem_limit=4294967296
+nano_cpus=4000000000
+--- docker stats (idle) ---
+2.33GiB / 4GiB | 58.26% | 2.30% | 110MB / 65.9MB
+--- disk usage ---
+596254887	/data
+==> running benchmark
+[neo4j] reads
+  point_name       rows=1   lat p50=0.189   ms p99=0.320   ms  thr   27065.9/s p99=1.493   ms
+  point_id         rows=1   lat p50=0.189   ms p99=0.344   ms  thr   27561.3/s p99=1.417   ms
+  where_name       rows=1   lat p50=0.190   ms p99=0.310   ms  thr   28020.4/s p99=1.330   ms
+  one_hop          rows=5   lat p50=0.205   ms p99=0.339   ms  thr   25827.3/s p99=1.495   ms
+  two_hop          rows=25  lat p50=0.286   ms p99=0.473   ms  thr   17799.5/s p99=1.712   ms
+  three_hop        rows=50  lat p50=0.400   ms p99=0.660   ms  thr   12931.4/s p99=2.498   ms
+  var_len_1_2      rows=30  lat p50=0.306   ms p99=0.576   ms  thr   15487.0/s p99=2.225   ms
+  neighborhood     rows=6   lat p50=0.205   ms p99=0.360   ms  thr   23976.5/s p99=1.561   ms
+  acted_in         rows=1   lat p50=0.210   ms p99=0.480   ms  thr   25446.9/s p99=1.566   ms
+  optional_match   rows=1   lat p50=0.191   ms p99=0.318   ms  thr   26885.7/s p99=1.400   ms
+  label_scan       rows=20  lat p50=0.247   ms p99=0.462   ms  thr   20744.7/s p99=1.606   ms
+  filter_scan      rows=20  lat p50=0.257   ms p99=0.500   ms  thr   20445.2/s p99=1.623   ms
+  order_limit      rows=10  lat p50=9.630   ms p99=11.830  ms  thr     320.2/s p99=96.534  ms
+[neo4j] writes
+  create_node      rows=1   lat p50=0.675   ms p99=1.269   ms  thr   10842.6/s p99=2.815   ms
+  set_prop         rows=1   lat p50=0.654   ms p99=2.597   ms  thr   10545.1/s p99=2.723   ms
+  merge_upsert     rows=1   lat p50=0.678   ms p99=1.305   ms  thr    9574.5/s p99=3.121   ms
+  create_edge      rows=1   lat p50=0.718   ms p99=1.294   ms  thr    9077.2/s p99=2.812   ms
+[neo4j] mixed 80/20: reads 17634/s p99=0.911ms  writes 4322/s p99=3.775ms  errors=0 
+[neo4j] features
+  count_nodes      ok         rows=1      29.27ms 
+  group_by         ok         rows=10     51.01ms 
+  distinct         ok         rows=50     38.56ms 
+  with_agg         ok         rows=10     39.44ms 
+  unwind           ok         rows=3      15.37ms 
+  collect          ok         rows=1      27.94ms 
+  shortest_path    ok         rows=1      43.27ms 
+  contains         ok         rows=5      26.99ms 
+  range_where      ok         rows=20     30.01ms 
+  create_path      ok         rows=1      17.00ms 
+  merge_create     ok         rows=1      18.91ms 
+  update_prop      ok         rows=1      23.23ms 
+  delete_node      ok         rows=0      46.59ms 
+[neo4j] stress overlapping_set: ops=1262 errors=0 (1259/s) 
+wrote results/2026-12-23-params/round-1/neo4j.json
+backend=neo4j
+phase=post-bench
+timestamp=2026-12-23T20:57:43Z
+container=graphbench-neo4j-1
+image=neo4j:5.26-community
+mem_limit=4294967296
+nano_cpus=4000000000
+--- docker stats (post-bench) ---
+2.567GiB / 4GiB | 64.17% | 0.66% | 134MB / 528MB
+
+################ apache age ################
+==> starting postgres + age
+ Volume graphbench_age_data Creating 
+ Volume graphbench_age_data Creating 
+ Volume graphbench_age_data Created 
+ Volume graphbench_age_data Created 
+ Container graphbench-age-1 Creating 
+ Container graphbench-age-1 Created 
+ Container graphbench-age-1 Starting 
+ Container graphbench-age-1 Started 
+==> loading dataset (PostgreSQL COPY + index creation)
+loaded 100000 Person nodes
+loaded 10000 Movie nodes
+loaded 500000 FOLLOWS edges
+loaded 50000 ACTED_IN edges
+{
+  "acted_in": 50000,
+  "backend": "age",
+  "copy_acted_ms": 223.719,
+  "copy_follows_ms": 2308.832,
+  "copy_movies_ms": 48.069,
+  "copy_persons_ms": 462.364,
+  "follows": 500000,
+  "indexes_ms": 679.831,
+  "labels_created": {
+    "ACTED_IN": 7,
+    "Event": 5,
+    "FOLLOWS": 6,
+    "Movie": 4,
+    "Person": 3,
+    "_ag_label_edge": 2,
+    "_ag_label_vertex": 1
+  },
+  "movies": 10000,
+  "persons": 100000,
+  "sequences_ms": 36.323,
+  "total_ms": 3786.425
+}
+backend=age
+phase=idle
+timestamp=2026-12-23T20:57:59Z
+container=graphbench-age-1
+image=apache/age:release_PG17_1.7.0
+mem_limit=4294967296
+nano_cpus=4000000000
+--- docker stats (idle) ---
+163.8MiB / 4GiB | 4.00% | 0.05% | 79MB / 364MB
+--- disk usage ---
+324004559	/var/lib/postgresql/data
+==> running benchmark
+[age] reads
+  point_name       rows=1   lat p50=0.124   ms p99=0.240   ms  thr   36465.9/s p99=0.971   ms
+  point_id         rows=1   lat p50=0.124   ms p99=0.227   ms  thr   40267.8/s p99=0.825   ms
+  where_name       rows=1   lat p50=0.094   ms p99=0.204   ms  thr   38430.2/s p99=0.913   ms
+  one_hop          rows=5   lat p50=0.316   ms p99=1.086   ms  thr   12309.2/s p99=6.341   ms
+  two_hop          rows=25  lat p50=139.218 ms p99=147.014 ms  thr       0.3/s p99=1311.367ms
+  three_hop        rows=50  lat p50=256.758 ms p99=261.550 ms  thr       6.9/s p99=1779.373ms
+  var_len_1_2      rows=30  lat p50=168.107 ms p99=233.823 ms  thr      14.2/s p99=1408.771ms
+  neighborhood     rows=6   lat p50=10.137  ms p99=16.002  ms  thr     294.7/s p99=99.912  ms
+  acted_in         rows=1   lat p50=0.190   ms p99=0.388   ms  thr   17837.0/s p99=3.580   ms
+  optional_match   rows=1   lat p50=0.186   ms p99=0.372   ms  thr   20954.8/s p99=1.752   ms
+  label_scan       rows=20  lat p50=0.111   ms p99=0.206   ms  thr   41857.4/s p99=0.756   ms
+  filter_scan      rows=20  lat p50=0.130   ms p99=0.258   ms  thr   38217.2/s p99=0.880   ms
+  order_limit      rows=10  lat p50=60.829  ms p99=64.879  ms  thr      20.4/s p99=1083.516ms
+[age] writes
+  create_node      rows=1   lat p50=0.627   ms p99=1.091   ms  thr   11716.1/s p99=2.462   ms
+  set_prop         rows=1   lat p50=3.288   ms p99=7.711   ms  thr    1586.2/s p99=47.074  ms
+  merge_upsert     error      validation: ERROR: syntax error at or near "ON"
+  create_edge      rows=1   lat p50=6.802   ms p99=9.988   ms  thr     679.8/s p99=71.720  ms
+[age] mixed 80/20: reads 451/s p99=87.667ms  writes 104/s p99=81.396ms  errors=0 
+[age] features
+  count_nodes      ok         rows=1      20.36ms 
+  group_by         ok         rows=10     73.74ms 
+  distinct         ok         rows=50     69.52ms 
+  with_agg         ok         rows=10    739.47ms 
+  unwind           ok         rows=3       0.80ms 
+  collect          ok         rows=1       5.17ms 
+  shortest_path    error      rows=0       0.37ms ERROR: syntax error at or near "shortestPath"
+  contains         ok         rows=5       0.34ms 
+  range_where      ok         rows=20      0.34ms 
+  create_path      ok         rows=1       4.00ms 
+  merge_create     error      rows=0       0.21ms ERROR: syntax error at or near "ON"
+  update_prop      ok         rows=1       5.89ms 
+  delete_node      ok         rows=0      53.45ms 
+[age] stress overlapping_set: ops=740 errors=555 (737/s) ERROR: Entity failed to be updated: 3
+wrote results/2026-12-23-params/round-1/age.json
+backend=age
+phase=post-bench
+timestamp=2026-12-23T21:00:07Z
+container=graphbench-age-1
+image=apache/age:release_PG17_1.7.0
+mem_limit=4294967296
+nano_cpus=4000000000
+--- docker stats (post-bench) ---
+190.9MiB / 4GiB | 4.66% | 0.02% | 91.1MB / 766MB
+
+################ goraphdb ################
+==> loading dataset (public Go API: Tx.AddNodeWithLabels + AddEdgeBatch + indexes)
+ Volume graphbench_goraphdb_data Creating 
+ Volume graphbench_goraphdb_data Creating 
+ Volume graphbench_goraphdb_data Created 
+ Volume graphbench_goraphdb_data Created 
+ Container graphbench-goraphdb-run-74c0ec4c3776 Creating 
+ Container graphbench-goraphdb-run-74c0ec4c3776 Created 
+2026/12/23 21:00:09 INFO bloom filter initialized edges=0 bloom_bits=10048 bloom_memory_bytes=1256
+2026/12/23 21:00:09 INFO database opened dir=/data shards=1 workers=8 cache_budget_bytes=134217728
+loaded 100000 Person nodes
+loaded 10000 Movie nodes
+loaded 500000 FOLLOWS edges
+loaded 50000 ACTED_IN edges
+2026/12/23 21:00:13 INFO unique constraint created label=Person property=name
+unique constraint built in 104.1 ms
+{
+  "acted_in": 50000,
+  "backend": "goraphdb",
+  "edges_loaded": 550000,
+  "follows": 500000,
+  "indexes_ms": 125.099,
+  "movies": 10000,
+  "nodes_loaded": 110000,
+  "open_ms": 3.284,
+  "persons": 100000,
+  "total_ms": 3743.562,
+  "unique_index_ms": 104.058
+}
+2026/12/23 21:00:13 INFO database closed
+==> starting goraphdb
+ Container graphbench-goraphdb-1 Creating 
+ Container graphbench-goraphdb-1 Created 
+ Container graphbench-goraphdb-1 Starting 
+ Container graphbench-goraphdb-1 Started 
+backend=goraphdb
+phase=idle
+timestamp=2026-12-23T21:00:15Z
+container=graphbench-goraphdb-1
+image=graphbench-goraphdb:local
+mem_limit=4294967296
+nano_cpus=4000000000
+--- docker stats (idle) ---
+28.84MiB / 4GiB | 0.70% | 0.00% | 16.9MB / 12.3kB
+--- disk usage ---
+284737562	/data
+==> running benchmark
+[goraphdb] reads
+  point_name       rows=1   lat p50=0.082   ms p99=0.166   ms  thr   42362.9/s p99=1.003   ms
+  point_id         rows=1   lat p50=0.081   ms p99=0.188   ms  thr   43033.8/s p99=0.963   ms
+  where_name       rows=1   lat p50=0.080   ms p99=0.167   ms  thr   42015.2/s p99=0.995   ms
+  one_hop          rows=5   lat p50=0.088   ms p99=0.180   ms  thr   39409.8/s p99=1.162   ms
+  two_hop          rows=25  lat p50=0.112   ms p99=0.252   ms  thr   30954.9/s p99=1.652   ms
+  three_hop        rows=50  lat p50=0.149   ms p99=0.296   ms  thr   25288.3/s p99=1.983   ms
+  var_len_1_2      rows=30  lat p50=0.116   ms p99=0.238   ms  thr   31145.2/s p99=1.614   ms
+  neighborhood     rows=6   lat p50=0.091   ms p99=0.199   ms  thr   39177.6/s p99=1.195   ms
+  acted_in         rows=1   lat p50=0.085   ms p99=0.181   ms  thr   41267.7/s p99=1.055   ms
+  optional_match   rows=1   lat p50=0.084   ms p99=0.175   ms  thr   39971.9/s p99=1.111   ms
+  label_scan       rows=20  lat p50=0.087   ms p99=0.208   ms  thr   36984.0/s p99=1.142   ms
+  filter_scan      rows=20  lat p50=0.096   ms p99=0.195   ms  thr   31558.7/s p99=1.554   ms
+  order_limit      rows=10  lat p50=1.392   ms p99=4.268   ms  thr     945.7/s p99=52.851  ms
+[goraphdb] writes
+  create_node      rows=1   lat p50=1.600   ms p99=3.467   ms  thr    4938.2/s p99=5.990   ms
+  set_prop         rows=1   lat p50=1.278   ms p99=1.943   ms  thr    3025.8/s p99=7.660   ms
+  merge_upsert     rows=1   lat p50=1.341   ms p99=2.058   ms  thr    2821.4/s p99=9.524   ms
+  create_edge      rows=1   lat p50=4.849   ms p99=7.986   ms  thr    1915.9/s p99=13.510  ms
+[goraphdb] mixed 80/20: reads 5572/s p99=0.762ms  writes 1461/s p99=49.824ms  errors=0 
+[goraphdb] features
+  count_nodes      ok         rows=1       6.08ms 
+  group_by         ok         rows=10      8.31ms 
+  distinct         ok         rows=50     10.24ms 
+  with_agg         ok         rows=10      0.24ms 
+  unwind           ok         rows=3       0.15ms 
+  collect          ok         rows=1       0.69ms 
+  shortest_path    ok         rows=1       0.24ms 
+  contains         ok         rows=5       0.14ms 
+  range_where      ok         rows=20      0.17ms 
+  create_path      ok         rows=1       4.16ms 
+  merge_create     ok         rows=1       2.98ms 
+  update_prop      ok         rows=1       2.31ms 
+  delete_node      ok         rows=0      15.43ms 
+[goraphdb] stress overlapping_set: ops=413 errors=0 (410/s) 
+wrote results/2026-12-23-params/round-2/goraphdb.json
+backend=goraphdb
+phase=post-bench
+timestamp=2026-12-23T21:02:22Z
+container=graphbench-goraphdb-1
+image=graphbench-goraphdb:local
+mem_limit=4294967296
+nano_cpus=4000000000
+--- docker stats (post-bench) ---
+799.3MiB / 4GiB | 19.51% | 0.00% | 189MB / 1.07GB
+
+################ neo4j ################
+==> bulk import (neo4j-admin database import full)
+ Volume graphbench_neo4j_data Creating 
+ Volume graphbench_neo4j_data Creating 
+ Volume graphbench_neo4j_data Created 
+ Volume graphbench_neo4j_data Created 
+ Container graphbench-neo4j-run-c7644bb419b9 Creating 
+ Container graphbench-neo4j-run-c7644bb419b9 Created 
+Neo4j version: 5.26.35
+Importing the contents of these files into /data/databases/neo4j:
+Nodes:
+  /dataset/neo4j/persons.csv
+  /dataset/neo4j/movies.csv
+
+Relationships:
+  /dataset/neo4j/follows.csv
+  /dataset/neo4j/acted.csv
+
+
+Available resources:
+  Total machine memory: 4.000GiB
+  Free machine memory: 3.620GiB
+  Max heap memory : 910.5MiB
+  Max worker threads: 4
+  Configured max memory: 2.540GiB
+  High parallel IO: true
+
+WARNING: heap size 910.5MiB may be too small to complete this import. Suggested heap size is 1.000GiB
+Import starting 2026-12-23 21:02:26.544+0000
+  Estimated number of nodes: 110.03 k
+  Estimated number of node properties: 540.15 k
+  Estimated number of relationships: 550.58 k
+  Estimated number of relationship properties: 500.58 k
+  Estimated disk space usage: 47.71MiB
+  Estimated required memory usage: 1022MiB
+
+(1/4) Node import 2026-12-23 21:02:26.547+0000
+  Estimated number of nodes: 110.03 k
+  Estimated disk space usage: 10.28MiB
+  Estimated required memory usage: 1022MiB
+.......... .......... .......... -......... ..........   5% ∆389ms [389ms]
+.......... .......... .......... .......... ..........  10% ∆0ms [390ms]
+.......... .......... .......... .......... ..........  15% ∆0ms [390ms]
+.......... .......... .......... .......... ..........  20% ∆0ms [390ms]
+.......... .......... .......... .......... ..........  25% ∆0ms [390ms]
+.......... .......... .......... .......... ..........  30% ∆0ms [390ms]
+.......... .......... .......... .......... ..........  35% ∆0ms [390ms]
+.......... .......... .......... .......... ..........  40% ∆0ms [390ms]
+.......... .......... .......... .......... ..........  45% ∆0ms [390ms]
+.......... .......... .......... .......... ..........  50% ∆0ms [391ms]
+.......... .......... .......... .......... ..........  55% ∆0ms [391ms]
+.......... .......... .......... .......... ..........  60% ∆0ms [391ms]
+.......... .......... .......... .......... ..........  65% ∆0ms [391ms]
+.......... .......... .......... .......... ..........  70% ∆0ms [391ms]
+.......... .......... .......... .......... ..........  75% ∆0ms [391ms]
+.......... .......... .......... .......... ..........  80% ∆0ms [391ms]
+.......... .......... .......... .......... ..........  85% ∆0ms [391ms]
+.......... .......... .......... .......... ..........  90% ∆0ms [391ms]
+.......... .......... .......... .......... ..........  95% ∆0ms [391ms]
+.......... .......... .......... .......... .......... 100% ∆0ms [391ms]
+Node import COMPLETED in 393ms
+
+(2/4) Relationship import 2026-12-23 21:02:26.940+0000
+  Estimated number of relationships: 550.58 k
+  Estimated disk space usage: 37.43MiB
+  Estimated required memory usage: 1.004GiB
+.......... .......... .......... .......... ..........   5% ∆202ms [202ms]
+.......... .......... .......... .......... ..........  10% ∆0ms [202ms]
+.......... .......... .......... .......... ..........  15% ∆54ms [257ms]
+.......... .......... .......... .......... ..........  20% ∆0ms [257ms]
+.......... .......... .......... .......... ..........  25% ∆0ms [257ms]
+.......... .......... .......... .......... ..........  30% ∆0ms [257ms]
+.......... .......... .......... .......... ..........  35% ∆0ms [257ms]
+.......... .......... .......... .......... ..........  40% ∆0ms [257ms]
+.......... .......... .......... .......... ..........  45% ∆0ms [257ms]
+.......... .......... .......... .......... ..........  50% ∆0ms [257ms]
+.......... .......... .......... .......... ..........  55% ∆0ms [257ms]
+.......... .......... .......... .......... ..........  60% ∆0ms [257ms]
+.......... .......... .......... .......... ..........  65% ∆0ms [257ms]
+.......... .......... .......... .......... ..........  70% ∆0ms [257ms]
+.......... .......... .......... .......... ..........  75% ∆0ms [257ms]
+.......... .......... .......... .......... ..........  80% ∆0ms [257ms]
+.......... .......... .......... .......... ..........  85% ∆0ms [257ms]
+.......... .......... .......... .......... ..........  90% ∆0ms [258ms]
+.......... .......... .......... .......... ..........  95% ∆0ms [258ms]
+.......... .......... .......... .......... .......... 100% ∆0ms [258ms]
+Relationship import COMPLETED in 259ms
+
+(3/4) Relationship linking 2026-12-23 21:02:27.199+0000
+  Estimated required memory usage: 1021MiB
+-......... .......... .......... .......... ..........   5% ∆188ms [188ms]
+.......... .......... .......... .......... ..........  10% ∆0ms [188ms]
+.......... .......... .......... .......... ..........  15% ∆0ms [188ms]
+.......... .......... .......... .......... ..........  20% ∆0ms [188ms]
+.......... .......... .......... .......... ..........  25% ∆0ms [188ms]
+.......... .......... .......... .......... ..........  30% ∆0ms [188ms]
+.......... .......... .......... .......... ..........  35% ∆0ms [188ms]
+.......... .......... .......... .......... ..........  40% ∆0ms [188ms]
+.......... .......... .......... .......... ..........  45% ∆0ms [188ms]
+.......... .......... .......... .......... ..........  50% ∆0ms [188ms]
+.......... .......... .......... .......... ..........  55% ∆0ms [188ms]
+.......... .......... .......... .......... ..........  60% ∆0ms [188ms]
+.......... .......... .......... .......... ..........  65% ∆0ms [188ms]
+.......... .......... .......... .......... ..........  70% ∆0ms [188ms]
+.......... .......... .......... .......... ..........  75% ∆0ms [188ms]
+.......... .......... .......... .......... ..........  80% ∆0ms [188ms]
+.......... .......... .......... .......... ..........  85% ∆0ms [188ms]
+.......... .......... .......... .......... ..........  90% ∆0ms [188ms]
+.......... .......... .......... .......... ..........  95% ∆0ms [188ms]
+.......... .......... .......... .......... .......... 100% ∆0ms [188ms]
+Relationship linking COMPLETED in 189ms
+
+(4/4) Post processing 2026-12-23 21:02:27.388+0000
+  Estimated required memory usage: 1020MiB
+-......... .......... .......... .......... ..........   5% ∆292ms [292ms]
+.......... .......... .......... .......... ..........  10% ∆0ms [292ms]
+.......... .......... .......... .......... ..........  15% ∆0ms [292ms]
+.......... .......... .......... .......... ..........  20% ∆0ms [292ms]
+.......... .......... .......... .......... ..........  25% ∆0ms [292ms]
+.......... .......... .......... .......... ..........  30% ∆0ms [292ms]
+.......... .......... .......... .......... ..........  35% ∆0ms [292ms]
+.......... .......... .......... .......... ..........  40% ∆0ms [292ms]
+.......... .......... .......... .......... ..........  45% ∆0ms [292ms]
+.......... .......... .......... .......... ..........  50% ∆0ms [292ms]
+.......... .......... .......... .......... ..........  55% ∆0ms [292ms]
+.......... .......... .......... .......... ..........  60% ∆0ms [292ms]
+.......... .......... .......... .......... ..........  65% ∆0ms [292ms]
+.......... .......... .......... .......... ..........  70% ∆0ms [292ms]
+.......... .......... .......... .......... ..........  75% ∆0ms [292ms]
+.......... .......... .......... .......... ..........  80% ∆0ms [292ms]
+.......... .......... .......... .......... ..........  85% ∆0ms [292ms]
+.......... .......... .......... .......... ..........  90% ∆0ms [292ms]
+.......... .......... .......... .......... ..........  95% ∆0ms [292ms]
+.......... .......... .......... .......... .......... 100% ∆0ms [292ms]
+Post processing COMPLETED in 293ms
+
+
+IMPORT DONE in 1s 332ms. 
+Imported:
+  110000 nodes
+  550000 relationships
+  1040000 properties
+Peak memory usage: 1.004GiB
+import_wall_ms=3413
+==> starting neo4j
+ Container graphbench-neo4j-1 Creating 
+ Container graphbench-neo4j-1 Created 
+ Container graphbench-neo4j-1 Starting 
+ Container graphbench-neo4j-1 Started 
+==> creating constraint + index (online, awaited)
+setup complete
+setup_indexes_wall_ms=460
+backend=neo4j
+phase=idle
+timestamp=2026-12-23T21:02:35Z
+container=graphbench-neo4j-1
+image=neo4j:5.26-community
+mem_limit=4294967296
+nano_cpus=4000000000
+--- docker stats (idle) ---
+2.338GiB / 4GiB | 58.44% | 1.51% | 108MB / 7MB
+--- disk usage ---
+596254887	/data
+==> running benchmark
+[neo4j] reads
+  point_name       rows=1   lat p50=0.202   ms p99=0.337   ms  thr   28126.7/s p99=1.390   ms
+  point_id         rows=1   lat p50=0.194   ms p99=0.568   ms  thr   29061.0/s p99=1.223   ms
+  where_name       rows=1   lat p50=0.182   ms p99=0.316   ms  thr   28043.1/s p99=1.316   ms
+  one_hop          rows=5   lat p50=0.203   ms p99=0.359   ms  thr   24118.0/s p99=1.554   ms
+  two_hop          rows=25  lat p50=0.284   ms p99=0.498   ms  thr   16965.0/s p99=1.908   ms
+  three_hop        rows=50  lat p50=0.390   ms p99=0.642   ms  thr   13416.5/s p99=2.381   ms
+  var_len_1_2      rows=30  lat p50=0.302   ms p99=0.572   ms  thr   15726.2/s p99=2.560   ms
+  neighborhood     rows=6   lat p50=0.209   ms p99=0.392   ms  thr   24249.1/s p99=1.460   ms
+  acted_in         rows=1   lat p50=0.191   ms p99=0.366   ms  thr   27312.4/s p99=1.304   ms
+  optional_match   rows=1   lat p50=0.191   ms p99=0.342   ms  thr   26079.2/s p99=1.437   ms
+  label_scan       rows=20  lat p50=0.245   ms p99=0.449   ms  thr   19445.7/s p99=1.791   ms
+  filter_scan      rows=20  lat p50=0.251   ms p99=0.495   ms  thr   19989.2/s p99=1.656   ms
+  order_limit      rows=10  lat p50=9.553   ms p99=12.401  ms  thr     331.3/s p99=94.306  ms
+[neo4j] writes
+  create_node      rows=1   lat p50=0.732   ms p99=1.311   ms  thr   10260.2/s p99=2.573   ms
+  set_prop         rows=1   lat p50=0.729   ms p99=1.814   ms  thr    9771.4/s p99=3.429   ms
+  merge_upsert     rows=1   lat p50=0.782   ms p99=2.385   ms  thr    8081.2/s p99=4.361   ms
+  create_edge      rows=1   lat p50=0.816   ms p99=1.362   ms  thr    8551.9/s p99=3.152   ms
+[neo4j] mixed 80/20: reads 16637/s p99=0.927ms  writes 4159/s p99=4.157ms  errors=0 
+[neo4j] features
+  count_nodes      ok         rows=1      45.65ms 
+  group_by         ok         rows=10     50.52ms 
+  distinct         ok         rows=50     37.18ms 
+  with_agg         ok         rows=10     39.08ms 
+  unwind           ok         rows=3      16.16ms 
+  collect          ok         rows=1      26.61ms 
+  shortest_path    ok         rows=1      42.98ms 
+  contains         ok         rows=5      24.49ms 
+  range_where      ok         rows=20     33.07ms 
+  create_path      ok         rows=1      19.86ms 
+  merge_create     ok         rows=1      19.25ms 
+  update_prop      ok         rows=1      26.50ms 
+  delete_node      ok         rows=0      34.51ms 
+[neo4j] stress overlapping_set: ops=1195 errors=0 (1185/s) 
+wrote results/2026-12-23-params/round-2/neo4j.json
+backend=neo4j
+phase=post-bench
+timestamp=2026-12-23T21:04:43Z
+container=graphbench-neo4j-1
+image=neo4j:5.26-community
+mem_limit=4294967296
+nano_cpus=4000000000
+--- docker stats (post-bench) ---
+2.538GiB / 4GiB | 63.45% | 1.12% | 116MB / 491MB
+
+################ apache age ################
+==> starting postgres + age
+ Volume graphbench_age_data Creating 
+ Volume graphbench_age_data Creating 
+ Volume graphbench_age_data Created 
+ Volume graphbench_age_data Created 
+ Container graphbench-age-1 Creating 
+ Container graphbench-age-1 Created 
+ Container graphbench-age-1 Starting 
+ Container graphbench-age-1 Started 
+==> loading dataset (PostgreSQL COPY + index creation)
+loaded 100000 Person nodes
+loaded 10000 Movie nodes
+loaded 500000 FOLLOWS edges
+loaded 50000 ACTED_IN edges
+{
+  "acted_in": 50000,
+  "backend": "age",
+  "copy_acted_ms": 225.517,
+  "copy_follows_ms": 2328.079,
+  "copy_movies_ms": 49.85,
+  "copy_persons_ms": 489.864,
+  "follows": 500000,
+  "indexes_ms": 667.334,
+  "labels_created": {
+    "ACTED_IN": 7,
+    "Event": 5,
+    "FOLLOWS": 6,
+    "Movie": 4,
+    "Person": 3,
+    "_ag_label_edge": 2,
+    "_ag_label_vertex": 1
+  },
+  "movies": 10000,
+  "persons": 100000,
+  "sequences_ms": 34.339,
+  "total_ms": 3823.463
+}
+backend=age
+phase=idle
+timestamp=2026-12-23T21:04:59Z
+container=graphbench-age-1
+image=apache/age:release_PG17_1.7.0
+mem_limit=4294967296
+nano_cpus=4000000000
+--- docker stats (idle) ---
+169.5MiB / 4GiB | 4.14% | 0.05% | 78.7MB / 364MB
+--- disk usage ---
+324004559	/var/lib/postgresql/data
+==> running benchmark
+[age] reads
+  point_name       rows=1   lat p50=0.126   ms p99=0.257   ms  thr   37787.9/s p99=0.857   ms
+  point_id         rows=1   lat p50=0.121   ms p99=0.228   ms  thr   38614.4/s p99=0.827   ms
+  where_name       rows=1   lat p50=0.089   ms p99=0.191   ms  thr   44444.0/s p99=0.746   ms
+  one_hop          rows=5   lat p50=0.249   ms p99=0.356   ms  thr   16227.6/s p99=12.170  ms
+  two_hop          rows=25  lat p50=140.261 ms p99=154.178 ms  thr       0.3/s p99=1288.828ms
+  three_hop        rows=50  lat p50=253.212 ms p99=262.105 ms  thr       7.5/s p99=2121.755ms
+  var_len_1_2      rows=30  lat p50=166.117 ms p99=196.413 ms  thr      12.8/s p99=1465.159ms
+  neighborhood     rows=6   lat p50=10.023  ms p99=16.112  ms  thr     286.8/s p99=100.100 ms
+  acted_in         rows=1   lat p50=0.189   ms p99=0.370   ms  thr   19753.8/s p99=1.945   ms
+  optional_match   rows=1   lat p50=0.184   ms p99=0.374   ms  thr   21167.4/s p99=2.058   ms
+  label_scan       rows=20  lat p50=0.110   ms p99=0.208   ms  thr   41089.6/s p99=0.780   ms
+  filter_scan      rows=20  lat p50=0.131   ms p99=0.264   ms  thr   38939.6/s p99=0.817   ms
+  order_limit      rows=10  lat p50=61.992  ms p99=65.943  ms  thr      21.0/s p99=1208.356ms
+[age] writes
+  create_node      rows=1   lat p50=0.563   ms p99=1.051   ms  thr   12682.6/s p99=1.886   ms
+  set_prop         rows=1   lat p50=3.563   ms p99=7.917   ms  thr    1554.8/s p99=45.868  ms
+  merge_upsert     error      validation: ERROR: syntax error at or near "ON"
+  create_edge      rows=1   lat p50=6.661   ms p99=10.183  ms  thr     686.2/s p99=72.015  ms
+[age] mixed 80/20: reads 440/s p99=90.668ms  writes 118/s p99=81.257ms  errors=0 
+[age] features
+  count_nodes      ok         rows=1      18.27ms 
+  group_by         ok         rows=10     93.23ms 
+  distinct         ok         rows=50     73.61ms 
+  with_agg         ok         rows=10    526.54ms 
+  unwind           ok         rows=3       0.54ms 
+  collect          ok         rows=1       3.29ms 
+  shortest_path    error      rows=0       0.33ms ERROR: syntax error at or near "shortestPath"
+  contains         ok         rows=5       0.28ms 
+  range_where      ok         rows=20      0.29ms 
+  create_path      ok         rows=1       3.10ms 
+  merge_create     error      rows=0       0.19ms ERROR: syntax error at or near "ON"
+  update_prop      ok         rows=1       4.01ms 
+  delete_node      ok         rows=0      41.02ms 
+[age] stress overlapping_set: ops=788 errors=591 (785/s) ERROR: Entity failed to be updated: 3
+wrote results/2026-12-23-params/round-2/age.json
+backend=age
+phase=post-bench
+timestamp=2026-12-23T21:07:07Z
+container=graphbench-age-1
+image=apache/age:release_PG17_1.7.0
+mem_limit=4294967296
+nano_cpus=4000000000
+--- docker stats (post-bench) ---
+190.7MiB / 4GiB | 4.66% | 0.03% | 85.4MB / 770MB
+
+################ goraphdb ################
+==> loading dataset (public Go API: Tx.AddNodeWithLabels + AddEdgeBatch + indexes)
+ Volume graphbench_goraphdb_data Creating 
+ Volume graphbench_goraphdb_data Creating 
+ Volume graphbench_goraphdb_data Created 
+ Volume graphbench_goraphdb_data Created 
+ Container graphbench-goraphdb-run-b0c2b9c85fa7 Creating 
+ Container graphbench-goraphdb-run-b0c2b9c85fa7 Created 
+2026/12/23 21:07:09 INFO bloom filter initialized edges=0 bloom_bits=10048 bloom_memory_bytes=1256
+2026/12/23 21:07:09 INFO database opened dir=/data shards=1 workers=8 cache_budget_bytes=134217728
+loaded 100000 Person nodes
+loaded 10000 Movie nodes
+loaded 500000 FOLLOWS edges
+loaded 50000 ACTED_IN edges
+2026/12/23 21:07:12 INFO unique constraint created label=Person property=name
+unique constraint built in 98.4 ms
+{
+  "acted_in": 50000,
+  "backend": "goraphdb",
+  "edges_loaded": 550000,
+  "follows": 500000,
+  "indexes_ms": 113.005,
+  "movies": 10000,
+  "nodes_loaded": 110000,
+  "open_ms": 3.005,
+  "persons": 100000,
+  "total_ms": 3838.321,
+  "unique_index_ms": 98.373
+}
+2026/12/23 21:07:13 INFO database closed
+==> starting goraphdb
+ Container graphbench-goraphdb-1 Creating 
+ Container graphbench-goraphdb-1 Created 
+ Container graphbench-goraphdb-1 Starting 
+ Container graphbench-goraphdb-1 Started 
+backend=goraphdb
+phase=idle
+timestamp=2026-12-23T21:07:14Z
+container=graphbench-goraphdb-1
+image=graphbench-goraphdb:local
+mem_limit=4294967296
+nano_cpus=4000000000
+--- docker stats (idle) ---
+28.51MiB / 4GiB | 0.70% | 0.00% | 16.9MB / 12.3kB
+--- disk usage ---
+284737562	/data
+==> running benchmark
+[goraphdb] reads
+  point_name       rows=1   lat p50=0.081   ms p99=0.170   ms  thr   42441.9/s p99=0.983   ms
+  point_id         rows=1   lat p50=0.080   ms p99=0.191   ms  thr   41771.1/s p99=1.045   ms
+  where_name       rows=1   lat p50=0.080   ms p99=0.167   ms  thr   43199.2/s p99=0.954   ms
+  one_hop          rows=5   lat p50=0.088   ms p99=0.183   ms  thr   39715.4/s p99=1.145   ms
+  two_hop          rows=25  lat p50=0.113   ms p99=0.242   ms  thr   30886.4/s p99=1.672   ms
+  three_hop        rows=50  lat p50=0.146   ms p99=0.291   ms  thr   24779.4/s p99=2.075   ms
+  var_len_1_2      rows=30  lat p50=0.114   ms p99=0.238   ms  thr   31499.5/s p99=1.566   ms
+  neighborhood     rows=6   lat p50=0.090   ms p99=0.188   ms  thr   38401.6/s p99=1.186   ms
+  acted_in         rows=1   lat p50=0.083   ms p99=0.193   ms  thr   41148.0/s p99=1.082   ms
+  optional_match   rows=1   lat p50=0.086   ms p99=0.186   ms  thr   39588.2/s p99=1.168   ms
+  label_scan       rows=20  lat p50=0.087   ms p99=0.175   ms  thr   36012.4/s p99=1.156   ms
+  filter_scan      rows=20  lat p50=0.097   ms p99=0.206   ms  thr   34675.4/s p99=1.336   ms
+  order_limit      rows=10  lat p50=1.360   ms p99=4.250   ms  thr     940.8/s p99=53.725  ms
+[goraphdb] writes
+  create_node      rows=1   lat p50=4.186   ms p99=5.952   ms  thr    5119.6/s p99=4.776   ms
+  set_prop         rows=1   lat p50=1.274   ms p99=2.135   ms  thr    1306.8/s p99=156.738 ms
+  merge_upsert     rows=1   lat p50=1.261   ms p99=3.402   ms  thr    3022.4/s p99=9.395   ms
+  create_edge      rows=1   lat p50=4.009   ms p99=9.741   ms  thr    1895.1/s p99=13.400  ms
+[goraphdb] mixed 80/20: reads 5137/s p99=0.667ms  writes 1288/s p99=150.419ms  errors=0 
+[goraphdb] features
+  count_nodes      ok         rows=1       9.49ms 
+  group_by         ok         rows=10     12.50ms 
+  distinct         ok         rows=50      9.64ms 
+  with_agg         ok         rows=10      0.32ms 
+  unwind           ok         rows=3       0.16ms 
+  collect          ok         rows=1       0.53ms 
+  shortest_path    ok         rows=1       0.25ms 
+  contains         ok         rows=5       0.18ms 
+  range_where      ok         rows=20      0.25ms 
+  create_path      ok         rows=1       5.88ms 
+  merge_create     ok         rows=1       6.11ms 
+  update_prop      ok         rows=1       2.03ms 
+  delete_node      ok         rows=0      15.70ms 
+[goraphdb] stress overlapping_set: ops=400 errors=0 (372/s) 
+wrote results/2026-12-23-params/round-3/goraphdb.json
+backend=goraphdb
+phase=post-bench
+timestamp=2026-12-23T21:09:22Z
+container=graphbench-goraphdb-1
+image=graphbench-goraphdb:local
+mem_limit=4294967296
+nano_cpus=4000000000
+--- docker stats (post-bench) ---
+850.1MiB / 4GiB | 20.76% | 0.00% | 228MB / 1.19GB
+
+################ neo4j ################
+==> bulk import (neo4j-admin database import full)
+ Volume graphbench_neo4j_data Creating 
+ Volume graphbench_neo4j_data Creating 
+ Volume graphbench_neo4j_data Created 
+ Volume graphbench_neo4j_data Created 
+ Container graphbench-neo4j-run-3e2ee72c559f Creating 
+ Container graphbench-neo4j-run-3e2ee72c559f Created 
+Neo4j version: 5.26.35
+Importing the contents of these files into /data/databases/neo4j:
+Nodes:
+  /dataset/neo4j/persons.csv
+  /dataset/neo4j/movies.csv
+
+Relationships:
+  /dataset/neo4j/follows.csv
+  /dataset/neo4j/acted.csv
+
+
+Available resources:
+  Total machine memory: 4.000GiB
+  Free machine memory: 3.634GiB
+  Max heap memory : 910.5MiB
+  Max worker threads: 4
+  Configured max memory: 2.549GiB
+  High parallel IO: true
+
+WARNING: heap size 910.5MiB may be too small to complete this import. Suggested heap size is 1.000GiB
+Import starting 2026-12-23 21:09:26.198+0000
+  Estimated number of nodes: 110.03 k
+  Estimated number of node properties: 540.15 k
+  Estimated number of relationships: 550.58 k
+  Estimated number of relationship properties: 500.58 k
+  Estimated disk space usage: 47.71MiB
+  Estimated required memory usage: 1022MiB
+
+(1/4) Node import 2026-12-23 21:09:26.202+0000
+  Estimated number of nodes: 110.03 k
+  Estimated disk space usage: 10.28MiB
+  Estimated required memory usage: 1022MiB
+.......... .......... .......... -......... ..........   5% ∆405ms [405ms]
+.......... .......... .......... .......... ..........  10% ∆0ms [405ms]
+.......... .......... .......... .......... ..........  15% ∆0ms [405ms]
+.......... .......... .......... .......... ..........  20% ∆0ms [405ms]
+.......... .......... .......... .......... ..........  25% ∆0ms [405ms]
+.......... .......... .......... .......... ..........  30% ∆0ms [405ms]
+.......... .......... .......... .......... ..........  35% ∆0ms [406ms]
+.......... .......... .......... .......... ..........  40% ∆0ms [406ms]
+.......... .......... .......... .......... ..........  45% ∆0ms [406ms]
+.......... .......... .......... .......... ..........  50% ∆0ms [406ms]
+.......... .......... .......... .......... ..........  55% ∆0ms [406ms]
+.......... .......... .......... .......... ..........  60% ∆0ms [406ms]
+.......... .......... .......... .......... ..........  65% ∆0ms [406ms]
+.......... .......... .......... .......... ..........  70% ∆0ms [406ms]
+.......... .......... .......... .......... ..........  75% ∆0ms [406ms]
+.......... .......... .......... .......... ..........  80% ∆0ms [406ms]
+.......... .......... .......... .......... ..........  85% ∆0ms [406ms]
+.......... .......... .......... .......... ..........  90% ∆0ms [407ms]
+.......... .......... .......... .......... ..........  95% ∆0ms [407ms]
+.......... .......... .......... .......... .......... 100% ∆0ms [407ms]
+Node import COMPLETED in 409ms
+
+(2/4) Relationship import 2026-12-23 21:09:26.610+0000
+  Estimated number of relationships: 550.58 k
+  Estimated disk space usage: 37.43MiB
+  Estimated required memory usage: 1.004GiB
+.......... .......... .......... .......... ..........   5% ∆204ms [204ms]
+.......... .......... .......... .......... ..........  10% ∆0ms [204ms]
+.......... .......... .......... .......... ..........  15% ∆73ms [277ms]
+.......... .......... .......... .......... ..........  20% ∆0ms [277ms]
+.......... .......... .......... .......... ..........  25% ∆0ms [278ms]
+.......... .......... .......... .......... ..........  30% ∆0ms [278ms]
+.......... .......... .......... .......... ..........  35% ∆0ms [278ms]
+.......... .......... .......... .......... ..........  40% ∆0ms [278ms]
+.......... .......... .......... .......... ..........  45% ∆0ms [278ms]
+.......... .......... .......... .......... ..........  50% ∆0ms [278ms]
+.......... .......... .......... .......... ..........  55% ∆0ms [278ms]
+.......... .......... .......... .......... ..........  60% ∆0ms [278ms]
+.......... .......... .......... .......... ..........  65% ∆0ms [278ms]
+.......... .......... .......... .......... ..........  70% ∆0ms [278ms]
+.......... .......... .......... .......... ..........  75% ∆0ms [278ms]
+.......... .......... .......... .......... ..........  80% ∆0ms [278ms]
+.......... .......... .......... .......... ..........  85% ∆0ms [278ms]
+.......... .......... .......... .......... ..........  90% ∆0ms [278ms]
+.......... .......... .......... .......... ..........  95% ∆0ms [278ms]
+.......... .......... .......... .......... .......... 100% ∆0ms [278ms]
+Relationship import COMPLETED in 279ms
+
+(3/4) Relationship linking 2026-12-23 21:09:26.889+0000
+  Estimated required memory usage: 1021MiB
+-......... .......... .......... .......... ..........   5% ∆209ms [209ms]
+.......... .......... .......... .......... ..........  10% ∆0ms [209ms]
+.......... .......... .......... .......... ..........  15% ∆0ms [209ms]
+.......... .......... .......... .......... ..........  20% ∆0ms [209ms]
+.......... .......... .......... .......... ..........  25% ∆0ms [209ms]
+.......... .......... .......... .......... ..........  30% ∆0ms [209ms]
+.......... .......... .......... .......... ..........  35% ∆0ms [209ms]
+.......... .......... .......... .......... ..........  40% ∆0ms [209ms]
+.......... .......... .......... .......... ..........  45% ∆0ms [209ms]
+.......... .......... .......... .......... ..........  50% ∆0ms [209ms]
+.......... .......... .......... .......... ..........  55% ∆0ms [209ms]
+.......... .......... .......... .......... ..........  60% ∆0ms [209ms]
+.......... .......... .......... .......... ..........  65% ∆0ms [209ms]
+.......... .......... .......... .......... ..........  70% ∆0ms [209ms]
+.......... .......... .......... .......... ..........  75% ∆0ms [210ms]
+.......... .......... .......... .......... ..........  80% ∆0ms [210ms]
+.......... .......... .......... .......... ..........  85% ∆0ms [210ms]
+.......... .......... .......... .......... ..........  90% ∆0ms [210ms]
+.......... .......... .......... .......... ..........  95% ∆0ms [210ms]
+.......... .......... .......... .......... .......... 100% ∆0ms [210ms]
+Relationship linking COMPLETED in 211ms
+
+(4/4) Post processing 2026-12-23 21:09:27.100+0000
+  Estimated required memory usage: 1020MiB
+-......... .......... .......... .......... ..........   5% ∆312ms [312ms]
+.......... .......... .......... .......... ..........  10% ∆0ms [312ms]
+.......... .......... .......... .......... ..........  15% ∆0ms [312ms]
+.......... .......... .......... .......... ..........  20% ∆0ms [312ms]
+.......... .......... .......... .......... ..........  25% ∆0ms [312ms]
+.......... .......... .......... .......... ..........  30% ∆0ms [312ms]
+.......... .......... .......... .......... ..........  35% ∆0ms [312ms]
+.......... .......... .......... .......... ..........  40% ∆0ms [312ms]
+.......... .......... .......... .......... ..........  45% ∆0ms [312ms]
+.......... .......... .......... .......... ..........  50% ∆0ms [312ms]
+.......... .......... .......... .......... ..........  55% ∆0ms [312ms]
+.......... .......... .......... .......... ..........  60% ∆0ms [312ms]
+.......... .......... .......... .......... ..........  65% ∆0ms [312ms]
+.......... .......... .......... .......... ..........  70% ∆0ms [312ms]
+.......... .......... .......... .......... ..........  75% ∆0ms [312ms]
+.......... .......... .......... .......... ..........  80% ∆0ms [312ms]
+.......... .......... .......... .......... ..........  85% ∆0ms [312ms]
+.......... .......... .......... .......... ..........  90% ∆0ms [312ms]
+.......... .......... .......... .......... ..........  95% ∆0ms [312ms]
+.......... .......... .......... .......... .......... 100% ∆0ms [313ms]
+Post processing COMPLETED in 313ms
+
+
+IMPORT DONE in 1s 425ms. 
+Imported:
+  110000 nodes
+  550000 relationships
+  1040000 properties
+Peak memory usage: 1.004GiB
+import_wall_ms=3806
+==> starting neo4j
+ Container graphbench-neo4j-1 Creating 
+ Container graphbench-neo4j-1 Created 
+ Container graphbench-neo4j-1 Starting 
+ Container graphbench-neo4j-1 Started 
+==> creating constraint + index (online, awaited)
+setup complete
+setup_indexes_wall_ms=556
+backend=neo4j
+phase=idle
+timestamp=2026-12-23T21:09:35Z
+container=graphbench-neo4j-1
+image=neo4j:5.26-community
+mem_limit=4294967296
+nano_cpus=4000000000
+--- docker stats (idle) ---
+2.338GiB / 4GiB | 58.46% | 2.05% | 108MB / 6.98MB
+--- disk usage ---
+596246695	/data
+==> running benchmark
+[neo4j] reads
+  point_name       rows=1   lat p50=0.186   ms p99=0.300   ms  thr   27664.8/s p99=1.603   ms
+  point_id         rows=1   lat p50=0.186   ms p99=0.370   ms  thr   27623.1/s p99=1.433   ms
+  where_name       rows=1   lat p50=0.181   ms p99=0.312   ms  thr   27873.1/s p99=1.393   ms
+  one_hop          rows=5   lat p50=0.202   ms p99=0.344   ms  thr   22452.4/s p99=2.326   ms
+  two_hop          rows=25  lat p50=0.285   ms p99=0.510   ms  thr   17510.5/s p99=1.744   ms
+  three_hop        rows=50  lat p50=0.392   ms p99=0.632   ms  thr   13489.6/s p99=2.281   ms
+  var_len_1_2      rows=30  lat p50=0.303   ms p99=0.551   ms  thr   16164.8/s p99=1.836   ms
+  neighborhood     rows=6   lat p50=0.205   ms p99=0.353   ms  thr   25480.6/s p99=1.464   ms
+  acted_in         rows=1   lat p50=0.189   ms p99=0.325   ms  thr   24753.1/s p99=1.841   ms
+  optional_match   rows=1   lat p50=0.186   ms p99=0.322   ms  thr   27117.1/s p99=1.333   ms
+  label_scan       rows=20  lat p50=0.245   ms p99=0.445   ms  thr   19959.1/s p99=1.678   ms
+  filter_scan      rows=20  lat p50=0.253   ms p99=0.543   ms  thr   19899.0/s p99=1.670   ms
+  order_limit      rows=10  lat p50=8.551   ms p99=11.184  ms  thr     391.3/s p99=91.593  ms
+[neo4j] writes
+  create_node      rows=1   lat p50=0.690   ms p99=1.269   ms  thr   10312.7/s p99=3.235   ms
+  set_prop         rows=1   lat p50=0.683   ms p99=1.803   ms  thr    9475.3/s p99=2.995   ms
+  merge_upsert     rows=1   lat p50=0.755   ms p99=1.751   ms  thr    3031.5/s p99=18.664  ms
+  create_edge      rows=1   lat p50=0.693   ms p99=1.351   ms  thr    8484.6/s p99=5.781   ms
+[neo4j] mixed 80/20: reads 10282/s p99=0.845ms  writes 2624/s p99=17.251ms  errors=0 
+[neo4j] features
+  count_nodes      ok         rows=1      63.76ms 
+  group_by         ok         rows=10     64.25ms 
+  distinct         ok         rows=50     36.68ms 
+  with_agg         ok         rows=10     45.76ms 
+  unwind           ok         rows=3      17.48ms 
+  collect          ok         rows=1      27.94ms 
+  shortest_path    ok         rows=1      40.81ms 
+  contains         ok         rows=5      21.99ms 
+  range_where      ok         rows=20     30.45ms 
+  create_path      ok         rows=1      17.64ms 
+  merge_create     ok         rows=1      19.75ms 
+  update_prop      ok         rows=1      24.86ms 
+  delete_node      ok         rows=0      41.19ms 
+[neo4j] stress overlapping_set: ops=433 errors=0 (427/s) 
+wrote results/2026-12-23-params/round-3/neo4j.json
+backend=neo4j
+phase=post-bench
+timestamp=2026-12-23T21:11:43Z
+container=graphbench-neo4j-1
+image=neo4j:5.26-community
+mem_limit=4294967296
+nano_cpus=4000000000
+--- docker stats (post-bench) ---
+2.566GiB / 4GiB | 64.16% | 0.77% | 117MB / 466MB
+
+################ apache age ################
+==> starting postgres + age
+ Volume graphbench_age_data Creating 
+ Volume graphbench_age_data Creating 
+ Volume graphbench_age_data Created 
+ Volume graphbench_age_data Created 
+ Container graphbench-age-1 Creating 
+ Container graphbench-age-1 Created 
+ Container graphbench-age-1 Starting 
+ Container graphbench-age-1 Started 
+==> loading dataset (PostgreSQL COPY + index creation)
+loaded 100000 Person nodes
+loaded 10000 Movie nodes
+loaded 500000 FOLLOWS edges
+loaded 50000 ACTED_IN edges
+{
+  "acted_in": 50000,
+  "backend": "age",
+  "copy_acted_ms": 223.617,
+  "copy_follows_ms": 2305.997,
+  "copy_movies_ms": 51.397,
+  "copy_persons_ms": 474.022,
+  "follows": 500000,
+  "indexes_ms": 681.877,
+  "labels_created": {
+    "ACTED_IN": 7,
+    "Event": 5,
+    "FOLLOWS": 6,
+    "Movie": 4,
+    "Person": 3,
+    "_ag_label_edge": 2,
+    "_ag_label_vertex": 1
+  },
+  "movies": 10000,
+  "persons": 100000,
+  "sequences_ms": 33.393,
+  "total_ms": 3804.048
+}
+backend=age
+phase=idle
+timestamp=2026-12-23T21:11:59Z
+container=graphbench-age-1
+image=apache/age:release_PG17_1.7.0
+mem_limit=4294967296
+nano_cpus=4000000000
+--- docker stats (idle) ---
+163.9MiB / 4GiB | 4.00% | 0.05% | 79MB / 364MB
+--- disk usage ---
+324004559	/var/lib/postgresql/data
+==> running benchmark
+[age] reads
+  point_name       rows=1   lat p50=0.126   ms p99=0.224   ms  thr   38763.9/s p99=0.810   ms
+  point_id         rows=1   lat p50=0.125   ms p99=0.234   ms  thr   38799.1/s p99=0.832   ms
+  where_name       rows=1   lat p50=0.084   ms p99=0.169   ms  thr   44926.9/s p99=0.725   ms
+  one_hop          rows=5   lat p50=0.269   ms p99=0.406   ms  thr   16754.6/s p99=11.796  ms
+  two_hop          rows=25  lat p50=138.820 ms p99=149.567 ms  thr       0.6/s p99=1004.658ms
+  three_hop        rows=50  lat p50=251.659 ms p99=256.329 ms  thr       5.5/s p99=1316.579ms
+  var_len_1_2      rows=30  lat p50=164.455 ms p99=192.560 ms  thr      12.9/s p99=1579.139ms
+  neighborhood     rows=6   lat p50=9.888   ms p99=19.149  ms  thr     282.3/s p99=100.675 ms
+  acted_in         rows=1   lat p50=0.189   ms p99=0.314   ms  thr   20011.3/s p99=1.996   ms
+  optional_match   rows=1   lat p50=0.185   ms p99=0.344   ms  thr   20151.8/s p99=1.776   ms
+  label_scan       rows=20  lat p50=0.111   ms p99=0.211   ms  thr   41797.6/s p99=0.770   ms
+  filter_scan      rows=20  lat p50=0.128   ms p99=0.277   ms  thr   36601.2/s p99=0.908   ms
+  order_limit      rows=10  lat p50=62.039  ms p99=95.456  ms  thr      21.8/s p99=1321.153ms
+[age] writes
+  create_node      rows=1   lat p50=0.669   ms p99=1.286   ms  thr   10361.5/s p99=3.115   ms
+  set_prop         partial    lat p50=3.239   ms p99=5.136   ms  thr    1572.6/s errors=2  ERROR: Entity failed to be updated: 3
+  merge_upsert     error      validation: ERROR: syntax error at or near "ON"
+  create_edge      rows=1   lat p50=6.642   ms p99=8.584   ms  thr     690.3/s p99=72.197  ms
+[age] mixed 80/20: reads 455/s p99=87.025ms  writes 119/s p99=78.115ms  errors=0 
+[age] features
+  count_nodes      ok         rows=1      18.10ms 
+  group_by         ok         rows=10     70.10ms 
+  distinct         ok         rows=50     68.42ms 
+  with_agg         ok         rows=10    586.88ms 
+  unwind           ok         rows=3       0.66ms 
+  collect          ok         rows=1       2.76ms 
+  shortest_path    error      rows=0       0.31ms ERROR: syntax error at or near "shortestPath"
+  contains         ok         rows=5       0.46ms 
+  range_where      ok         rows=20      0.41ms 
+  create_path      ok         rows=1       2.98ms 
+  merge_create     error      rows=0       0.28ms ERROR: syntax error at or near "ON"
+  update_prop      ok         rows=1       4.05ms 
+  delete_node      ok         rows=0      41.78ms 
+[age] stress overlapping_set: ops=812 errors=609 (809/s) ERROR: Entity failed to be updated: 3
+wrote results/2026-12-23-params/round-3/age.json
+backend=age
+phase=post-bench
+timestamp=2026-12-23T21:14:07Z
+container=graphbench-age-1
+image=apache/age:release_PG17_1.7.0
+mem_limit=4294967296
+nano_cpus=4000000000
+--- docker stats (post-bench) ---
+190.6MiB / 4GiB | 4.65% | 0.02% | 89.2MB / 752MB

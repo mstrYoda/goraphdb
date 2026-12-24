@@ -148,7 +148,7 @@ export default function Features() {
             className="md:col-span-2"
             icon={Braces}
             title="Cypher, natively"
-            body="MATCH, OPTIONAL MATCH, variable-length paths, UNION [ALL], CASE, count(DISTINCT …), chained WITH, relationship MERGE, SET / DELETE and parameters — with an index-aware planner, cached plans and EXPLAIN / PROFILE."
+            body="MATCH, OPTIONAL MATCH, variable-length paths, UNION [ALL], CASE, count(DISTINCT …), chained WITH, relationship MERGE, SET / REMOVE / DETACH DELETE and parameters — with an index-aware planner, cached plans and EXPLAIN / PROFILE."
           >
             <div className="rounded-xl border border-white/[0.07] bg-ink-950/70 font-mono text-[12.5px] leading-[1.75] overflow-hidden">
               <div className="px-4 py-3 border-b border-white/[0.05] text-ink-200 overflow-x-auto whitespace-pre">{highlight(cypher, 'cypher')}</div>

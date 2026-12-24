@@ -120,7 +120,7 @@ export default function Docs() {
               </h1>
               <p className="mt-4 max-w-2xl text-[17px] leading-relaxed text-ink-400">
                 Everything from <code className="font-mono text-[0.9em] text-brand-200">go get</code> to a
-                production Raft cluster: the Go API, Cypher, transactions, indexes, replication, the HTTP API
+                production Raft cluster: the Go API, Cypher, vector search, transactions, indexes, replication, the HTTP API
                 and the management console.
               </p>
               <div className="mt-6 flex flex-wrap gap-2">
