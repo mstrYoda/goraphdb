@@ -162,6 +162,9 @@ type Options struct {
 	// allowed per shard. Additional writers block until a slot is available
 	// or their context expires. Default: 64.
 	WriteQueueSize int
+	// LockTimeout is how long Open waits for another process that has the
+	// database open, before it fails with ErrDatabaseInUse. 0 waits forever.
+	LockTimeout time.Duration
 	// WriteTimeout is the maximum time a write operation will wait for a
 	// slot in the write queue before returning ErrWriteQueueFull.
 	// Default: 5s. Set to 0 for unlimited waiting (block until slot available).

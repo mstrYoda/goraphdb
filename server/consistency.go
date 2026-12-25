@@ -91,7 +91,7 @@ func (s *Server) raftConsistency() readConsistencyProvider {
 func consistentRead(r *http.Request) bool {
 	p := r.URL.Path
 	switch {
-	case strings.HasPrefix(p, "/api/cypher"):
+	case strings.HasPrefix(p, "/api/cypher"), p == "/mcp":
 		return r.Method == http.MethodPost
 	case r.Method != http.MethodGet:
 		return false
@@ -166,6 +166,11 @@ func (s *Server) withRequestOptions(w http.ResponseWriter, r *http.Request) (htt
 	if err != nil {
 		writeError(w, 400, err.Error())
 		return w, r, false
+	}
+	if mode == "" && r.URL.Path == "/mcp" {
+		// An agent expects to recall what it just remembered, and its client
+		// cannot track write indexes.
+		mode = ReadLeader
 	}
 	if mode == "" {
 		mode = s.readConsistency

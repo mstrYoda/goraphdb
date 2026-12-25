@@ -244,6 +244,21 @@ if MODE == "raft":
     with urllib.request.urlopen(r, timeout=10) as resp:
         check(resp.status == 200, "read-your-writes read on node4")
 
+    # An agent may talk to any node and sees at once what it stored through another.
+    print("[8b] MCP through every node")
+
+    def tool(n, name, **args):
+        st, b = req(NODES[n], "POST", "/mcp", {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                                               "params": {"name": name, "arguments": args}})
+        text = b.get("result", {}).get("content", [{}])[0].get("text", str(b))
+        return st == 200 and not b["result"]["isError"], text
+
+    for n in NODES:
+        ok, text = tool(n, "remember", text=f"fact stored through {n}", about=["Cluster"])
+        check(ok, f"remember through {n}: {text}")
+        seen = [m for m in NODES if f"through {n}" not in tool(m, "recall", query=n, about="cluster")[1]]
+        check(not seen, f"every node recalls it (missing on {seen})")
+
     # --- 9. a wiped follower recovers ---------------------------------------
     L = leader(list(NODES))
     victim = next(n for n in ["node1", "node2", "node3"] if n != L)

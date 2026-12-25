@@ -158,7 +158,7 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, rt *route) {
 		h.Set("Access-Control-Allow-Origin", origin)
 		h.Add("Vary", "Origin")
 		h.Set("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS")
-		h.Set("Access-Control-Allow-Headers", "Content-Type, Authorization, "+HeaderWriteDurability+", "+HeaderReadConsistency+", "+HeaderMinIndex+", "+HeaderIncludeGraph)
+		h.Set("Access-Control-Allow-Headers", "Content-Type, Authorization, "+HeaderWriteDurability+", "+HeaderReadConsistency+", "+HeaderMinIndex+", "+HeaderIncludeGraph+", MCP-Protocol-Version, Mcp-Method, Mcp-Name")
 		h.Set("Access-Control-Expose-Headers", HeaderIndex)
 	}
 	if r.Method == http.MethodOptions {
@@ -241,6 +241,11 @@ func (s *Server) routes() {
 	s.handle(RoleRead, "POST /api/cypher/prepare", s.handleCypherPrepare)
 	s.handle(RoleRead, "POST /api/cypher/execute", s.handleCypherExecute)
 	s.handle(RoleRead, "GET /api/cache/stats", s.handleCacheStats)
+
+	// Model Context Protocol: tools check the role themselves
+	s.handle(RoleRead, "POST /mcp", s.handleMCP)
+	s.handle(RoleRead, "GET /mcp", s.handleMCPOther)
+	s.handle(RoleRead, "DELETE /mcp", s.handleMCPOther)
 
 	// Nodes
 	s.handle(RoleRead, "GET /api/nodes", s.handleListNodes)

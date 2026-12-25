@@ -1,6 +1,7 @@
 package graphdb
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -8,6 +9,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	bolt "github.com/mstrYoda/goraphdb/internal/bbolt"
 )
@@ -350,4 +352,23 @@ func (nc *nodeCache) used() (n int64) {
 		nc.shards[i].mu.Unlock()
 	}
 	return n
+}
+
+func TestOpenInUse(t *testing.T) {
+	dir := t.TempDir()
+	db, err := Open(dir, Options{ShardCount: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Open(dir, Options{ShardCount: 1, LockTimeout: 200 * time.Millisecond}); !errors.Is(err, ErrDatabaseInUse) {
+		t.Errorf("second Open: %v", err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	db, err = Open(dir, Options{ShardCount: 1, LockTimeout: 200 * time.Millisecond})
+	if err != nil {
+		t.Fatal(err)
+	}
+	db.Close()
 }

@@ -358,21 +358,28 @@ const schemaTTL = 5 * time.Second
 // handleSchema returns labels, relationship types, properties, vectors,
 // indexes and constraints. ?fresh=1 ignores the cached answer.
 func (s *Server) handleSchema(w http.ResponseWriter, r *http.Request) {
+	sc, err := s.cachedSchema(r.Context(), r.URL.Query().Get("fresh") != "")
+	if err != nil {
+		writeError(w, 500, err.Error())
+		return
+	}
+	writeJSON(w, 200, sc)
+}
+
+func (s *Server) cachedSchema(ctx context.Context, fresh bool) (*graphdb.Schema, error) {
 	asked := time.Now()
 	c := &s.schema
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	fresh := r.URL.Query().Get("fresh") != "" && c.at.Before(asked)
-	if c.schema == nil || fresh || time.Since(c.at) > schemaTTL {
+	if c.schema == nil || (fresh && c.at.Before(asked)) || time.Since(c.at) > schemaTTL {
 		at := time.Now()
-		sc, err := s.db.Schema(r.Context())
+		sc, err := s.db.Schema(ctx)
 		if err != nil {
-			writeError(w, 500, err.Error())
-			return
+			return nil, err
 		}
 		c.schema, c.at = sc, at
 	}
-	writeJSON(w, 200, c.schema)
+	return c.schema, nil
 }
 
 // handleCompact gives unused space in this node's files back. Writes wait

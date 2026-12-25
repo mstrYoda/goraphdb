@@ -374,6 +374,7 @@ func TestSearchCypher(t *testing.T) {
 		{`MATCH (m:M) RETURN m.k AS k ORDER BY search.hybrid(m.text, "green", m.e, [0, 1]) DESC, k LIMIT 3`, "2 3 1", nil},
 		{`MATCH (m:M) WITH m.text AS t, m.k AS k RETURN k, search.text(t, "green") AS s ORDER BY s DESC LIMIT 1`, "2", nil},
 		{`MATCH (m:M) RETURN m.k AS k, search.text(m.text, "red") AS s ORDER BY s DESC SKIP 1 LIMIT 1`, "2", nil},
+		{`MATCH (m:M) WHERE m.k > 1 RETURN m.k AS k, search.text(["note", m.none, m.text], "blue") AS s ORDER BY s DESC LIMIT 1`, "6", nil},
 		{`MATCH (m:M {k: 1}) RETURN m.k AS k, search.text(m.text, "red") AS s UNION ALL MATCH (m:M {k: 2}) RETURN m.k AS k, search.text(m.text, "green") AS s ORDER BY k`, "1 2", nil},
 		{`MATCH (m:M) WHERE m.k = 99 RETURN m.k AS k, search.text(m.text, "red") AS s`, "", nil},
 		{`MATCH (m:M) RETURN m.k AS k, search.text(m.text, "red") AS s LIMIT 0`, "", nil},

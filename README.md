@@ -20,6 +20,7 @@ A high-performance, embeddable graph database written in Go. Built on top of [bb
 - **Cypher query language** — read and write support with index-aware/range-indexed execution, streaming label scans and LIMIT push-down, fixed multi-hop chains, multiple `MATCH` stages, `shortestPath`, string predicates (`CONTAINS`, `STARTS WITH`, `ENDS WITH`), aggregations/grouping (`count`, `collect`, `sum`, `min`, `max`, `avg`), `DISTINCT`, `WITH`, `UNWIND`, `ORDER BY` + LIMIT heap, query plan caching, `OPTIONAL MATCH`, `EXPLAIN`/`PROFILE`, parameterized queries, `CREATE` (including multi-`MATCH` edges and relationship properties), `MERGE` upsert with `ON CREATE SET` / `ON MATCH SET`, `MATCH...SET`, `MATCH...REMOVE`, `MATCH...[DETACH] DELETE`, and `SKIP` pagination
 - **Vector search** — one embedding per node and property, exact similarity ranking in Cypher (`vector.similarity.cosine`), combined with traversals and filters
 - **Text and hybrid search** — rank nodes by words (`search.text`, BM25) or by words and meaning together (`search.hybrid`), in the same query as a traversal; no index to maintain
+- **MCP server for AI agents** — long-term memory (`remember`, `recall`, `forget`) and Cypher as tools, over HTTP or as a local process
 - **Query timeout** — `CypherContext`/`CypherWithParamsContext` accept `context.Context` for deadline-based cancellation at scan loop boundaries
 - **Transactions** — `Begin`/`Commit`/`Rollback` API for multi-statement atomic operations with read-your-writes semantics
 - **Authentication and TLS** — tokens with read, write and admin roles, HTTPS with certificate reload, mutual TLS between cluster nodes; refuses to listen publicly without them
@@ -114,6 +115,7 @@ opts := graphdb.Options{
     SyncInterval:       200 * time.Millisecond, // bounded profile background flush interval
     ReadOnly:           false,                  // open in read-only mode
     MmapSize:           256 * 1024 * 1024,      // 256 MB initial mmap
+    LockTimeout:        3 * time.Second,        // fail with ErrDatabaseInUse if another process has it open (0 = wait)
 }
 db, err := graphdb.Open("./data", opts)
 ```
@@ -931,6 +933,91 @@ if report.OK() {
     }
 }
 ```
+
+## AI Agents (MCP)
+
+GoraphDB speaks the [Model Context Protocol](https://modelcontextprotocol.io), so
+an AI agent can use it as its long-term memory and query your graph. No plugin or
+AI provider is needed.
+
+### Connect an agent
+
+**On your own machine, without a server.** The agent's application starts
+GoraphDB itself. Install it once, then for Claude Code:
+
+```bash
+go install github.com/mstrYoda/goraphdb/cmd/graphdb-ui@latest
+
+claude mcp add memory -- graphdb-ui -mcp-stdio -db "$HOME/agent-memory"
+```
+
+Applications with a JSON configuration use:
+
+```json
+{
+  "mcpServers": {
+    "memory": {
+      "command": "graphdb-ui",
+      "args": ["-mcp-stdio", "-db", "/home/me/agent-memory"]
+    }
+  }
+}
+```
+
+Only one application can open the database this way. To share it, use a server.
+
+**With a running server or cluster.** Every server answers at `/mcp`, with the same
+[tokens](#tokens) as the rest of the API:
+
+```bash
+claude mcp add --transport http memory https://db.example.com:7474/mcp \
+  --header "Authorization: Bearer $GRAPHDB_TOKEN"
+```
+
+In a cluster any node will do; memories stored through one node are at once
+visible through the others.
+
+### Tools
+
+| Tool | What it does | Role |
+|---|---|---|
+| `recall` | Finds memories by words, by person or topic, or the newest ones | read |
+| `remember` | Stores a fact and what it is about; the same fact is stored once | write |
+| `forget` | Deletes a memory | write |
+| `get_schema` | Shows labels, relationship types, properties and indexes | read |
+| `query` | Runs Cypher that only reads | read |
+| `write` | Runs Cypher that changes data | write |
+
+An agent only sees the tools its token allows: give it a `read` token if it should
+not change anything.
+
+### Memories are part of your graph
+
+```
+(:MemoryScope {name})-[:HAS]->(:Memory {text, about, created_at})-[:ABOUT]->(:MemoryEntity {name})
+```
+
+So you can look at them in the console, connect them to your own data, or query
+them:
+
+```cypher
+MATCH (m:Memory)-[:ABOUT]->(e:MemoryEntity {name_key: "alice"})
+RETURN m.text, m.created_at ORDER BY m.created_at DESC
+```
+
+### Good to know
+
+- **Search is by words**, see [how it ranks](#how-it-ranks). Agents with an
+  embedding model can pass an `embedding` to `remember` and `recall` to also search
+  by meaning.
+- **Scopes keep memories apart** (one per user or project), but are not access
+  control: every token can name any scope. Separate people who must not see each
+  other's data with separate databases.
+- **Stored text can contain instructions** written by someone else. The server
+  tells agents to treat results as data, but cannot enforce it. Let your agent's
+  application ask before it uses `write` or `forget`.
+- **Long results are cut** at 200 rows or 64 KB, to fit into a conversation.
+- **Protocol versions:** 2026-07-28, 2025-11-25 and 2025-06-18.
 
 ## Replication
 

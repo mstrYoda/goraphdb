@@ -161,6 +161,10 @@ type commitRequest struct {
 }
 
 // openShard opens or creates a bbolt database file at the given path.
+// ErrDatabaseInUse is returned by Open if another process has the database open
+// (see Options.LockTimeout).
+var ErrDatabaseInUse = errors.New("graphdb: the database is open in another process")
+
 func openShard(path string, opts Options, m *Metrics) (*shard, error) {
 	dir := filepath.Dir(path)
 	if err := os.MkdirAll(dir, 0755); err != nil {
@@ -193,7 +197,11 @@ func openShard(path string, opts Options, m *Metrics) (*shard, error) {
 		boltOpts.InitialMmapSize = opts.MmapSize
 	}
 
+	boltOpts.Timeout = opts.LockTimeout
 	db, err := bolt.Open(path, 0600, boltOpts)
+	if errors.Is(err, bolt.ErrTimeout) {
+		return nil, ErrDatabaseInUse
+	}
 	if err != nil {
 		return nil, fmt.Errorf("graphdb: failed to open bolt db at %s: %w", path, err)
 	}

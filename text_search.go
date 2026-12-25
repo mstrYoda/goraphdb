@@ -7,6 +7,7 @@ import (
 	"math"
 	"runtime"
 	"slices"
+	"strings"
 	"sync"
 	"unicode"
 	"unicode/utf8"
@@ -230,25 +231,19 @@ func addRanks(sum, scores []float64) {
 	}
 }
 
-// textOf returns the text of a property value: a string or a list of strings.
+// textOf returns the text of a value: a string or a list of texts.
 func textOf(v any) string {
 	switch v := v.(type) {
 	case string:
 		return v
 	case []string:
-		var out []byte
-		for _, s := range v {
-			out = append(append(out, s...), '\n')
-		}
-		return string(out)
+		return strings.Join(v, "\n")
 	case []any:
-		var out []byte
-		for _, x := range v {
-			if s, ok := x.(string); ok {
-				out = append(append(out, s...), '\n')
-			}
+		texts := make([]string, len(v))
+		for i, x := range v {
+			texts[i] = textOf(x)
 		}
-		return string(out)
+		return strings.Join(texts, "\n")
 	}
 	return ""
 }

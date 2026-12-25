@@ -96,6 +96,8 @@ func main() {
 	verifyBackup := flag.String("verify-backup", "", `Check that this backup is complete and undamaged ("-" = standard input), and exit`)
 	slowQueryMs := flag.Float64("slow-query-ms", 100, "Log queries that take longer than this many milliseconds (0 = off). Can be changed at runtime with PUT /api/settings")
 
+	mcpStdio := flag.Bool("mcp-stdio", false, `Serve the database at -db to one AI agent over standard input and output (Model Context Protocol) instead of HTTP. The agent's application starts this command. A running server offers the same at /mcp`)
+
 	var sec securityFlags
 	sec.register()
 
@@ -179,6 +181,14 @@ func main() {
 	if !clusterMode {
 		listens = nil
 	}
+	if *mcpStdio {
+		if clusterMode {
+			log.Fatal("-mcp-stdio opens the database alone; agents reach a cluster at http(s)://NODE/mcp")
+		}
+		runMCP(*dbPath, opts)
+		return
+	}
+
 	security, err := sec.load(*addr, listens)
 	if err != nil {
 		log.Fatal(err)
