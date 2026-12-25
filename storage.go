@@ -53,6 +53,7 @@ var (
 	metaNextEdgeID = []byte("next_edge_id")
 	metaNodeCount  = []byte("node_count")
 	metaEdgeCount  = []byte("edge_count")
+	metaCleanClose = []byte("clean_close") // see cleanCloseMark
 	metaAppliedLSN = []byte("applied_lsn") // last applied WAL LSN (follower replication watermark)
 )
 
@@ -217,7 +218,9 @@ func openShard(path string, opts Options, m *Metrics) (*shard, error) {
 	}
 	s.handle.Store(db)
 
-	// Initialize buckets and load counters.
+	// Initialize buckets and load counters. The mark of a clean close is only
+	// valid until the first write, so it is read before that.
+	clean := s.closedCleanly()
 	if !opts.ReadOnly {
 		if err := s.initBuckets(); err != nil {
 			db.Close()
@@ -225,7 +228,12 @@ func openShard(path string, opts Options, m *Metrics) (*shard, error) {
 		}
 	}
 
-	if err := s.loadCounters(); err != nil {
+	if clean {
+		err = s.loadStoredCounters()
+	} else {
+		err = s.loadCounters()
+	}
+	if err != nil {
 		db.Close()
 		return nil, err
 	}
@@ -320,6 +328,69 @@ func (s *shard) initBuckets() error {
 				}
 			}
 		}
+		return meta.Delete(metaCleanClose)
+	})
+}
+
+// cleanCloseMark describes the contents of a closed file: its last
+// transaction ID, the stored counts and the last IDs. Any later write makes it
+// invalid, also one of an older version that does not know it. The other
+// values cover files whose transaction IDs started again (compaction).
+func cleanCloseMark(tx *bolt.Tx, txid int) []byte {
+	meta := tx.Bucket(bucketMeta)
+	b := encodeUint64(uint64(txid))
+	for _, key := range [][]byte{metaNextNodeID, metaNextEdgeID, metaNodeCount, metaEdgeCount} {
+		v := meta.Get(key)
+		if len(v) != 8 {
+			return nil
+		}
+		b = append(b, v...)
+	}
+	for _, name := range [][]byte{bucketNodes, bucketEdges} {
+		last := make([]byte, 8)
+		if k, _ := tx.Bucket(name).Cursor().Last(); k != nil {
+			copy(last, k)
+		}
+		b = append(b, last...)
+	}
+	return b
+}
+
+// markCleanClose records that the stored counters are exact. The caller has
+// just stored them in the same transaction, which must be the last one.
+func markCleanClose(tx *bolt.Tx) error {
+	return tx.Bucket(bucketMeta).Put(metaCleanClose, cleanCloseMark(tx, tx.ID()+tx.DB().PageLogTxids()))
+}
+
+// closedCleanly reports whether nothing was written since the shard was closed
+// with exact counters.
+func (s *shard) closedCleanly() (clean bool) {
+	_ = s.view(func(tx *bolt.Tx) error {
+		if tx.Bucket(bucketMeta) == nil || tx.Bucket(bucketNodes) == nil || tx.Bucket(bucketEdges) == nil {
+			return nil
+		}
+		mark := tx.Bucket(bucketMeta).Get(metaCleanClose)
+		clean = len(mark) > 0 && bytes.Equal(mark, cleanCloseMark(tx, tx.ID()-tx.DB().PageLogTxids()))
+		return nil
+	})
+	return clean
+}
+
+// loadStoredCounters loads the counters of a cleanly closed shard, without the
+// scan of all nodes and edges that loadCounters needs.
+func (s *shard) loadStoredCounters() error {
+	return s.view(func(tx *bolt.Tx) error {
+		meta := tx.Bucket(bucketMeta)
+		s.nextNodeID.Store(decodeUint64(meta.Get(metaNextNodeID)))
+		s.nextEdgeID.Store(decodeUint64(meta.Get(metaNextEdgeID)))
+		s.nodeCount.Store(decodeUint64(meta.Get(metaNodeCount)))
+		s.edgeCount.Store(decodeUint64(meta.Get(metaEdgeCount)))
+		if k, _ := tx.Bucket(bucketNodes).Cursor().Last(); k != nil {
+			s.observeNodeID(decodeNodeID(k))
+		}
+		if k, _ := tx.Bucket(bucketEdges).Cursor().Last(); k != nil {
+			s.observeEdgeID(EdgeID(decodeUint64(k)))
+		}
 		return nil
 	})
 }
@@ -355,9 +426,7 @@ func (s *shard) loadCounters() error {
 		// calling db.Close() (so persistCounters was never invoked).
 		if nb := tx.Bucket(bucketNodes); nb != nil {
 			actualCount := uint64(nb.Stats().KeyN)
-			if actualCount > nCount {
-				nCount = actualCount
-			}
+			nCount = actualCount
 			// Find highest node ID (last key, since keys are big-endian uint64).
 			if k, _ := nb.Cursor().Last(); k != nil {
 				maxID := decodeUint64(k)
@@ -368,9 +437,7 @@ func (s *shard) loadCounters() error {
 		}
 		if eb := tx.Bucket(bucketEdges); eb != nil {
 			actualCount := uint64(eb.Stats().KeyN)
-			if actualCount > eCount {
-				eCount = actualCount
-			}
+			eCount = actualCount
 			if k, _ := eb.Cursor().Last(); k != nil {
 				maxID := decodeUint64(k)
 				if maxID >= nextEdge {
@@ -757,8 +824,9 @@ func (s *shard) stopCommitLoop() {
 	<-s.commitDone
 }
 
-// close closes the bbolt database.
-func (s *shard) close() error {
+// close closes the bbolt database. exactCounts: no write is still running that
+// has to update the counters, so the next open can trust them.
+func (s *shard) close(exactCounts bool) error {
 	// Stop group commit first so all accepted writes finish before the file
 	// is synced/closed.
 	s.stopCommitLoop()
@@ -773,7 +841,16 @@ func (s *shard) close() error {
 	// Persist final counter state.
 	if !s.bdb().IsReadOnly() {
 		_ = s.bdb().Update(func(tx *bolt.Tx) error {
-			return s.persistCounters(tx)
+			if err := s.persistCounters(tx); err != nil {
+				return err
+			}
+			// Store the list of free pages, so that the next open does not
+			// have to find them by reading the whole file.
+			tx.DB().NoFreelistSync = false
+			if exactCounts {
+				return markCleanClose(tx)
+			}
+			return nil
 		})
 		// Sync the counter update to disk (background sync is already stopped).
 		_ = s.bdb().Sync()

@@ -8,6 +8,9 @@ import (
 	"github.com/vmihailenco/msgpack/v5"
 )
 
+// appendFill is the fill level of pages in buckets that a batch appends to.
+const appendFill = 0.95
+
 // nodeWriteScratch holds reusable buffers for one batch loader transaction.
 // arena grows monotonically and each node value is a disjoint subslice (bbolt
 // retains value slices until commit); keys may be reused because bbolt clones
@@ -147,6 +150,7 @@ func (db *DB) AddNodeBatchWithLabels(labels []string, propsList []Props) ([]Node
 		scratch := nodeWriteScratch{arena: make([]byte, 0, len(propsList)*96)}
 		err := target.writeUpdate(context.Background(), func(tx *bolt.Tx) error {
 			scratch.reset()
+			tx.Bucket(bucketNodes).FillPercent = appendFill
 			for i := range propsList {
 				if err := db.writeLabeledNodeInTxScratch(tx, ids[i], labels, labelData, propsList[i], &scratch, maintainIndexes); err != nil {
 					return err

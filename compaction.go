@@ -83,17 +83,8 @@ func (s *shard) compactAndSwap() (*bolt.DB, error) {
 		return old, fmt.Errorf("graphdb: compact: %w", err)
 	}
 
-	// Reload counters from the fresh database.
-	// The persisted meta counters are only refreshed on Close/Tx commit, so
-	// they may be older than the in-memory allocators. Never let an ID
-	// allocator move backwards, or previously issued IDs would be reused.
-	prevNextNode := s.nextNodeID.Load()
-	prevNextEdge := s.nextEdgeID.Load()
-	if loadErr := s.loadCounters(); loadErr != nil {
-		return old, fmt.Errorf("graphdb: compact: failed to reload counters: %w", loadErr)
-	}
-	raiseToAtLeast(&s.nextNodeID, prevNextNode)
-	raiseToAtLeast(&s.nextEdgeID, prevNextEdge)
+	// The counters stay as they are: the data is the same, and a write that
+	// has just committed may not have updated them yet.
 	return old, nil
 }
 
@@ -107,6 +98,7 @@ func (s *shard) writeCompacted(path string) error {
 	opts.PageLog = false
 	opts.NoSync = true // synced once, below
 	opts.InitialMmapSize = 0
+	opts.NoFreelistSync = false // opening it needs no scan then
 	dst, err := bolt.Open(path, 0600, &opts)
 	if err != nil {
 		return err

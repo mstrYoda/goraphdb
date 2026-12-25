@@ -13,7 +13,7 @@
 //	neo4j/follows.csv  :START_ID,:END_ID,since:long,:TYPE
 //	neo4j/acted.csv    :START_ID,:END_ID,:TYPE
 //
-// The graph is fixed:
+// The graph is fixed (times -scale):
 //   - 100,000 Person nodes (each has exactly 5 outgoing FOLLOWS edges)
 //   - 10,000 Movie nodes
 //   - 500,000 FOLLOWS edges (Person -> Person)
@@ -29,7 +29,7 @@ import (
 	"path/filepath"
 )
 
-const (
+var (
 	numPersons = 100_000
 	numMovies  = 10_000
 	numFollows = 500_000
@@ -38,7 +38,16 @@ const (
 
 func main() {
 	out := flag.String("out", "dataset/out", "output directory")
+	scale := flag.Int("scale", 1, "multiply all sizes, e.g. 10 for 1M persons and 5M follows")
 	flag.Parse()
+	if *scale < 1 {
+		fmt.Fprintln(os.Stderr, "-scale must be at least 1")
+		os.Exit(2)
+	}
+	numPersons *= *scale
+	numMovies *= *scale
+	numFollows *= *scale
+	numActed *= *scale
 
 	for _, dir := range []string{*out, filepath.Join(*out, "neo4j")} {
 		if err := os.MkdirAll(dir, 0o755); err != nil {

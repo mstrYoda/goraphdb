@@ -8,6 +8,13 @@ import (
 // DefaultBatchSize is used by streaming import helpers when batchSize <= 0.
 const DefaultBatchSize = 5000
 
+// DefaultEdgeBatchSize is used by StreamEdges when batchSize <= 0 and the
+// database is not replicated. Edges point to nodes all over the graph, so each
+// batch rewrites many of the pages with incoming edges, whatever its size: 5M
+// edges take 90 s in batches of 5,000 and 16 s in batches of 100,000. A
+// replicated batch is one message to the other nodes and stays small.
+const DefaultEdgeBatchSize = 100_000
+
 // StreamNodes imports nodes sharing the same labels from a streaming source.
 // next is called repeatedly until it returns ok=false; returning an error
 // aborts the import. Nodes are committed in batches of batchSize (default
@@ -85,7 +92,8 @@ func (db *DB) StreamNodes(
 }
 
 // StreamEdges imports edges from a streaming source in atomic batches of
-// batchSize (default DefaultBatchSize) via AddEdgeBatch. onBatch receives the
+// batchSize (0 = DefaultEdgeBatchSize, or DefaultBatchSize if the database is
+// replicated) via AddEdgeBatch. onBatch receives the
 // committed edge IDs for each batch when non-nil. It returns the total number
 // of imported edges.
 func (db *DB) StreamEdges(
@@ -104,7 +112,10 @@ func (db *DB) StreamEdges(
 		ctx = context.Background()
 	}
 	if batchSize <= 0 {
-		batchSize = DefaultBatchSize
+		batchSize = DefaultEdgeBatchSize
+		if db.wal != nil || db.RaftMode() {
+			batchSize = DefaultBatchSize
+		}
 	}
 
 	pending := make([]Edge, 0, batchSize)

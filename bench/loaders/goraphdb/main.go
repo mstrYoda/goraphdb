@@ -14,6 +14,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime/pprof"
 	"strconv"
 	"strings"
 	"time"
@@ -24,8 +25,19 @@ import (
 func main() {
 	dataDir := flag.String("data", "/data", "goraphdb data directory")
 	dataset := flag.String("dataset", "/dataset", "dataset directory")
-	batchSize := flag.Int("batch", 5000, "batch size for nodes/edges")
+	batchSize := flag.Int("batch", 100_000, "batch size for nodes/edges; larger ones rewrite fewer pages but need more memory")
+	cpuProfile := flag.String("cpuprofile", "", "write a CPU profile of the load to this file")
 	flag.Parse()
+	if *cpuProfile != "" {
+		f, err := os.Create(*cpuProfile)
+		if err != nil {
+			fatal(err)
+		}
+		if err := pprof.StartCPUProfile(f); err != nil {
+			fatal(err)
+		}
+		defer pprof.StopCPUProfile()
+	}
 
 	if err := os.MkdirAll(*dataDir, 0o755); err != nil {
 		fatal(err)
@@ -51,7 +63,7 @@ func main() {
 			age, _ := strconv.ParseInt(f[2], 10, 64)
 			return graphdb.Props{"id": id, "name": f[1], "age": age, "city": f[3]}
 		})
-	fmt.Printf("loaded %d Person nodes\n", len(personIDs))
+	fmt.Printf("loaded %d Person nodes, %.1f s\n", len(personIDs), time.Since(t0).Seconds())
 
 	movieIDs := loadNodes(db, filepath.Join(*dataset, "movies.tsv"), "Movie", *batchSize,
 		func(f []string) graphdb.Props {
@@ -62,7 +74,7 @@ func main() {
 	fmt.Printf("loaded %d Movie nodes\n", len(movieIDs))
 
 	follows := loadEdges(db, filepath.Join(*dataset, "follows.tsv"), "FOLLOWS", *batchSize, personIDs, movieIDs, true)
-	fmt.Printf("loaded %d FOLLOWS edges\n", follows)
+	fmt.Printf("loaded %d FOLLOWS edges, %.1f s\n", follows, time.Since(t0).Seconds())
 
 	acted := loadEdges(db, filepath.Join(*dataset, "acted.tsv"), "ACTED_IN", *batchSize, personIDs, movieIDs, false)
 	fmt.Printf("loaded %d ACTED_IN edges\n", acted)

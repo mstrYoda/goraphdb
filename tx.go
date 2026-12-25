@@ -59,7 +59,7 @@ type Tx struct {
 	// other writes until it commits or rolls back, and calling the DB's
 	// non-transactional write API from inside an open Tx deadlocks.
 	holdsOrder bool
-	// holdsGate: DB.shardGate is read-held (several shards, no WAL).
+	// holdsGate: DB.shardGate is read-held (no WAL).
 	holdsGate bool
 	// swapLocked: shards whose compaction swap lock is read-held.
 	swapLocked []int
@@ -161,7 +161,7 @@ func (t *Tx) shardTx(shardIdx int) (*bolt.Tx, error) {
 		t.db.writeOrder.Lock()
 		t.holdsOrder = true
 	}
-	if t.db.wal == nil && len(t.db.shards) > 1 && !t.holdsGate {
+	if t.db.wal == nil && !t.holdsGate {
 		t.db.shardGate.RLock()
 		t.holdsGate = true
 	}

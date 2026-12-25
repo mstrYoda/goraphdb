@@ -53,7 +53,7 @@ package graphdb
 //	│  Concurrency:                                                │
 //	│    Reads: lock-free (atomic bit reads)                       │
 //	│    Writes: single-writer (bbolt serializes anyway)           │
-//	│    Rebuild: blocks reads briefly during Open()               │
+//	│    Fill after Open(): in the background, "maybe" until done  │
 //	└──────────────────────────────────────────────────────────────┘
 //
 // The bloom filter is a classic optimization for graph databases where
@@ -62,9 +62,12 @@ package graphdb
 // ---------------------------------------------------------------------------
 
 import (
+	"bytes"
 	"encoding/binary"
 	"hash/fnv"
 	"sync"
+	"sync/atomic"
+	"time"
 
 	bolt "github.com/mstrYoda/goraphdb/internal/bbolt"
 )
@@ -79,6 +82,10 @@ type bloomFilter struct {
 	size uint64   // total number of bits
 	k    int      // number of hash functions
 	mu   sync.RWMutex
+
+	// filling is above 0 while edges may be missing, so that "not found" would
+	// mean nothing. A fill that fails leaves it there.
+	filling atomic.Int32
 }
 
 // newBloomFilter creates a bloom filter sized for the expected number of items
@@ -123,6 +130,9 @@ func (bf *bloomFilter) Add(from, to NodeID) {
 // Test checks if an edge (from → to) might exist.
 // Returns false if definitely not present, true if maybe present.
 func (bf *bloomFilter) Test(from, to NodeID) bool {
+	if bf.filling.Load() > 0 {
+		return true
+	}
 	h1, h2 := bloomHash(from, to)
 
 	bf.mu.RLock()
@@ -163,8 +173,15 @@ func bloomHash(from, to NodeID) (h1, h2 uint64) {
 // DB integration
 // ---------------------------------------------------------------------------
 
-// initBloomFilter creates and populates the bloom filter from the adjacency
-// index. Called during Open() after shards are loaded.
+// bloomBackgroundEdges is the number of edges from which the filter is filled
+// after Open returned.
+const bloomBackgroundEdges = 200_000
+
+// initBloomFilter creates the edge filter and fills it from the adjacency
+// index. Called at the end of Open().
+//
+// With many edges it is filled in the background. Until it is complete, Test
+// answers "maybe", so HasEdge looks into the database.
 func (db *DB) initBloomFilter() {
 	// Count total edges across all shards for sizing.
 	var totalEdges uint64
@@ -173,35 +190,71 @@ func (db *DB) initBloomFilter() {
 	}
 
 	// Size with 2x headroom for future inserts before next rebuild.
-	expected := totalEdges * 2
-	if expected < 1000 {
-		expected = 1000
-	}
-	db.edgeBloom = newBloomFilter(expected)
+	bf := newBloomFilter(max(totalEdges*2, 1000))
+	bf.filling.Add(1)
+	db.edgeBloom = bf
 
-	// Populate from adj_out bucket (one entry per edge).
+	fill := func() {
+		start := time.Now()
+		if !db.fillBloom() {
+			return // closed, or unreadable: "maybe" stays correct
+		}
+		bf.filling.Add(-1)
+		db.log.Info("bloom filter initialized",
+			"edges", totalEdges,
+			"bloom_bits", bf.size,
+			"bloom_memory_bytes", len(bf.bits)*8,
+			"took", time.Since(start).Round(time.Millisecond),
+		)
+	}
+	if totalEdges < bloomBackgroundEdges {
+		fill()
+		return
+	}
+	db.background.Add(1)
+	go func() {
+		defer db.background.Done()
+		fill()
+	}()
+}
+
+// fillBloom adds every stored edge to the filter and reports whether it got
+// through. It uses many short transactions: a long one would keep the pages
+// that writes replace meanwhile from being reused. Edges that are added while
+// it runs are added to the filter by their writers.
+func (db *DB) fillBloom() bool {
+	const step = 20_000
 	for _, s := range db.shards {
-		_ = s.view(func(tx *bolt.Tx) error {
-			b := tx.Bucket(bucketAdjOut)
-			if b == nil {
-				return nil
+		var next []byte // first key of the next step
+		for {
+			if db.isClosed() {
+				return false
 			}
-			return b.ForEach(func(k, v []byte) error {
-				// adj_out key: encodeAdjKey(from, edgeID) → 8+8=16 bytes
-				// adj_out value: encodeAdjValue(to, label) → 8+len(label)
-				if len(k) >= 16 && len(v) >= 8 {
-					from := NodeID(binary.BigEndian.Uint64(k[:8]))
-					to := NodeID(binary.BigEndian.Uint64(v[:8]))
-					db.edgeBloom.Add(from, to)
+			n := 0
+			err := s.view(func(tx *bolt.Tx) error {
+				c := tx.Bucket(bucketAdjOut).Cursor()
+				k, v := c.Seek(next)
+				next = nil
+				for ; k != nil; k, v = c.Next() {
+					if n == step {
+						next = bytes.Clone(k)
+						return nil
+					}
+					n++
+					// key: from(8) + edge ID(8), value: to(8) + label
+					if len(k) >= 16 && len(v) >= 8 {
+						db.edgeBloom.Add(NodeID(binary.BigEndian.Uint64(k[:8])), NodeID(binary.BigEndian.Uint64(v[:8])))
+					}
 				}
 				return nil
 			})
-		})
+			if err != nil {
+				return false
+			}
+			if next == nil {
+				break
+			}
+		}
 	}
-
-	db.log.Info("bloom filter initialized",
-		"edges", totalEdges,
-		"bloom_bits", db.edgeBloom.size,
-		"bloom_memory_bytes", len(db.edgeBloom.bits)*8,
-	)
+	return true
 }

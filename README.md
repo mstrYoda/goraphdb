@@ -16,7 +16,7 @@ A high-performance, embeddable graph database written in Go. Built on top of [bb
 - **Secondary indexes** — O(log N) property lookups with auto-maintenance on single writes
 - **Composite indexes** — multi-property indexes for fast compound lookups (`CreateCompositeIndex("city", "age")`)
 - **Unique constraints** — `CreateUniqueConstraint(label, property)` enforces value uniqueness across nodes with the same label; O(1) lookup via dedicated `idx_unique` bucket; replicated to every node
-- **Bloom filter for HasEdge()** — in-memory probabilistic filter (~1.5 % false positive rate, zero false negatives) avoids disk I/O when edges definitely don't exist; rebuilt from `adj_out` on startup; `graphdb_bloom_negatives_total` Prometheus counter tracks savings
+- **Bloom filter for HasEdge()** — in-memory probabilistic filter (~1.5 % false positive rate, zero false negatives) avoids disk I/O when edges definitely don't exist; filled from `adj_out` after startup, in the background for large graphs; `graphdb_bloom_negatives_total` Prometheus counter tracks savings
 - **Cypher query language** — read and write support with index-aware/range-indexed execution, streaming label scans and LIMIT push-down, fixed multi-hop chains, multiple `MATCH` stages, `shortestPath`, string predicates (`CONTAINS`, `STARTS WITH`, `ENDS WITH`), aggregations/grouping (`count`, `collect`, `sum`, `min`, `max`, `avg`), `DISTINCT`, `WITH`, `UNWIND`, `ORDER BY` + LIMIT heap, query plan caching, `OPTIONAL MATCH`, `EXPLAIN`/`PROFILE`, parameterized queries, `CREATE` (including multi-`MATCH` edges and relationship properties), `MERGE` upsert with `ON CREATE SET` / `ON MATCH SET`, `MATCH...SET`, `MATCH...REMOVE`, `MATCH...[DETACH] DELETE`, and `SKIP` pagination
 - **Vector search** — one embedding per node and property, exact similarity ranking in Cypher (`vector.similarity.cosine`), combined with traversals and filters
 - **Query timeout** — `CypherContext`/`CypherWithParamsContext` accept `context.Context` for deadline-based cancellation at scan loop boundaries
@@ -24,6 +24,7 @@ A high-performance, embeddable graph database written in Go. Built on top of [bb
 - **Authentication and TLS** — tokens with read, write and admin roles, HTTPS with certificate reload, mutual TLS between cluster nodes; refuses to listen publicly without them
 - **EXPLAIN / PROFILE** — query plan tree with operator types; `PROFILE` adds per-operator row counts and wall-clock timing
 - **OPTIONAL MATCH** — left-outer-join semantics for graph patterns (unmatched bindings become `nil`)
+- **Fast restarts** — after a clean stop, a start reads no data up front: a 2 GB file that is not in memory answers its first query in 0.1 s. After a crash it is scanned once, in large blocks (0.9 s on a laptop SSD)
 - **Byte-budgeted node cache** — sharded concurrent LRU cache with memory-based eviction (default 128 MB); predictable memory footprint regardless of node sizes
 - **Data integrity** — CRC32 (Castagnoli) checksums on all node/edge data, verified on every read, with a `VerifyIntegrity()` full scan
 - **Binary encoding** — MessagePack property serialization (3–5× faster, 30–50% smaller than JSON) with backward-compatible format detection
@@ -326,7 +327,9 @@ count, err := db.StreamNodes(ctx, []string{"Person"}, 5000,
         return nil
     },
 )
-edgeCount, err := db.StreamEdges(ctx, 5000,
+// 0 = batches of 100,000 edges (5,000 if the database is replicated). Small
+// batches of edges are slow: each one rewrites many of the same pages.
+edgeCount, err := db.StreamEdges(ctx, 0,
     func() (graphdb.Edge, bool, error) { return nextEdge() },
     nil,
 )
@@ -1621,7 +1624,7 @@ go test -bench=. -benchmem # benchmarks
 ### Phase 4 — Production Hardening
 - [ ] **Range Indexes** — B+tree range scans for numerical/date properties (`WHERE n.age > 25` without full scan)
 - [ ] **Graph Partitioning** — smarter shard placement (METIS/Fennel) to minimize cross-shard edges
-- [x] **Bloom Filters** — in-memory probabilistic filter for fast `HasEdge()` checks (~1.5% FPR, zero false negatives); rebuilt from `adj_out` on startup; ~1 byte per edge
+- [x] **Bloom Filters** — in-memory probabilistic filter for fast `HasEdge()` checks (~1.5% FPR, zero false negatives); filled from `adj_out` after startup; ~1 byte per edge
 - [x] **Unique Constraints** — `CreateUniqueConstraint(label, property)` with O(1) lookup via `idx_unique` bucket; enforced on all write paths and inside the Raft state machine; Cypher `MERGE` uses constraints for efficient upsert
 - [x] **Query Timeout & Cancellation** — context-based cancellation for long-running queries
 - [x] **Graceful Shutdown** — SIGTERM/SIGINT handler with ordered teardown: HTTP drain (10s) → Raft stop → bbolt close

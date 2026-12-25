@@ -2,7 +2,6 @@ package graphdb
 
 import (
 	"sync"
-	"unsafe"
 )
 
 // nodeCache is a sharded, byte-budgeted LRU cache for hot Node objects.
@@ -268,58 +267,91 @@ func (s *cacheShard) evictUntilBudget() {
 // Size estimation
 // ---------------------------------------------------------------------------
 
-// Overhead constants for size estimation.
+// The estimates follow the Go runtime (1.24+): what a value needs, rounded up
+// to the allocator's size classes, because the budget limits real memory.
+// TestNodeCacheStaysInBudget compares them with the heap.
 const (
-	nodeBaseSize  = int64(unsafe.Sizeof(Node{}))     // Node struct header
-	entryOverhead = int64(unsafe.Sizeof(lruEntry{})) // LRU entry + pointers
-	mapBucketSize = 64                               // conservative per-bucket overhead for Go maps
+	nodeBytes  = 48 // Node, rounded up
+	entryBytes = 48 // lruEntry, rounded up
+	// indexBytes is the average per entry of cacheShard.items: 16 bytes for key
+	// and pointer and 1 of control data, in tables that are 44-88% full.
+	indexBytes = 28
+
+	mapHeader = 48
+	mapSlot   = 32 + 1 // string key, interface value, control byte
 )
 
-// estimateNodeBytes returns the approximate heap footprint of a cached Node
-// plus its LRU entry overhead. The estimate is intentionally conservative.
-func estimateNodeBytes(n *Node) int64 {
-	size := nodeBaseSize + entryOverhead
-
-	// Labels: slice header + string headers + string data.
-	for _, l := range n.Labels {
-		size += 16 + int64(len(l)) // string header (~16) + data
+// allocBytes rounds n up to roughly what the allocator uses for it.
+func allocBytes(n int) int64 {
+	switch {
+	case n == 0:
+		return 0
+	case n <= 8:
+		return 8
+	case n <= 128:
+		return int64(n+15) &^ 15
+	default:
+		return int64(n+n/16+31) &^ 31
 	}
+}
 
-	// Props: map overhead + per-entry (key + value).
-	if len(n.Props) > 0 {
-		size += mapBucketSize // base map overhead
-		for k, v := range n.Props {
-			size += 16 + int64(len(k)) // key: string header + data
-			size += estimateValueBytes(v)
+// mapBytes returns the size of a map[string]any with n entries, without what
+// the keys and values point to.
+func mapBytes(n int) int64 {
+	if n == 0 {
+		return mapHeader
+	}
+	slots := 8 // up to 8 entries are one group; then tables that are 7/8 full
+	for n > 8 && slots*7/8 < n {
+		slots *= 2
+	}
+	return mapHeader + allocBytes(slots*mapSlot)
+}
+
+// estimateNodeBytes returns the approximate heap footprint of a cached Node
+// with its place in the cache.
+func estimateNodeBytes(n *Node) int64 {
+	size := int64(nodeBytes + entryBytes + indexBytes)
+	if len(n.Labels) > 0 {
+		size += allocBytes(16 * len(n.Labels))
+		for _, l := range n.Labels {
+			size += allocBytes(len(l))
 		}
 	}
-
+	if n.Props != nil {
+		size += estimateMapBytes(n.Props)
+	}
 	return size
 }
 
-// estimateValueBytes returns a rough byte estimate for a property value.
-func estimateValueBytes(v interface{}) int64 {
+func estimateMapBytes(m map[string]any) int64 {
+	size := mapBytes(len(m))
+	for k, v := range m {
+		size += allocBytes(len(k)) + estimateValueBytes(v)
+	}
+	return size
+}
+
+// estimateValueBytes returns what a property value needs besides the interface
+// that holds it.
+func estimateValueBytes(v any) int64 {
 	switch val := v.(type) {
+	case nil, bool:
+		return 0
 	case string:
-		return 16 + int64(len(val))
+		return 16 + allocBytes(len(val))
 	case []byte:
-		return 24 + int64(len(val))
-	case int, int64, uint64, float64, bool:
-		return 8
-	case []interface{}:
-		var total int64 = 24 // slice header
-		for _, elem := range val {
-			total += estimateValueBytes(elem)
+		return 32 + allocBytes(len(val))
+	case []any:
+		size := 32 + allocBytes(16*len(val))
+		for _, e := range val {
+			size += estimateValueBytes(e)
 		}
-		return total
-	case map[string]interface{}:
-		var total int64 = mapBucketSize
-		for k, elem := range val {
-			total += 16 + int64(len(k)) + estimateValueBytes(elem)
-		}
-		return total
+		return size
+	case map[string]any:
+		return estimateMapBytes(val)
 	default:
-		return 32 // conservative fallback
+		return 8 // numbers
 	}
 }
 

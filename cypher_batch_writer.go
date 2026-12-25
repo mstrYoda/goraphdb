@@ -180,6 +180,7 @@ func (d *batchCypherWriter) commit() error {
 	if err := d.db.writeGuard(); err != nil {
 		return err
 	}
+	defer d.db.lockWriteOrder()()
 	s := d.db.shards[0]
 	var stats directWriteStats
 	err := s.writeUpdate(d.ctx, func(tx *bolt.Tx) error {

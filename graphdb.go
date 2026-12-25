@@ -60,10 +60,14 @@ type DB struct {
 	// WAL is enabled; standalone DBs keep fully concurrent writes.
 	writeOrder sync.Mutex
 
-	// shardGate is read-held by writes to a database with several shards and
-	// no WAL, because they can commit to more than one. Backup takes it to
-	// begin on all shards between two writes.
+	// shardGate is read-held by every write to a database without a WAL, from
+	// before its first commit until it has updated the in-memory counters.
+	// Backup takes it to begin on all shards between two writes, and Close to
+	// store exact counters. Raft mode uses raftFSM.mu for that.
 	shardGate sync.RWMutex
+
+	// background tracks goroutines of Open that Close waits for.
+	background sync.WaitGroup
 }
 
 // Open creates or opens a graph database at the given directory path.
@@ -137,7 +141,7 @@ func Open(dir string, opts Options) (*DB, error) {
 		if err != nil {
 			// Close any already-opened shards on failure.
 			for j := 0; j < i; j++ {
-				db.shards[j].close()
+				db.shards[j].close(true)
 			}
 			return nil, err
 		}
@@ -159,10 +163,6 @@ func Open(dir string, opts Options) (*DB, error) {
 	db.discoverUniqueConstraints()
 	db.loadRaftApplied()
 
-	// Initialize bloom filter for fast HasEdge() checks.
-	// Scans adj_out bucket to populate the filter with all existing edges.
-	db.initBloomFilter()
-
 	db.governor = &queryGovernor{
 		maxRows:        opts.MaxResultRows,
 		defaultTimeout: opts.DefaultQueryTimeout,
@@ -175,7 +175,7 @@ func Open(dir string, opts Options) (*DB, error) {
 		if err != nil {
 			for _, s := range db.shards {
 				if s != nil {
-					s.close()
+					s.close(true)
 				}
 			}
 			return nil, fmt.Errorf("graphdb: failed to open WAL: %w", err)
@@ -197,6 +197,10 @@ func Open(dir string, opts Options) (*DB, error) {
 		db.startCompactionLoop(opts.CompactionInterval, db.compactQuit)
 		db.log.Info("background compaction enabled", "interval", opts.CompactionInterval)
 	}
+
+	// Initialize the filter for fast HasEdge() checks. It reads all edges, so
+	// it runs in the background if there are many.
+	db.initBloomFilter()
 
 	db.log.Info("database opened",
 		"dir", dir,
@@ -285,6 +289,22 @@ func (db *DB) Close() error {
 		db.pool.stop()
 	}
 
+	// The edge filter stops at its next step.
+	db.background.Wait()
+
+	// Wait for running writes, including their updates of the counters. New
+	// ones are refused. The applier of a WAL follower takes none of these
+	// locks, so there the next open counts again.
+	if db.wal != nil {
+		db.writeOrder.Lock()
+		defer db.writeOrder.Unlock()
+	}
+	db.shardGate.Lock()
+	defer db.shardGate.Unlock()
+	db.raftFSM.mu.Lock()
+	defer db.raftFSM.mu.Unlock()
+	exactCounts := db.RaftMode() || !db.follower.Load()
+
 	// Close WAL (flush final entries).
 	if db.wal != nil {
 		if err := db.wal.Close(); err != nil {
@@ -296,7 +316,7 @@ func (db *DB) Close() error {
 	var firstErr error
 	for _, s := range db.shards {
 		if s != nil {
-			if err := s.close(); err != nil && firstErr == nil {
+			if err := s.close(exactCounts); err != nil && firstErr == nil {
 				firstErr = err
 			}
 		}
@@ -364,16 +384,13 @@ func (db *DB) walAppend(op OpType, payloadStruct any) error {
 // returns its release function. It must be held from before the bbolt write
 // until after the WAL append. It is not reentrant: public write methods must
 // not call each other while holding it. Without the WAL it only marks a write
-// to several shards as running (see DB.shardGate).
+// as running (see DB.shardGate).
 //
 //	defer db.lockWriteOrder()()
 func (db *DB) lockWriteOrder() func() {
 	if db.wal == nil {
-		if len(db.shards) > 1 {
-			db.shardGate.RLock()
-			return db.shardGate.RUnlock
-		}
-		return func() {}
+		db.shardGate.RLock()
+		return db.shardGate.RUnlock
 	}
 	db.writeOrder.Lock()
 	return db.writeOrder.Unlock

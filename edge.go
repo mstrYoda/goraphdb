@@ -193,6 +193,10 @@ func (db *DB) AddEdgeBatch(edges []Edge) ([]EdgeID, error) {
 			adjOutBucket := tx.Bucket(bucketAdjOut)
 			adjInBucket := tx.Bucket(bucketAdjIn)
 			idxBucket := tx.Bucket(bucketIdxEdgeTyp)
+			// Edge IDs only grow, so these two are appended to: do not leave
+			// half of each page free for keys in between.
+			edgeBucket.FillPercent = appendFill
+			idxBucket.FillPercent = appendFill
 			// bbolt stores value slices by reference, so each distinct value
 			// must live in its own region. One arena per batch amortizes the
 			// allocations while keeping every edge/adjacency value disjoint.

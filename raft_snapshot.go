@@ -126,12 +126,14 @@ func (db *DB) RestoreRaftSnapshot(r io.Reader) error {
 	db.raftFSM.mu.Lock()
 	defer db.raftFSM.mu.Unlock()
 	s.swapMu.Lock()
+	db.edgeBloom.filling.Add(1) // it does not know the new edges
 	old, err := s.swapFile(tmp)
 	if errors.Is(err, errSwapped) {
 		s.swapMu.Unlock()
 		db.raftFatal(fmt.Errorf("reopen after restore: %w", err))
 	}
 	if err != nil {
+		db.edgeBloom.filling.Add(-1)
 		s.swapMu.Unlock()
 		return fmt.Errorf("graphdb: restore: %w", err) // still serving the old file
 	}
@@ -178,28 +180,13 @@ func (db *DB) RestoreRaftSnapshot(r io.Reader) error {
 	}
 	db.ncache.Purge()
 	db.bumpReadEpoch()
-	db.refillBloom()
+	// Edges that no longer exist stay in the filter; they only cost a lookup.
+	if db.fillBloom() {
+		db.edgeBloom.filling.Add(-1)
+	}
 	db.log.Info("raft snapshot restored", "applied_index", db.raftFSM.applied,
 		"nodes", s.nodeCount.Load(), "edges", s.edgeCount.Load())
 	return nil
-}
-
-// refillBloom adds every stored edge to the edge filter. Entries of edges
-// that no longer exist only cause false positives, which HasEdge tolerates.
-func (db *DB) refillBloom() {
-	if db.edgeBloom == nil {
-		return
-	}
-	for _, s := range db.shards {
-		_ = s.view(func(tx *bolt.Tx) error {
-			return tx.Bucket(bucketAdjOut).ForEach(func(k, v []byte) error {
-				if len(k) >= 16 && len(v) >= 8 {
-					db.edgeBloom.Add(NodeID(binary.BigEndian.Uint64(k[:8])), NodeID(binary.BigEndian.Uint64(v[:8])))
-				}
-				return nil
-			})
-		})
-	}
 }
 
 func clearSyncMap(m *sync.Map) {

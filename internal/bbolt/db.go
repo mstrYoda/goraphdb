@@ -13,6 +13,7 @@ import (
 	berrors "github.com/mstrYoda/goraphdb/internal/bbolt/errors"
 	"github.com/mstrYoda/goraphdb/internal/bbolt/internal/common"
 	fl "github.com/mstrYoda/goraphdb/internal/bbolt/internal/freelist"
+	"sync/atomic"
 )
 
 // The time elapsed between consecutive file locking attempts.
@@ -480,6 +481,7 @@ func (db *DB) loadFreelist() {
 		db.freelist = newFreelist(db.FreelistType)
 		if !db.hasSyncedFreelist() {
 			// Reconstruct free list by scanning the DB.
+			db.readAhead()
 			db.freelist.Init(db.freepages())
 		} else {
 			// Read free list from freelist page.
@@ -1359,6 +1361,36 @@ func (db *DB) grow(sz int) error {
 
 func (db *DB) IsReadOnly() bool {
 	return db.readOnly
+}
+
+// readAhead reads the file once in large blocks, so that a scan of all pages
+// finds them in the page cache instead of faulting them in one by one. Errors
+// do not matter here: the scan reads the pages itself.
+func (db *DB) readAhead() {
+	const block = 1 << 20
+	info, err := db.file.Stat()
+	if err != nil || info.Size() < 16*block {
+		return
+	}
+	var next atomic.Int64
+	var wg sync.WaitGroup
+	for range 4 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			buf := make([]byte, block)
+			for {
+				off := next.Add(block) - block
+				if off >= info.Size() {
+					return
+				}
+				if _, err := db.file.ReadAt(buf, off); err != nil && err != io.EOF {
+					return
+				}
+			}
+		}()
+	}
+	wg.Wait()
 }
 
 func (db *DB) freepages() []common.Pgid {

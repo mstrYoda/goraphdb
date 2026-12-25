@@ -521,6 +521,16 @@ func rewriteMetas(f *os.File, pageSize int, version, logID uint32) error {
 	return nil
 }
 
+// PageLogTxids returns how many transaction IDs starting the page log used in
+// this open, and ending it will use: the two empty commits of rewriteMetas, or
+// 0 without a page log. The data does not change in them.
+func (db *DB) PageLogTxids() int {
+	if db.usePageLog {
+		return 2
+	}
+	return 0
+}
+
 // errNeedsRecovery is returned for a read-only open of a file with a log.
 var errNeedsRecovery = errors.New("page log needs recovery")
 

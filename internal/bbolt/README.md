@@ -15,6 +15,8 @@ bbolt 1.4, and the other way round.
 | **File growth does not wait for readers.** The old memory map stays until its last reader ends. Upstream waits, so a read inside another read can deadlock. | `mapping` in `db.go`, `Tx.mapping` |
 | **`Close` rejects new readers while it waits for the open ones.** Upstream lets them block, with the same deadlock. | `db.go` |
 | **`Seal` / `Unseal`**, for replacing the file while it is being read. | `db.go` |
+| **`PageLogTxids`**, to recognize the last transaction of a closed file. | `pagelog.go` |
+| **Reads the file in large blocks before scanning it for free pages** when it opens a file without a stored freelist. | `readAhead` in `db.go` |
 | Lookups without callbacks, page checks without allocations, fewer allocations when a page is changed. | `cursor.go`, `internal/common` |
 
 ## The page log
