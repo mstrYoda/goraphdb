@@ -219,7 +219,7 @@ func (db *DB) ApplyRaftBatch(entries []RaftEntry) []RaftResult {
 func (db *DB) raftApplyChunk(entries []RaftEntry, cmds []RaftCommand, chunk []int, res []RaftResult) {
 	if len(chunk) > 1 {
 		last := entries[chunk[len(chunk)-1]].Index
-		err := db.raftTx(last, func(f *fsmApply) error {
+		err := db.raftTx(last, len(chunk), func(f *fsmApply) error {
 			for _, i := range chunk {
 				r, err := f.applyCommand(cmds[i])
 				if err != nil {
@@ -240,7 +240,7 @@ func (db *DB) raftApplyChunk(entries []RaftEntry, cmds []RaftCommand, chunk []in
 	for _, i := range chunk {
 		var r RaftResult
 		var cmdErr error
-		err := db.raftTx(entries[i].Index, func(f *fsmApply) error {
+		err := db.raftTx(entries[i].Index, 1, func(f *fsmApply) error {
 			var err error
 			r, err = f.applyCommand(cmds[i])
 			if err != nil {
@@ -265,7 +265,7 @@ func (db *DB) raftApplyChunk(entries []RaftEntry, cmds []RaftCommand, chunk []in
 // raftCommitApplied advances the applied index without changing data (the
 // entry's command was rejected).
 func (db *DB) raftCommitApplied(index uint64) {
-	if err := db.raftTx(index, func(*fsmApply) error { return nil }); err != nil {
+	if err := db.raftTx(index, 0, func(*fsmApply) error { return nil }); err != nil {
 		db.raftFatal(err)
 	}
 }
@@ -276,13 +276,14 @@ func (db *DB) raftFatal(err error) {
 }
 
 // raftTx runs fn in one bbolt write transaction that also records index as
-// the applied Raft index. In-memory side effects are published only after a
+// the applied Raft index; commands is how many it applies. In-memory side effects are published only after a
 // successful commit.
-func (db *DB) raftTx(index uint64, fn func(f *fsmApply) error) error {
+func (db *DB) raftTx(index uint64, commands int, fn func(f *fsmApply) error) error {
 	s := db.shards[0]
 	s.swapMu.RLock()
 	defer s.swapMu.RUnlock()
 
+	start := time.Now()
 	tx, err := s.bdb().Begin(true)
 	if err != nil {
 		return err
@@ -299,6 +300,7 @@ func (db *DB) raftTx(index uint64, fn func(f *fsmApply) error) error {
 	if err := tx.Commit(); err != nil {
 		return err
 	}
+	s.observeCommit(start, commands)
 	db.raftFSM.applied = index
 	f.publish(s)
 	return nil

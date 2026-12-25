@@ -340,3 +340,30 @@ func BenchmarkObserveQuery(b *testing.B) {
 		}
 	})
 }
+
+// Commits of explicit transactions and of the Raft state machine count too.
+func TestEveryCommitIsCounted(t *testing.T) {
+	db := obsDB(t)
+	before, writes := db.Metrics().Histograms().Commit.Count, db.Metrics().CommittedWrites.Load()
+	tx, err := db.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tx.AddNode(Props{"a": 1}); err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	if c, w := db.Metrics().Histograms().Commit.Count-before, db.Metrics().CommittedWrites.Load()-writes; c != 1 || w != 1 {
+		t.Errorf("transaction: %d commits, %d writes", c, w)
+	}
+
+	before, writes = db.Metrics().Histograms().Commit.Count, db.Metrics().CommittedWrites.Load()
+	if err := db.raftTx(db.raftFSM.applied+1, 3, func(*fsmApply) error { return nil }); err != nil {
+		t.Fatal(err)
+	}
+	if c, w := db.Metrics().Histograms().Commit.Count-before, db.Metrics().CommittedWrites.Load()-writes; c != 1 || w != 3 {
+		t.Errorf("raft: %d commits, %d writes", c, w)
+	}
+}

@@ -18,9 +18,22 @@ function kindOf(n: GraphVizNode): string {
   return Object.keys(n.props ?? {}).sort().join(',')
 }
 
-/** The color of a kind of node. It is the same on every page. */
+const taken = new Map<string, number>()
+
+/**
+ * The color of a kind of node. It is the same on every page. Kinds share a
+ * color only when there are more of them than colors.
+ */
 export function colorOf(labels: string[] | undefined, key: string): string {
-  return PALETTE[hash(labels?.length ? ':' + labels.join(':') : key) % PALETTE.length]
+  const kind = labels?.length ? ':' + labels.join(':') : key
+  let i = taken.get(kind)
+  if (i === undefined) {
+    i = hash(kind) % PALETTE.length
+    const used = new Set(taken.values())
+    if (used.size < PALETTE.length) while (used.has(i)) i = (i + 1) % PALETTE.length
+    taken.set(kind, i)
+  }
+  return PALETTE[i]
 }
 
 function hash(s: string): number {

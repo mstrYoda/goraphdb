@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"sync"
+	"time"
 
 	bolt "github.com/mstrYoda/goraphdb/internal/bbolt"
 	"github.com/vmihailenco/msgpack/v5"
@@ -211,6 +212,7 @@ func (t *Tx) Commit() error {
 		if err := s.persistCounters(btx); err != nil && firstErr == nil {
 			firstErr = err
 		}
+		start := time.Now()
 		if err := btx.Commit(); err != nil {
 			t.applyCounts(idx, -1)
 			if firstErr == nil {
@@ -218,6 +220,7 @@ func (t *Tx) Commit() error {
 			}
 		} else {
 			committed++
+			s.observeCommit(start, 1)
 		}
 	}
 	t.shardTxs = nil
