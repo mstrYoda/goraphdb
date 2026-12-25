@@ -45,6 +45,7 @@ type parser struct {
 
 	vectorProps bool // inside a CREATE pattern: property maps may hold vector(...)
 	usesVectors bool // a vector function was parsed
+	searchCalls int  // number of search functions parsed
 }
 
 // parsedCypher holds the result of parsing — either a read, write, or merge query.
@@ -73,6 +74,9 @@ func parseCypher(input string) (*parsedCypher, error) {
 	p := &parser{tokens: tokens}
 	parsed, err := parseStatement(p)
 	if err != nil {
+		return nil, err
+	}
+	if err := markSearchCalls(parsed, p.searchCalls); err != nil {
 		return nil, err
 	}
 	parsed.usesVectors = p.usesVectors
@@ -1119,6 +1123,11 @@ func (p *parser) parsePrimary() (Expression, error) {
 
 		// vector(x), vector.similarity.cosine(x, y), ...
 		if call, ok, err := p.parseVectorFunc(name); ok || err != nil {
+			return call, err
+		}
+
+		// search.text(x, y), search.hybrid(...)
+		if call, ok, err := p.parseSearchFunc(name); ok || err != nil {
 			return call, err
 		}
 

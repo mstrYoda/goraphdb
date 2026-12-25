@@ -49,6 +49,9 @@ type CypherQuery struct {
 	// SkipParam/LimitParam name the parameter of SKIP $n / LIMIT $n until
 	// binding replaces it with Skip/Limit.
 	SkipParam, LimitParam string
+	// ranked is set if RETURN or ORDER BY calls a search function, which needs
+	// all rows (cypher_search.go).
+	ranked bool
 }
 
 // mutates reports whether the query has SET, REMOVE or DELETE clauses.

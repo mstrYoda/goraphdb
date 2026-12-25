@@ -31,11 +31,11 @@ const theme = createTheme({
 })
 
 const KEYWORDS = 'MATCH OPTIONAL WHERE RETURN CREATE MERGE SET REMOVE DELETE DETACH ORDER BY ASC DESC LIMIT SKIP DISTINCT AS AND OR NOT IN IS WITH UNWIND UNION ALL ON CONTAINS STARTS ENDS EXPLAIN PROFILE EXISTS'.split(' ')
-const FUNCTIONS = 'count sum avg min max collect id type labels coalesce size vector vector.similarity.cosine vector.similarity.euclidean'.split(' ')
+const FUNCTIONS = 'count sum avg min max collect id type labels coalesce size vector vector.similarity.cosine vector.similarity.euclidean search.text search.hybrid'.split(' ')
 
 const cypher = SQLDialect.define({
   keywords: KEYWORDS.join(' ').toLowerCase(),
-  builtin: 'count sum avg min max collect id type labels coalesce size vector similarity cosine euclidean',
+  builtin: 'count sum avg min max collect id type labels coalesce size vector similarity cosine euclidean search hybrid',
   types: '',
   specialVar: '$',
   slashComments: true,

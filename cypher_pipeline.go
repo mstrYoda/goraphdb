@@ -99,7 +99,7 @@ func (q *CypherQuery) orderByUsesReturnAlias() bool {
 // (aggregation, DISTINCT, WITH or UNWIND). Such queries must not apply
 // LIMIT early-exit pushdown before projection and grouping.
 func (q *CypherQuery) hasRowPipeline() bool {
-	if q.With != nil || len(q.ExtraWiths) > 0 || q.Unwind != nil || q.Return.Distinct || q.UnionNext != nil {
+	if q.With != nil || len(q.ExtraWiths) > 0 || q.Unwind != nil || q.Return.Distinct || q.UnionNext != nil || q.ranked {
 		return true
 	}
 	if itemsHaveAggregate(q.Return.Items) || orderItemsHaveAggregate(q.OrderBy) {
@@ -1412,6 +1412,12 @@ func (db *DB) projectQueryRows(q *CypherQuery, bindings []map[string]any) (*Cyph
 		var err error
 		rows, err = expandUnwindRows(q.Unwind, rows)
 		if err != nil {
+			return nil, err
+		}
+	}
+	if q.ranked {
+		var err error
+		if q, err = db.rankRows(q, rows); err != nil {
 			return nil, err
 		}
 	}

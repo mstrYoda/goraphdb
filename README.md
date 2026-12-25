@@ -19,6 +19,7 @@ A high-performance, embeddable graph database written in Go. Built on top of [bb
 - **Bloom filter for HasEdge()** — in-memory probabilistic filter (~1.5 % false positive rate, zero false negatives) avoids disk I/O when edges definitely don't exist; filled from `adj_out` after startup, in the background for large graphs; `graphdb_bloom_negatives_total` Prometheus counter tracks savings
 - **Cypher query language** — read and write support with index-aware/range-indexed execution, streaming label scans and LIMIT push-down, fixed multi-hop chains, multiple `MATCH` stages, `shortestPath`, string predicates (`CONTAINS`, `STARTS WITH`, `ENDS WITH`), aggregations/grouping (`count`, `collect`, `sum`, `min`, `max`, `avg`), `DISTINCT`, `WITH`, `UNWIND`, `ORDER BY` + LIMIT heap, query plan caching, `OPTIONAL MATCH`, `EXPLAIN`/`PROFILE`, parameterized queries, `CREATE` (including multi-`MATCH` edges and relationship properties), `MERGE` upsert with `ON CREATE SET` / `ON MATCH SET`, `MATCH...SET`, `MATCH...REMOVE`, `MATCH...[DETACH] DELETE`, and `SKIP` pagination
 - **Vector search** — one embedding per node and property, exact similarity ranking in Cypher (`vector.similarity.cosine`), combined with traversals and filters
+- **Text and hybrid search** — rank nodes by words (`search.text`, BM25) or by words and meaning together (`search.hybrid`), in the same query as a traversal; no index to maintain
 - **Query timeout** — `CypherContext`/`CypherWithParamsContext` accept `context.Context` for deadline-based cancellation at scan loop boundaries
 - **Transactions** — `Begin`/`Commit`/`Rollback` API for multi-statement atomic operations with read-your-writes semantics
 - **Authentication and TLS** — tokens with read, write and admin roles, HTTPS with certificate reload, mutual TLS between cluster nodes; refuses to listen publicly without them
@@ -585,6 +586,7 @@ GraphDB supports a broad read/write subset of the [Cypher](https://neo4j.com/doc
 | Row pipeline | `WITH ... [WHERE/ORDER BY/SKIP/LIMIT]`, chained multiple `WITH` stages, `UNWIND expr AS x`, `ORDER BY`, `SKIP`, `LIMIT` | One `UNWIND` clause per query |
 | Reads/writes | `CREATE` nodes/paths/batches, relationship props, `MATCH ... CREATE` edges between bound endpoints, `MERGE` nodes and relationships (`MATCH ... MERGE (a)-[r:R]->(b)`), `ON CREATE SET`/`ON MATCH SET`, `MATCH ... SET`, `REMOVE n.prop` / `REMOVE n:Label`, `MATCH ... [DETACH] DELETE`, `OPTIONAL MATCH` with single/multi-hop chains and `WHERE` | `DELETE` on a node always removes its relationships too, with or without `DETACH`. `SET n.prop = null` removes the property. `SET n:Label` and `CREATE` after `WITH`/`UNWIND`/`SET`/`REMOVE`/`DELETE`/`OPTIONAL MATCH` are not supported |
 | Vectors | `vector(list)`, `vector(n.prop)`, `vector.similarity.cosine(a, b)`, `vector.similarity.euclidean(a, b)` | See [Vector Search](#vector-search) |
+| Search | `search.text(n.prop, $words)`, `search.hybrid(n.text, $words, n.embedding, $vector)` | Only in `RETURN` and `ORDER BY`. See [Text and Hybrid Search](#text-and-hybrid-search) |
 | Tooling | Parameters `$param`, prepared statements, `EXPLAIN`, `PROFILE`, streaming `CypherStream`, `DB.CypherBatch`, query cache | |
 | Not supported yet | Subqueries/`CALL`, procedure calls, arbitrary mutation clauses, `CREATE` after `WITH`/`UNWIND` | Unsupported syntax returns a parse/exec error |
 
@@ -834,6 +836,76 @@ MATCH (m:Memory {text: "Prefers green tea"}) REMOVE m.embedding
   When you change the embedding model, use a new property name.
 - **In a cluster, upgrade every node before storing the first vector**: older
   versions do not know the operation.
+
+### Text and Hybrid Search
+
+Embeddings find what means the same, but can miss an exact name, error code or
+product number. Words find those, but miss other wordings. `search.hybrid` ranks
+by both. The examples use the memories from [Vector Search](#vector-search).
+
+#### Words and meaning together
+
+The memories of one user, best first:
+
+```cypher
+MATCH (u:User {id: 1})-[:HAS]->(m:Memory)
+RETURN m.text, search.hybrid(m.text, $words, m.embedding, $q) AS score
+ORDER BY score DESC LIMIT 10
+```
+
+#### Words only
+
+```cypher
+MATCH (m:Memory)
+RETURN m.text, search.text(m.text, "green coffee") AS score
+ORDER BY score DESC LIMIT 10
+```
+
+Over HTTP:
+
+```bash
+QUERY='MATCH (u:User {id: $user})-[:HAS]->(m:Memory)
+RETURN m.text AS text, search.hybrid(m.text, $words, m.embedding, $q) AS score
+ORDER BY score DESC LIMIT 3'
+
+jq -n --arg query "$QUERY" \
+  '{$query, params: {user: 1, words: "istanbul", q: [0.9, 0.2, 0.1]}}' |
+  curl -s localhost:7474/api/cypher -d @-
+```
+
+In Go:
+
+```go
+found, err := db.HybridSearch(ctx, graphdb.HybridSearchOptions{
+    TextProperty: "text", Text: "green tea",
+    VectorProperty: "embedding", Vector: []float32{0.9, 0.2, 0.1},
+    K:     10,
+    Label: "Memory", // or Candidates: the IDs a traversal found
+})
+for _, hit := range found {
+    fmt.Println(hit.Score, hit.Node.Props["text"])
+}
+```
+
+#### How it ranks
+
+- **Words** are compared without upper/lower case and accents, and Turkish `ı` and
+  `İ` count as `i`. A node matches if it has at least one of the words. Rare words
+  count more, long texts less (BM25). How rare a word is, is counted only among
+  the nodes your query matched, so other users' data does not change the result.
+- **Hybrid** gives each node points for its place in the word ranking and in the
+  vector ranking (cosine) and adds them up (reciprocal rank fusion).
+- **Scores** order the rows of one query; do not compare them between queries. A
+  node without a matching word scores null, unless it has a vector in a hybrid
+  search. Null sorts last with `DESC`.
+- **The functions work in `RETURN` and `ORDER BY`**, because a score depends on all
+  matched rows. The words and the vector you search for must be parameters or
+  constants.
+- **There is no text index.** Every matched text is read: about 2 ms for the 1,000
+  memories of one user and 0.1 to 0.2 s for 100,000, on a laptop. Writes cost
+  nothing extra.
+- **Not supported:** word forms ("run" does not find "running"), phrases, typing
+  errors, and languages written without spaces, such as Chinese.
 
 ### Statistics
 

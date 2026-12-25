@@ -210,26 +210,12 @@ func (db *DB) executeCypherMutating(ctx context.Context, q *CypherQuery) (*Cyphe
 		return nil, err
 	}
 
-	bindingQ := *q
-	bindingQ.Set = nil
-	bindingQ.Delete = nil
-	bindingQ.With = nil
-	bindingQ.Unwind = nil
-	bindingQ.OrderBy = nil
-	bindingQ.Skip = 0
-	bindingQ.Limit = 0
-	bindingQ.ZeroLimit = false // LIMIT 0 hides the rows, it does not stop the write
-	bindingQ.Explain = ExplainNone
-	bindingQ.Return = ReturnClause{}
-	for _, v := range vars {
-		bindingQ.Return.Items = append(bindingQ.Return.Items, ReturnItem{
-			Expr: Expression{Kind: ExprVarRef, Variable: v},
-		})
-	}
+	// LIMIT 0 and WITH apply to the returned rows, they do not stop the write.
+	bindingQ := q.matchOnly(vars)
 
 	var bindings []map[string]any
 	if len(vars) > 0 {
-		res, err := db.executeCypher(ctx, &bindingQ)
+		res, err := db.executeCypher(ctx, bindingQ)
 		if err != nil {
 			return nil, err
 		}
@@ -407,6 +393,11 @@ func (db *DB) executeCypherNormal(ctx context.Context, q *CypherQuery) (*CypherR
 	// If there is an OPTIONAL MATCH, handle it with the left-outer-join path.
 	if q.OptionalMatch != nil {
 		return db.execWithOptionalMatch(ctx, q)
+	}
+
+	// Search functions score all matched rows together.
+	if q.ranked {
+		return db.execRanked(ctx, q)
 	}
 
 	// Multi-part and/or multi-stage MATCH: comma-separated patterns,

@@ -24,6 +24,7 @@ const EXAMPLES: [string, string, string?][] = [
   ['Create two people', 'CREATE (a:Person {name: "Alice", age: 30})-[:FOLLOWS]->(b:Person {name: "Bob", age: 27})\nRETURN a, b'],
   ['Create or find', 'MERGE (n:Person {name: $name})\nRETURN n', '{"name": "Alice"}'],
   ['Similar vectors', 'MATCH (m:Memory)\nRETURN m.text, vector.similarity.cosine(m.embedding, $q) AS score\nORDER BY score DESC LIMIT 10', '{"q": [0.1, 0.2, 0.3]}'],
+  ['Words and meaning', 'MATCH (m:Memory)\nRETURN m.text, search.hybrid(m.text, $words, m.embedding, $q) AS score\nORDER BY score DESC LIMIT 10', '{"words": "green tea", "q": [0.1, 0.2, 0.3]}'],
 ]
 
 type View = 'table' | 'graph' | 'json' | 'plan'

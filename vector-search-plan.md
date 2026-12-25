@@ -103,8 +103,12 @@ scan gets slow.
 
 ## Step 3: text plus vector search
 
-- [ ] Full-text index with BM25 ranking
-- [ ] Combine both rankings in one query
+Design: [docs/design/0005-text-and-hybrid-search.md](docs/design/0005-text-and-hybrid-search.md).
+Status: **done** (2026-12-25), before step 2.
+
+- [x] BM25 ranking of texts, without an index
+- [ ] Text index as an option, for whole graphs above roughly 100k texts
+- [x] Combine both rankings in one query
 
 ## Not planned
 
