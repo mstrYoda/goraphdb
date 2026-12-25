@@ -343,6 +343,7 @@ func (f *fsmApply) publish(s *shard) {
 	for _, fn := range f.afterCommit {
 		fn()
 	}
+	f.db.bumpReadEpoch() // cached index lookups are out of date
 }
 
 func (f *fsmApply) applyCommand(cmd RaftCommand) (RaftResult, error) {
