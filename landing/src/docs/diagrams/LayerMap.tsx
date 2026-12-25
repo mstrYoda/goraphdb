@@ -6,8 +6,8 @@ import { DiagramFrame, usePlayer } from './player'
 type LayerId = 'ui' | 'http' | 'raft' | 'api' | 'cypher' | 'shard' | 'storage'
 
 const layers: { id: LayerId; icon: typeof Globe; name: string; sub: string; parts: string[] }[] = [
-  { id: 'ui', icon: LayoutDashboard, name: 'Management UI', sub: 'query editor, explorer, cluster', parts: ['Query editor', 'Dashboard', 'Indexes', 'Explorer', 'React + TypeScript', 'cytoscape.js'] },
-  { id: 'http', icon: Globe, name: 'HTTP / JSON API', sub: '/api/cypher, /api/nodes, /metrics', parts: ['/api/cypher', '/api/nodes', '/api/edges', '/api/indexes', '/api/stats', '/api/health', '/api/cluster', '/api/write'] },
+  { id: 'ui', icon: LayoutDashboard, name: 'Management UI', sub: 'editor, explorer, metrics, cluster', parts: ['Overview', 'Editor', 'Explorer', 'Schema', 'Queries', 'Metrics', 'Cluster', 'Settings', 'React + TypeScript', 'cytoscape.js'] },
+  { id: 'http', icon: Globe, name: 'HTTP / JSON API', sub: '/api/cypher, /api/nodes, /metrics', parts: ['/api/cypher', '/api/nodes', '/api/edges', '/api/indexes', '/api/stats', '/api/health', '/api/cluster', '/metrics', 'Tokens and roles', 'HTTPS'] },
   { id: 'raft', icon: Network, name: 'Replication', sub: 'cluster mode only', parts: ['Raft log', 'State machine', 'Snapshots', 'Membership', 'Read consistency', 'Write forwarding', 'Leader tracking'] },
   { id: 'api', icon: Package, name: 'Public Go API', sub: 'nodes, edges, transactions, paths', parts: ['Node / edge CRUD', 'Labels', 'Begin / Commit', 'BFS / DFS', 'Paths', 'Query builder', 'VectorSearch', 'VerifyIntegrity'] },
   { id: 'cypher', icon: Braces, name: 'Cypher engine', sub: 'parser, planner, executor', parts: ['Lexer → parser → AST', 'Index-aware executor', 'Query cache', 'EXPLAIN / PROFILE', 'Parameters', 'LIMIT push-down', 'Top-K heap'] },

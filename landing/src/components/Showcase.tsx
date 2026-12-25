@@ -1,12 +1,14 @@
 import { useState } from 'react'
-import { Terminal, Compass, Network, Gauge } from 'lucide-react'
+import { Compass, Gauge, LayoutDashboard, Network, Shapes, Terminal } from 'lucide-react'
 import Reveal from './Reveal'
 
 const views = [
-  { id: 'query', icon: Terminal, title: 'Query', desc: 'Cypher editor with table, graph and JSON views.', img: '/console-query.webp' },
-  { id: 'explorer', icon: Compass, title: 'Explorer', desc: 'Click through neighborhoods, inspect properties.', img: '/console-explorer.webp' },
-  { id: 'cluster', icon: Network, title: 'Cluster', desc: 'Roles, health and replication per node.', img: '/console-cluster.webp' },
-  { id: 'metrics', icon: Gauge, title: 'Metrics', desc: 'Live throughput, cache and slow-query charts.', img: '/console-metrics.webp' },
+  { id: 'dashboard', icon: LayoutDashboard, title: 'Overview', desc: 'Health, load and what to do about problems.' },
+  { id: 'query', icon: Terminal, title: 'Editor', desc: 'Suggestions from your schema, plans, graph and table results.' },
+  { id: 'explorer', icon: Compass, title: 'Explorer', desc: 'Follow relationships, create, edit and connect.' },
+  { id: 'schema', icon: Shapes, title: 'Schema', desc: 'A map of your labels and relationship types.' },
+  { id: 'monitoring', icon: Gauge, title: 'Metrics', desc: 'Up to 24 hours of throughput, latency and storage.' },
+  { id: 'cluster', icon: Network, title: 'Cluster', desc: 'Topology, and how many more nodes may fail.' },
 ]
 
 export default function Showcase() {
@@ -19,12 +21,12 @@ export default function Showcase() {
         <Reveal className="max-w-2xl">
           <h2 className="h2">See your graph. Operate your cluster.</h2>
           <p className="lede mt-5">
-            Every server ships a web console on the same port as the API. No separate install, no extra
-            credentials to manage.
+            Every server ships a web console on the same port as the API. No separate install: sign in with
+            an access token, and it shows what your role may do.
           </p>
         </Reveal>
 
-        <Reveal delay={80} className="mt-12 grid grid-cols-2 lg:grid-cols-4 gap-2" role="tablist" aria-label="Console views">
+        <Reveal delay={80} className="mt-12 grid grid-cols-2 md:grid-cols-3 gap-2" role="tablist" aria-label="Console views">
           {views.map((x) => (
             <button
               key={x.id}
@@ -51,11 +53,11 @@ export default function Showcase() {
               <span className="w-2.5 h-2.5 rounded-full bg-ink-700" />
               <span className="w-2.5 h-2.5 rounded-full bg-ink-700" />
               <span className="w-2.5 h-2.5 rounded-full bg-ink-700" />
-              <span className="ml-3 font-mono text-[12px] text-ink-500">localhost:7474/{v.id === 'metrics' ? 'monitoring' : v.id}</span>
+              <span className="ml-3 font-mono text-[12px] text-ink-500">localhost:7474/{v.id}</span>
             </div>
             <img
-              key={v.img}
-              src={v.img}
+              key={v.id}
+              src={`/console-${v.id}.webp`}
               alt={`GoraphDB console: ${v.title} view`}
               width={2880}
               height={1800}

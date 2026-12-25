@@ -1,5 +1,6 @@
 import type { ReactNode } from 'react'
 import {
+  KeyRound,
   Braces,
   Package,
   Network,
@@ -235,12 +236,12 @@ export default function Features() {
             className="md:col-span-2"
             icon={Activity}
             title="Observable by default"
-            body="Prometheus metrics at /metrics, a slow-query log with configurable thresholds, health checks for load balancers, and live dashboards in the console."
+            body="See which statements cost the most, stop one that runs too long, and look back 24 hours in the console. Prometheus metrics, alert rules and a Grafana dashboard are included."
           >
             <div className="grid grid-cols-3 gap-3">
               {[
                 ['graphdb_queries_total', 'counter'],
-                ['graphdb_cache_hits_total', 'counter'],
+                ['graphdb_query_duration_seconds', 'histogram'],
                 ['graphdb_slow_queries_total', 'counter'],
               ].map(([m, t]) => (
                 <div key={m} className="rounded-lg border border-white/[0.06] bg-ink-950/60 px-3 py-2.5 min-w-0">
@@ -287,7 +288,7 @@ export default function Features() {
             [Braces, 'Prepared statements', 'Bounded 10K LRU plan cache'],
             [Network, 'Cursor pagination', 'O(limit) scans, no offsets'],
             [Layers, 'Graph algorithms', 'BFS, DFS, Dijkstra, topological sort'],
-            [ShieldCheck, 'CRC32-C integrity', 'Verified on read and with VerifyIntegrity()'],
+            [KeyRound, 'Tokens, roles and TLS', 'Read, write and admin access; encrypted between nodes'],
           ].map(([Icon, t, d]) => {
             const I = Icon as typeof Braces
             return (
