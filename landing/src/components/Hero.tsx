@@ -23,11 +23,11 @@ export default function Hero() {
 
       <div className="relative container-page text-center">
         <a
-          href="#benchmarks"
+          href="#agents"
           className="group inline-flex items-center gap-2 h-8 pl-1 pr-3 rounded-full border border-white/10 bg-white/[0.03] text-[13px] text-ink-300 hover:border-white/20 transition-colors"
         >
           <span className="h-6 px-2 inline-flex items-center rounded-full bg-brand-400/15 text-brand-300 font-medium text-[12px]">New</span>
-          Benchmarked against Neo4j &amp; Apache AGE
+          Long-term memory for AI agents
           <ArrowRight className="w-3.5 h-3.5 text-ink-500 group-hover:translate-x-0.5 group-hover:text-ink-200 transition" />
         </a>
 

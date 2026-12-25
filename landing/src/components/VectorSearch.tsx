@@ -14,6 +14,17 @@ RETURN m.text AS text,
 ORDER BY score DESC LIMIT 3`,
   },
   {
+    id: 'hybrid',
+    label: 'Hybrid',
+    file: 'hybrid.cypher',
+    lang: 'cypher',
+    code: `// Exact words and meaning, in one ranking
+MATCH (u:User {id: 1})-[:HAS]->(m:Memory)
+RETURN m.text AS text,
+  search.hybrid(m.text, $words, m.embedding, $q) AS score
+ORDER BY score DESC LIMIT 3`,
+  },
+  {
     id: 'store',
     label: 'Store',
     file: 'store.cypher',
@@ -92,7 +103,7 @@ export default function VectorSearch() {
           </p>
           <p className="mt-5 text-[14.5px] leading-relaxed text-ink-400">
             Results are exact: every candidate is compared, so any filter works and there is no index to tune.
-            Vectors are replicated through Raft like every other write. Bring embeddings from any model.
+            Vectors are replicated through Raft like every other write. Bring embeddings from any model, and add keyword ranking for names and error codes that vectors miss.
           </p>
 
           <dl className="mt-9 grid grid-cols-2 gap-3">
@@ -116,7 +127,7 @@ export default function VectorSearch() {
           <CodeTabs tabs={tabs} label="Vector search examples" height="" />
 
           <div className="panel mt-4 p-5 sm:p-6">
-            <div className="font-mono text-[11.5px] text-ink-500">Result for $q = [0.9, 0.2, 0.1]</div>
+            <div className="font-mono text-[11.5px] text-ink-500">Result of Search for $q = [0.9, 0.2, 0.1]</div>
             <ol className="mt-4 space-y-3.5">
               {results.map(([text, score]) => (
                 <li key={text}>

@@ -5,7 +5,7 @@ import { GITHUB } from '../site'
 
 const links = [
   { href: '/#features', label: 'Features' },
-  { href: '/#vector-search', label: 'Vectors' },
+  { href: '/#agents', label: 'AI memory' },
   { href: '/#developers', label: 'Developers' },
   { href: '/#architecture', label: 'Architecture' },
   { href: '/#console', label: 'Console' },

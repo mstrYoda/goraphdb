@@ -75,7 +75,7 @@ const batch = `results, _ := db.CypherBatch(ctx, []string{
 
 const bulk = `db.StreamNodes(ctx, []string{"Person"}, 5000,
     next, onBatch)
-db.StreamEdges(ctx, 5000, nextEdge, nil)
+db.StreamEdges(ctx, 100_000, nextEdge, nil)
 db.CreateIndexes("name", "id") // sorted bulk build`
 
 function Spark() {

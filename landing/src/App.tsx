@@ -2,6 +2,7 @@ import { useEffect } from 'react'
 import Nav from './components/Nav'
 import Hero from './components/Hero'
 import Features from './components/Features'
+import AgentMemory from './components/AgentMemory'
 import VectorSearch from './components/VectorSearch'
 import Developers from './components/Developers'
 import Architecture from './components/Architecture'
@@ -27,6 +28,7 @@ export default function App() {
       <main>
         <Hero />
         <Features />
+        <AgentMemory />
         <VectorSearch />
         <Developers />
         <Architecture />
