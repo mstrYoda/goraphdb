@@ -2,6 +2,7 @@ package graphdb
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -273,6 +274,26 @@ func (db *DB) executeMerge(ctx context.Context, m *CypherMerge) (*CypherResult, 
 // executeMergeNode matches or creates a single node and applies ON CREATE /
 // ON MATCH SET items to the binding.
 func (db *DB) executeMergeNode(ctx context.Context, m *CypherMerge, bindings map[string]any) error {
+	for attempt := 1; ; attempt++ {
+		err := db.mergeNodeOnce(ctx, m, bindings)
+		var lost *mergeRaceError
+		if !errors.As(err, &lost) {
+			return err
+		}
+		if attempt == 5 || ctx.Err() != nil {
+			return lost.err
+		}
+	}
+}
+
+// mergeRaceError reports that nothing was written, because a unique value that
+// was free at the lookup is taken now: another caller may have created the node.
+type mergeRaceError struct{ err error }
+
+func (e *mergeRaceError) Error() string { return e.err.Error() }
+func (e *mergeRaceError) Unwrap() error { return e.err }
+
+func (db *DB) mergeNodeOnce(ctx context.Context, m *CypherMerge, bindings map[string]any) error {
 	mp := m.Pattern
 
 	// A variable already bound by a preceding MATCH is used directly.
@@ -300,7 +321,7 @@ func (db *DB) executeMergeNode(ctx context.Context, m *CypherMerge, bindings map
 
 	// Step 1: Try to find an existing node matching all labels and properties.
 	var matched *Node
-	uniqueLookup := false
+	uniqueLookup, taken := false, false
 	if len(mp.Labels) > 0 && len(mp.Props) > 0 {
 	lookup:
 		for _, label := range mp.Labels {
@@ -314,6 +335,7 @@ func (db *DB) executeMergeNode(ctx context.Context, m *CypherMerge, bindings map
 					return fmt.Errorf("cypher exec: MERGE lookup failed: %w", err)
 				}
 				if found != nil {
+					taken = true
 					// Verify all labels and all properties match.
 					if matchLabels(found.Labels, mp.Labels) && matchProps(found.Props, mp.Props) {
 						matched = found
@@ -357,7 +379,11 @@ func (db *DB) executeMergeNode(ctx context.Context, m *CypherMerge, bindings map
 		var err error
 		matched, err = cw.addNode(mp.Labels, props)
 		if err != nil {
-			return fmt.Errorf("cypher exec: MERGE create failed: %w", err)
+			err = fmt.Errorf("cypher exec: MERGE create failed: %w", err)
+			if !taken && errors.Is(err, ErrUniqueConstraintViolation) {
+				return &mergeRaceError{err}
+			}
+			return err
 		}
 		wasCreated = true
 	} else {
@@ -380,7 +406,12 @@ func (db *DB) executeMergeNode(ctx context.Context, m *CypherMerge, bindings map
 		return err
 	}
 	if err := cw.commit(); err != nil {
-		return fmt.Errorf("cypher exec: MERGE failed: %w", err)
+		err = fmt.Errorf("cypher exec: MERGE failed: %w", err)
+		if wasCreated && !taken && errors.Is(err, ErrUniqueConstraintViolation) {
+			delete(bindings, mp.Variable)
+			return &mergeRaceError{err}
+		}
+		return err
 	}
 	return nil
 }

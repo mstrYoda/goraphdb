@@ -82,6 +82,8 @@ type Server struct {
 	mux     *http.ServeMux
 	uiDir   string // path to ui/dist (empty = API-only mode)
 
+	memoryLocks [16]sync.Mutex // see mcpRemember
+
 	// Prepared statement pool: stmtID → *graphdb.PreparedQuery
 	stmts   map[string]*graphdb.PreparedQuery
 	stmtsMu sync.RWMutex

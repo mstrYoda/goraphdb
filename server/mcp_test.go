@@ -345,6 +345,7 @@ func TestMCP_RememberConcurrently(t *testing.T) {
 		`MATCH (s:MemoryScope) RETURN count(s) AS n`:            "1",
 		`MATCH (e:MemoryEntity) RETURN count(e) AS n`:           "2",
 		`MATCH (:MemoryScope)-[r:HAS]->() RETURN count(r) AS n`: "4",
+		`MATCH (:Memory)-[r:ABOUT]->() RETURN count(r) AS n`:    "8",
 	} {
 		res, err := db.Cypher(context.Background(), q)
 		if err != nil || fmt.Sprint(res.Rows[0]["n"]) != want {

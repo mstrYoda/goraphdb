@@ -539,7 +539,9 @@ func (s *shard) writeUpdate(ctx context.Context, fn func(tx *bolt.Tx) error) err
 	} else {
 		err = s.enqueueCommit(fn)
 	}
-	if err == nil && s.owner != nil {
+	if s.owner != nil {
+		// Also after an error: a constraint may have refused this write because of
+		// one whose caller has not come this far, and a retry must see it.
 		s.owner.bumpReadEpoch()
 	}
 	return err
@@ -713,7 +715,9 @@ func (s *shard) writeUpdateSingle(ctx context.Context, fn func(tx *bolt.Tx) erro
 		s.observeCommit(start, 1)
 	}
 	s.swapMu.RUnlock()
-	if err == nil && s.owner != nil {
+	if s.owner != nil {
+		// Also after an error: a constraint may have refused this write because of
+		// one whose caller has not come this far, and a retry must see it.
 		s.owner.bumpReadEpoch()
 	}
 	return err

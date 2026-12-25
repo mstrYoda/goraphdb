@@ -362,15 +362,11 @@ func (s *Server) mcpRemember(r *http.Request, args json.RawMessage) (any, error)
 	run := func(cypher string, params map[string]any) (*graphdb.CypherResult, error) {
 		return s.mcpRun(r.Context(), r, cypher, params)
 	}
-	// merge repeats a statement once: of two callers that create the same
-	// thing at the same time, one is refused by the constraint.
-	merge := func(cypher string, params map[string]any) error {
-		_, err := run(cypher, params)
-		if err != nil && r.Context().Err() == nil {
-			_, err = run(cypher, params)
-		}
-		return err
-	}
+	// Calls for the same memory take turns: nothing else keeps two of them from
+	// creating the same relationship. In a cluster they all reach the leader.
+	lock := &s.memoryLocks[key[0]%byte(len(s.memoryLocks))]
+	lock.Lock()
+	defer lock.Unlock()
 	const find = `MATCH (m:Memory {memory_key: $key}) RETURN m.about AS about`
 
 	found, err := run(find, params)
@@ -379,7 +375,7 @@ func (s *Server) mcpRemember(r *http.Request, args json.RawMessage) (any, error)
 	}
 	status := "already known"
 	if len(found.Rows) == 0 {
-		if err := merge(`MERGE (s:MemoryScope {name: $scope})`, params); err != nil {
+		if _, err := run(`MERGE (s:MemoryScope {name: $scope})`, params); err != nil {
 			return nil, err
 		}
 		props := `memory_key: $key, text: $text, about: $about, created_at: $now`
@@ -421,10 +417,10 @@ func (s *Server) mcpRemember(r *http.Request, args json.RawMessage) (any, error)
 	// Also for a known memory: an earlier call may have been interrupted here.
 	for _, name := range about {
 		p := map[string]any{"key": key, "name": name, "name_key": entityKey(name.(string))}
-		if err := merge(`MERGE (e:MemoryEntity {name_key: $name_key}) ON CREATE SET e.name = $name`, p); err != nil {
+		if _, err := run(`MERGE (e:MemoryEntity {name_key: $name_key}) ON CREATE SET e.name = $name`, p); err != nil {
 			return nil, err
 		}
-		if err := merge(`MATCH (m:Memory {memory_key: $key}), (e:MemoryEntity {name_key: $name_key}) MERGE (m)-[:ABOUT]->(e)`, p); err != nil {
+		if _, err := run(`MATCH (m:Memory {memory_key: $key}), (e:MemoryEntity {name_key: $name_key}) MERGE (m)-[:ABOUT]->(e)`, p); err != nil {
 			return nil, err
 		}
 	}
