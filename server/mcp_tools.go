@@ -362,8 +362,8 @@ func (s *Server) mcpRemember(r *http.Request, args json.RawMessage) (any, error)
 	run := func(cypher string, params map[string]any) (*graphdb.CypherResult, error) {
 		return s.mcpRun(r.Context(), r, cypher, params)
 	}
-	// Calls for the same memory take turns: nothing else keeps two of them from
-	// creating the same relationship. In a cluster they all reach the leader.
+	// Calls for the same memory take turns: each adds to the list of what it is
+	// about, which it reads first. In a cluster they all reach the leader.
 	lock := &s.memoryLocks[key[0]%byte(len(s.memoryLocks))]
 	lock.Lock()
 	defer lock.Unlock()

@@ -400,6 +400,15 @@ res, _ = db.Cypher(ctx, `MERGE (n:Person {name: "Eve"}) ON CREATE SET n.role = "
 
 > **Tip**: Combine `MERGE` with a unique constraint on the same `(label, property)` for efficient O(1) upsert instead of a full label scan.
 
+**Concurrent callers:** when several `MERGE` the same node or relationship at once,
+one creates it and the others match it. This also holds across the statements of
+different `CypherBatch` calls and in a cluster. Two cases still create duplicates:
+
+- A plain `CREATE` at the same time does not wait for a `MERGE`. Only a unique
+  constraint prevents that.
+- Statements within one `CypherBatch` do not see each other's writes, so do not
+  merge the same new node twice in a batch.
+
 ### Prepared Statements & Query Cache
 
 ```go

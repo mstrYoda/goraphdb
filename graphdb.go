@@ -52,6 +52,8 @@ type DB struct {
 	readEpoch   atomic.Uint64
 	lookupCache atomic.Pointer[lookupCache]
 
+	mergeLocks mergeLocks
+
 	// writeOrder serializes "commit to bbolt + append to WAL" for every
 	// replicated mutation, so WAL order == commit order. Without it two
 	// concurrent writes to the same entity can commit in one order and be

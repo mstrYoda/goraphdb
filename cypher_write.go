@@ -2,7 +2,6 @@ package graphdb
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -274,24 +273,8 @@ func (db *DB) executeMerge(ctx context.Context, m *CypherMerge) (*CypherResult, 
 // executeMergeNode matches or creates a single node and applies ON CREATE /
 // ON MATCH SET items to the binding.
 func (db *DB) executeMergeNode(ctx context.Context, m *CypherMerge, bindings map[string]any) error {
-	for attempt := 1; ; attempt++ {
-		err := db.mergeNodeOnce(ctx, m, bindings)
-		var lost *mergeRaceError
-		if !errors.As(err, &lost) {
-			return err
-		}
-		if attempt == 5 || ctx.Err() != nil {
-			return lost.err
-		}
-	}
+	return mergeRetry(ctx, bindings, func(b map[string]any) error { return db.mergeNodeOnce(ctx, m, b) })
 }
-
-// mergeRaceError reports that nothing was written, because a unique value that
-// was free at the lookup is taken now: another caller may have created the node.
-type mergeRaceError struct{ err error }
-
-func (e *mergeRaceError) Error() string { return e.err.Error() }
-func (e *mergeRaceError) Unwrap() error { return e.err }
 
 func (db *DB) mergeNodeOnce(ctx context.Context, m *CypherMerge, bindings map[string]any) error {
 	mp := m.Pattern
@@ -317,6 +300,10 @@ func (db *DB) mergeNodeOnce(ctx context.Context, m *CypherMerge, bindings map[st
 			}
 			return nil
 		}
+	}
+
+	if !db.constraintDecides(mp.Labels, mp.Props) {
+		defer db.lockMerge(ctx, mergeNodeKey(mp.Labels, mp.Props))()
 	}
 
 	// Step 1: Try to find an existing node matching all labels and properties.
@@ -380,8 +367,8 @@ func (db *DB) mergeNodeOnce(ctx context.Context, m *CypherMerge, bindings map[st
 		matched, err = cw.addNode(mp.Labels, props)
 		if err != nil {
 			err = fmt.Errorf("cypher exec: MERGE create failed: %w", err)
-			if !taken && errors.Is(err, ErrUniqueConstraintViolation) {
-				return &mergeRaceError{err}
+			if !taken {
+				err = raceIfTaken(err)
 			}
 			return err
 		}
@@ -407,9 +394,8 @@ func (db *DB) mergeNodeOnce(ctx context.Context, m *CypherMerge, bindings map[st
 	}
 	if err := cw.commit(); err != nil {
 		err = fmt.Errorf("cypher exec: MERGE failed: %w", err)
-		if wasCreated && !taken && errors.Is(err, ErrUniqueConstraintViolation) {
-			delete(bindings, mp.Variable)
-			return &mergeRaceError{err}
+		if wasCreated && !taken {
+			err = raceIfTaken(err)
 		}
 		return err
 	}
@@ -480,15 +466,58 @@ func setTarget(row map[string]any, variable string) (any, error) {
 // executeMergeRelationship matches or creates a relationship between the
 // pattern's endpoints and binds the relationship variable.
 func (db *DB) executeMergeRelationship(ctx context.Context, m *CypherMerge, bindings map[string]any) error {
+	return mergeRetry(ctx, bindings, func(b map[string]any) error { return db.mergeRelationshipOnce(ctx, m, b) })
+}
+
+// lockMergeEndpoints finds the nodes at both ends of a relationship and locks
+// what the MERGE may create: the relationship if both exist, and otherwise the
+// missing nodes (nobody else can link to a node that is not there yet).
+func (db *DB) lockMergeEndpoints(ctx context.Context, rel *MergeRelPattern, bindings map[string]any) (left, right *Node, unlock func(), err error) {
+	find := func() error {
+		if left == nil {
+			if left, err = db.resolveMergeEndpoint(rel.From, bindings); err != nil {
+				return err
+			}
+		}
+		if right == nil {
+			right, err = db.resolveMergeEndpoint(rel.To, bindings)
+		}
+		return err
+	}
+	if err := find(); err != nil {
+		return nil, nil, nil, err
+	}
+	for {
+		hadLeft, hadRight := left != nil, right != nil
+		var keys []string
+		if hadLeft && hadRight {
+			keys = []string{mergeEdgeKey(left.ID, right.ID)}
+		}
+		if !hadLeft {
+			keys = append(keys, mergeNodeKey(rel.From.Labels, rel.From.Props))
+		}
+		if !hadRight {
+			keys = append(keys, mergeNodeKey(rel.To.Labels, rel.To.Props))
+		}
+		unlock = db.lockMerge(ctx, keys...)
+		if err := find(); err != nil {
+			unlock()
+			return nil, nil, nil, err
+		}
+		if hadLeft == (left != nil) && hadRight == (right != nil) {
+			return left, right, unlock, nil
+		}
+		unlock() // someone else created a node meanwhile: lock what is left to do
+	}
+}
+
+func (db *DB) mergeRelationshipOnce(ctx context.Context, m *CypherMerge, bindings map[string]any) error {
 	rel := m.Relationship
-	leftNode, err := db.resolveMergeEndpoint(rel.From, bindings)
+	leftNode, rightNode, unlock, err := db.lockMergeEndpoints(ctx, rel, bindings)
 	if err != nil {
 		return err
 	}
-	rightNode, err := db.resolveMergeEndpoint(rel.To, bindings)
-	if err != nil {
-		return err
-	}
+	defer unlock()
 
 	// Look for an existing relationship matching direction, label and props.
 	var existing *Edge
@@ -569,7 +598,7 @@ func (db *DB) executeMergeRelationship(ctx context.Context, m *CypherMerge, bind
 		}
 		n, err := cw.addNode(np.Labels, props)
 		if err != nil {
-			return nil, fmt.Errorf("cypher exec: MERGE endpoint create failed: %w", err)
+			return nil, raceIfTaken(fmt.Errorf("cypher exec: MERGE endpoint create failed: %w", err))
 		}
 		return n, nil
 	}
@@ -613,7 +642,7 @@ func (db *DB) executeMergeRelationship(ctx context.Context, m *CypherMerge, bind
 		return err
 	}
 	if err := cw.commit(); err != nil {
-		return fmt.Errorf("cypher exec: MERGE relationship failed: %w", err)
+		return raceIfTaken(fmt.Errorf("cypher exec: MERGE relationship failed: %w", err))
 	}
 	return nil
 }

@@ -2,6 +2,7 @@ package graphdb
 
 import (
 	"context"
+	"errors"
 	"fmt"
 )
 
@@ -78,6 +79,30 @@ func (db *DB) CypherBatchWithParams(ctx context.Context, queries []string, param
 		return results, nil
 	}
 
+	merges := false
+	for _, query := range queries {
+		parsed, err := db.parseCached(query)
+		if err != nil {
+			return nil, err
+		}
+		merges = merges || parsed.merge != nil
+	}
+	if !merges {
+		return db.cypherBatchOnce(ctx, queries, params)
+	}
+	db.mergeLocks.batch.Lock()
+	defer db.mergeLocks.batch.Unlock()
+	for attempt := 1; ; attempt++ {
+		results, err := db.cypherBatchOnce(ctx, queries, params)
+		// Nothing was written. A node that a MERGE did not find may exist now.
+		if errors.Is(err, ErrUniqueConstraintViolation) && attempt < mergeAttempts && ctx.Err() == nil {
+			continue
+		}
+		return results, err
+	}
+}
+
+func (db *DB) cypherBatchOnce(ctx context.Context, queries []string, params []map[string]any) ([]*CypherResult, error) {
 	batch := db.newBatchCypherWriter(ctx)
 	batchCtx := context.WithValue(ctx, sharedCypherBatchKey{}, batch)
 	results := make([]*CypherResult, 0, len(queries))
