@@ -185,6 +185,11 @@ func (p *raftProposer) Propose(ctx context.Context, cmd []byte, d graphdb.WriteD
 	if d == graphdb.DurabilityDefault {
 		d = p.defaultDurability
 	}
+	select {
+	case <-p.closed:
+		return graphdb.RaftResult{}, fmt.Errorf("%w: this node left the cluster", graphdb.ErrReadOnlyReplica)
+	default:
+	}
 	if p.r.State() != raft.Leader {
 		return graphdb.RaftResult{}, fmt.Errorf("%w: not the Raft leader", graphdb.ErrReadOnlyReplica)
 	}

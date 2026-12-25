@@ -78,8 +78,9 @@ type RaftProposer interface {
 
 type proposerBox struct{ p RaftProposer }
 
-// SetRaftProposer switches the database to Raft-replicated writes (or back,
-// with nil). Requires ShardCount = 1 and no WAL.
+// SetRaftProposer switches the database to Raft-replicated writes. With nil it
+// becomes a standalone database again, whose writes no other node gets: do not
+// use that to stop a cluster member. Requires ShardCount = 1 and no WAL.
 func (db *DB) SetRaftProposer(p RaftProposer) error {
 	if p == nil {
 		db.raftProposer.Store(nil)

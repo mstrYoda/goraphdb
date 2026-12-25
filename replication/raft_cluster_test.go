@@ -58,14 +58,23 @@ func (c *raftTestCluster) addNode(dir string) int {
 	return i
 }
 
+var givenAddrs sync.Map
+
+// freeAddr returns an address nobody listens on and no other call returned:
+// the system may offer a port again as soon as it is closed.
 func freeAddr(t *testing.T) string {
 	t.Helper()
-	l, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
+	for {
+		l, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		addr := l.Addr().String()
+		l.Close()
+		if _, dup := givenAddrs.LoadOrStore(addr, true); !dup {
+			return addr
+		}
 	}
-	defer l.Close()
-	return l.Addr().String()
 }
 
 func newRaftTestCluster(t *testing.T, n int) *raftTestCluster {
@@ -313,6 +322,55 @@ func TestRaftCluster_ReplicatesAndConverges(t *testing.T) {
 		if n, _ := d.FindByProperty("city", "ist"); len(n) != 640 {
 			t.Fatalf("node%d: index has %d entries", i+1, len(n))
 		}
+	}
+}
+
+// A node that left the cluster but is still open must refuse writes. Taking
+// them as a standalone database would confirm writes that no other node has.
+func TestRaftCluster_StoppedLeaderRefusesWrites(t *testing.T) {
+	c := newRaftTestCluster(t, 3)
+	li := c.leader()
+	db := c.dbs[li]
+	id, err := db.AddNode(graphdb.Props{"v": 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := c.cms[li].Close(); err != nil {
+		t.Fatal(err)
+	}
+	c.cms[li] = nil
+	nodes := db.NodeCount()
+	ctx := context.Background()
+	for name, write := range map[string]func() error{
+		"AddNode":        func() error { _, err := db.AddNode(graphdb.Props{"v": 2}); return err },
+		"AddNodeBatch":   func() error { _, err := db.AddNodeBatch([]graphdb.Props{{"v": 2}}); return err },
+		"AddEdge":        func() error { _, err := db.AddEdge(id, id, "X", nil); return err },
+		"SetNodeProps":   func() error { return db.SetNodeProps(id, graphdb.Props{"v": 2}) },
+		"DeleteNode":     func() error { return db.DeleteNode(id) },
+		"CreateIndex":    func() error { return db.CreateIndex("v") },
+		"Writer.AddNode": func() error { _, err := db.Writer(ctx).AddNode(graphdb.Props{"v": 2}); return err },
+		"Cypher":         func() error { _, err := db.Cypher(ctx, "CREATE (n:X {v: 2}) RETURN n"); return err },
+		"Tx.Commit": func() error {
+			tx, err := db.Begin()
+			if err != nil {
+				return err
+			}
+			if _, err := tx.AddNode(graphdb.Props{"v": 2}); err != nil {
+				tx.Rollback()
+				return err
+			}
+			return tx.Commit()
+		},
+	} {
+		if err := write(); err == nil {
+			t.Errorf("%s was confirmed by a node that left the cluster", name)
+		}
+	}
+	if n := db.NodeCount(); n != nodes {
+		t.Errorf("%d nodes, was %d", n, nodes)
+	}
+	if n, err := db.GetNode(id); err != nil || fmt.Sprint(n.Props["v"]) != "1" {
+		t.Errorf("node changed: %v %v", n, err)
 	}
 }
 

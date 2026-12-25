@@ -671,10 +671,11 @@ func (cm *ClusterManager) Close() error {
 	// Stop gRPC server.
 	cm.stopGRPCServer()
 
-	// Stop election. In raft mode, detach the proposer first so writes
-	// fail fast instead of proposing to a stopped Raft node.
+	// Stop election. In raft mode, close the proposer first so writes fail
+	// fast instead of proposing to a stopped Raft node. It stays installed:
+	// without one, the database would take writes as a standalone database and
+	// confirm what no other node has.
 	if cm.raftMode() {
-		cm.db.SetRaftProposer(nil)
 		if cm.proposer != nil {
 			close(cm.proposer.closed)
 		}
