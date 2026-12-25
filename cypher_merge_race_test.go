@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"sync"
 	"testing"
 )
@@ -73,7 +74,16 @@ func TestMergeConcurrently(t *testing.T) {
 // the same thing used to create it several times.
 func TestMergeConcurrentlyWithoutConstraint(t *testing.T) {
 	ctx := context.Background()
-	for mode, open := range cypherModes {
+	modes := maps.Clone(cypherModes)
+	modes["wal"] = func(t *testing.T) (*DB, *DB) { // like shards, saves nodes before their relationship
+		db, err := Open(t.TempDir(), Options{ShardCount: 1, NoSync: true, EnableWAL: true, WALNoSync: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { db.Close() })
+		return db, nil
+	}
+	for mode, open := range modes {
 		t.Run(mode, func(t *testing.T) {
 			db, _ := open(t)
 			const rounds, callers = 25, 8

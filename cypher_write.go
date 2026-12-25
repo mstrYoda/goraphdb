@@ -303,7 +303,7 @@ func (db *DB) mergeNodeOnce(ctx context.Context, m *CypherMerge, bindings map[st
 	}
 
 	if !db.constraintDecides(mp.Labels, mp.Props) {
-		defer db.lockMerge(ctx, mergeNodeKey(mp.Labels, mp.Props))()
+		defer db.lockMergeNodes(ctx, mergeNodeKey(mp.Labels, mp.Props))()
 	}
 
 	// Step 1: Try to find an existing node matching all labels and properties.
@@ -490,25 +490,55 @@ func (db *DB) lockMergeEndpoints(ctx context.Context, rel *MergeRelPattern, bind
 	for {
 		hadLeft, hadRight := left != nil, right != nil
 		var keys []string
-		if hadLeft && hadRight {
-			keys = []string{mergeEdgeKey(left.ID, right.ID)}
-		}
 		if !hadLeft {
 			keys = append(keys, mergeNodeKey(rel.From.Labels, rel.From.Props))
 		}
 		if !hadRight {
 			keys = append(keys, mergeNodeKey(rel.To.Labels, rel.To.Props))
 		}
-		unlock = db.lockMerge(ctx, keys...)
+		unlock = db.lockMergeNodes(ctx, keys...)
 		if err := find(); err != nil {
 			unlock()
 			return nil, nil, nil, err
 		}
 		if hadLeft == (left != nil) && hadRight == (right != nil) {
+			if hadLeft && hadRight {
+				unlockNodes, unlockEdge := unlock, db.lockMergeEdge(ctx, left.ID, right.ID)
+				unlock = func() { unlockEdge(); unlockNodes() }
+			}
 			return left, right, unlock, nil
 		}
 		unlock() // someone else created a node meanwhile: lock what is left to do
 	}
+}
+
+// findMergeEdge returns a relationship between two nodes that matches the
+// pattern, or nil.
+func (db *DB) findMergeEdge(rel *MergeRelPattern, left, right *Node) (*Edge, error) {
+	dir := rel.Rel.Dir
+	if dir != Incoming && dir != Both {
+		dir = Outgoing
+	}
+	edges, err := db.getEdgesForNode(left.ID, dir)
+	if err != nil {
+		return nil, fmt.Errorf("cypher exec: MERGE relationship lookup failed: %w", err)
+	}
+	for _, e := range edges {
+		if rel.Rel.Label != "" && !strings.EqualFold(e.Label, rel.Rel.Label) {
+			continue
+		}
+		if len(rel.Rel.Props) > 0 && !matchProps(e.Props, rel.Rel.Props) {
+			continue
+		}
+		other := e.To
+		if dir == Incoming || (dir == Both && e.From != left.ID) {
+			other = e.From
+		}
+		if other == right.ID {
+			return e, nil
+		}
+	}
+	return nil, nil
 }
 
 func (db *DB) mergeRelationshipOnce(ctx context.Context, m *CypherMerge, bindings map[string]any) error {
@@ -519,59 +549,11 @@ func (db *DB) mergeRelationshipOnce(ctx context.Context, m *CypherMerge, binding
 	}
 	defer unlock()
 
-	// Look for an existing relationship matching direction, label and props.
-	var existing *Edge
-	if leftNode != nil && rightNode != nil {
-		var dir Direction
-		var lookupNode *Node
-		var otherID NodeID
-		switch rel.Rel.Dir {
-		case Incoming:
-			dir = Incoming
-			lookupNode = leftNode
-			otherID = rightNode.ID
-		case Both:
-			dir = Both
-			lookupNode = leftNode
-			otherID = rightNode.ID
-		default:
-			dir = Outgoing
-			lookupNode = leftNode
-			otherID = rightNode.ID
-		}
-		edges, err := db.getEdgesForNode(lookupNode.ID, dir)
-		if err != nil {
-			return fmt.Errorf("cypher exec: MERGE relationship lookup failed: %w", err)
-		}
-		for _, e := range edges {
-			if rel.Rel.Label != "" && !strings.EqualFold(e.Label, rel.Rel.Label) {
-				continue
-			}
-			if len(rel.Rel.Props) > 0 && !matchProps(e.Props, rel.Rel.Props) {
-				continue
-			}
-			other := e.To
-			if rel.Rel.Dir == Incoming {
-				other = e.From
-			} else if rel.Rel.Dir == Both {
-				if e.From == lookupNode.ID {
-					other = e.To
-				} else {
-					other = e.From
-				}
-			}
-			if other == otherID {
-				existing = e
-				break
-			}
-		}
-	}
-
-	if existing != nil {
+	cw := db.newCypherWriter(ctx)
+	matched := func(existing *Edge) error {
 		if rel.Rel.Variable != "" {
 			bindings[rel.Rel.Variable] = existing
 		}
-		cw := db.newCypherWriter(ctx)
 		if err := db.applyMergeSetItems(cw, m.OnMatchSet, bindings); err != nil {
 			return err
 		}
@@ -580,9 +562,18 @@ func (db *DB) mergeRelationshipOnce(ctx context.Context, m *CypherMerge, binding
 		}
 		return nil
 	}
+	newEndpoint := leftNode == nil || rightNode == nil
+	if !newEndpoint {
+		existing, err := db.findMergeEdge(rel, leftNode, rightNode)
+		if err != nil {
+			return err
+		}
+		if existing != nil {
+			return matched(existing)
+		}
+	}
 
 	// Create missing endpoints and/or the relationship.
-	cw := db.newCypherWriter(ctx)
 	createEndpoint := func(np NodePattern, existingNode *Node) (*Node, error) {
 		if existingNode != nil {
 			return existingNode, nil
@@ -615,6 +606,19 @@ func (db *DB) mergeRelationshipOnce(ctx context.Context, m *CypherMerge, binding
 	}
 	if rel.To.Variable != "" {
 		bindings[rel.To.Variable] = rightNode
+	}
+
+	if _, direct := cw.(*directCypherWriter); direct && newEndpoint {
+		// This writer has already stored the nodes, so others may have found
+		// them and linked them.
+		defer db.lockMergeEdge(ctx, leftNode.ID, rightNode.ID)()
+		existing, err := db.findMergeEdge(rel, leftNode, rightNode)
+		if err != nil {
+			return err
+		}
+		if existing != nil {
+			return matched(existing)
+		}
 	}
 
 	if err := db.writeGuard(); err != nil {

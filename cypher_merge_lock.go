@@ -19,7 +19,7 @@ import (
 // what it may create, from its lookup until its commit:
 //
 //   - a node: its labels and properties
-//   - a relationship: its two nodes and its type
+//   - a relationship: its two nodes
 //
 // Callers that merge different things do not wait for each other (apart from
 // rare hash collisions) and share commits as other writes do. A node with a
@@ -34,36 +34,52 @@ import (
 type mergeLocks struct {
 	// batch is held for writing by a CypherBatch with a MERGE: it commits after
 	// its last statement, and would otherwise collect locks in any order.
-	batch   sync.RWMutex
-	stripes [256]sync.Mutex
+	batch sync.RWMutex
+	// Locked in this order, and nodes by index, so that callers cannot wait for
+	// each other in a circle.
+	nodes [256]sync.Mutex
+	edges [256]sync.Mutex
 }
 
 var mergeSeed = maphash.MakeSeed()
 
-// lockMerge locks keys, in an order that is the same for all callers, and
-// returns the function that unlocks them.
-func (db *DB) lockMerge(ctx context.Context, keys ...string) func() {
+func mergeStripe(key string) int { return int(maphash.String(mergeSeed, key) % 256) }
+
+// lockMergeNodes locks the creation of the nodes with these keys (see
+// mergeNodeKey) and returns the function that unlocks it.
+func (db *DB) lockMergeNodes(ctx context.Context, keys ...string) func() {
 	if ctx.Value(sharedCypherBatchKey{}) != nil {
 		return func() {} // CypherBatch holds the lock for all
 	}
 	l := &db.mergeLocks
 	stripes := make([]int, len(keys))
 	for i, k := range keys {
-		stripes[i] = int(maphash.String(mergeSeed, k) % uint64(len(l.stripes)))
+		stripes[i] = mergeStripe(k)
 	}
 	slices.Sort(stripes)
 	stripes = slices.Compact(stripes)
 
 	l.batch.RLock()
 	for _, i := range stripes {
-		l.stripes[i].Lock()
+		l.nodes[i].Lock()
 	}
 	return func() {
 		for _, i := range stripes {
-			l.stripes[i].Unlock()
+			l.nodes[i].Unlock()
 		}
 		l.batch.RUnlock()
 	}
+}
+
+// lockMergeEdge locks the creation of relationships between two nodes, in either
+// direction. The caller holds the result of lockMergeNodes, if only for no keys.
+func (db *DB) lockMergeEdge(ctx context.Context, a, b NodeID) func() {
+	if ctx.Value(sharedCypherBatchKey{}) != nil {
+		return func() {}
+	}
+	mu := &db.mergeLocks.edges[mergeStripe(fmt.Sprint(min(a, b), " ", max(a, b)))]
+	mu.Lock()
+	return mu.Unlock
 }
 
 func mergeNodeKey(labels []string, props map[string]any) string {
@@ -76,12 +92,6 @@ func mergeNodeKey(labels []string, props map[string]any) string {
 		fmt.Fprintf(&b, "\x00%s\x01%s", k, valueString(props[k]))
 	}
 	return b.String()
-}
-
-// mergeEdgeKey is the same from both ends, as -[:R]- matches either direction,
-// and for all types if the pattern names none.
-func mergeEdgeKey(a, b NodeID) string {
-	return fmt.Sprintf("edge\x00%d\x00%d", min(a, b), max(a, b))
 }
 
 // constraintDecides reports whether a unique constraint alone keeps MERGE from
