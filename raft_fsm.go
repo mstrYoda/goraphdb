@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"sync"
+	"time"
 
 	bolt "github.com/mstrYoda/goraphdb/internal/bbolt"
 	"github.com/vmihailenco/msgpack/v5"
@@ -178,6 +179,8 @@ func (db *DB) ApplyRaftBatch(entries []RaftEntry) []RaftResult {
 	st := &db.raftFSM
 	st.mu.Lock()
 	defer st.mu.Unlock()
+	start := time.Now()
+	defer func() { db.metrics.raftApply.observe(time.Since(start)) }()
 
 	res := make([]RaftResult, len(entries))
 	cmds := make([]RaftCommand, len(entries))

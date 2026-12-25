@@ -76,15 +76,16 @@ func WithHeader(key, value string) Option {
 }
 
 // WithBasicAuth sets HTTP Basic Authentication credentials.
-// This is a convenience wrapper for the Authorization header,
-// ready for when GoraphDB adds authentication support.
+// GoraphDB itself uses tokens (see WithBearerToken); this is for a proxy in
+// front of it.
 func WithBasicAuth(username, password string) Option {
 	return func(cfg *clientConfig) {
 		cfg.headers.Set("Authorization", "Basic "+basicAuth(username, password))
 	}
 }
 
-// WithBearerToken sets a Bearer token for authentication.
+// WithBearerToken sets the token for a server that runs with -auth-file.
+// Use an https:// address, or the token travels unencrypted.
 func WithBearerToken(token string) Option {
 	return func(cfg *clientConfig) {
 		cfg.headers.Set("Authorization", "Bearer "+token)

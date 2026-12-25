@@ -279,7 +279,7 @@ func formatExprBrief(e Expression) string {
 	case ExprVarRef:
 		return e.Variable
 	case ExprPropAccess:
-		return e.Variable + "." + e.Property
+		return e.Object + "." + e.Property
 	case ExprFuncCall:
 		return e.FuncName + "(...)"
 	case ExprLiteral:

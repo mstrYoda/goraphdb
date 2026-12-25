@@ -34,6 +34,7 @@ type raftTestCluster struct {
 
 	snaps  SnapshotConfig // Raft snapshot tuning for every node
 	joiner []bool         // started without bootstrap (added with Join)
+	secure *clusterSecurity
 	base   string
 }
 
@@ -85,7 +86,11 @@ func newRaftCluster(t *testing.T, n int, fsync, withHTTP bool) *raftTestCluster 
 }
 
 func newRaftClusterWith(t *testing.T, n int, fsync, withHTTP bool, snaps SnapshotConfig) *raftTestCluster {
-	c := &raftTestCluster{t: t, dbs: make([]*graphdb.DB, n), cms: make([]*ClusterManager, n), fsync: fsync,
+	return newRaftClusterSecure(t, n, fsync, withHTTP, snaps, nil)
+}
+
+func newRaftClusterSecure(t *testing.T, n int, fsync, withHTTP bool, snaps SnapshotConfig, sec *clusterSecurity) *raftTestCluster {
+	c := &raftTestCluster{secure: sec, t: t, dbs: make([]*graphdb.DB, n), cms: make([]*ClusterManager, n), fsync: fsync,
 		snaps: snaps, joiner: make([]bool, n)}
 	base := t.TempDir()
 	c.base = base
@@ -132,6 +137,8 @@ func (c *raftTestCluster) start(i int) {
 		Peers:        peers,
 		Replication:  ReplicationRaft,
 		Logger:       slog.New(slog.NewTextHandler(io.Discard, nil)),
+		ClusterTLS:   c.secure.tlsConfig(),
+		NodeToken:    c.secure.nodeToken(),
 	})
 	if err != nil {
 		db.Close()
@@ -142,6 +149,7 @@ func (c *raftTestCluster) start(i int) {
 		srv := server.New(db, "")
 		srv.SetRouter(cm.Router())
 		srv.SetCluster(cm)
+		c.secure.apply(srv)
 		l, err := net.Listen("tcp", c.httpAddrs[i])
 		if err != nil {
 			c.t.Fatal(err)

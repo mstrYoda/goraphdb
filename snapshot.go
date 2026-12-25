@@ -5,6 +5,7 @@ import (
 	"context"
 	"fmt"
 	"sync"
+	"time"
 
 	bolt "github.com/mstrYoda/goraphdb/internal/bbolt"
 )
@@ -237,9 +238,18 @@ func (s *Snapshot) CypherWithParams(ctx context.Context, query string, params ma
 		if parsed.isWrite() {
 			return nil, fmt.Errorf("graphdb: snapshot does not support write queries")
 		}
-		if parsed, err = parsed.bind(s.view, params); err != nil {
+		start := time.Now()
+		bound, err := parsed.bind(s.view, params)
+		if err != nil {
+			s.db.observeQuery(ctx, query, parsed, start, 0, err)
 			return nil, err
 		}
-		return s.view.executeCypher(ctx, parsed.read)
+		result, err := s.view.executeCypher(ctx, bound.read)
+		rows := 0
+		if result != nil {
+			rows = len(result.Rows)
+		}
+		s.db.observeQuery(ctx, query, parsed, start, rows, err)
+		return result, err
 	})
 }

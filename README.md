@@ -21,6 +21,7 @@ A high-performance, embeddable graph database written in Go. Built on top of [bb
 - **Vector search** — one embedding per node and property, exact similarity ranking in Cypher (`vector.similarity.cosine`), combined with traversals and filters
 - **Query timeout** — `CypherContext`/`CypherWithParamsContext` accept `context.Context` for deadline-based cancellation at scan loop boundaries
 - **Transactions** — `Begin`/`Commit`/`Rollback` API for multi-statement atomic operations with read-your-writes semantics
+- **Authentication and TLS** — tokens with read, write and admin roles, HTTPS with certificate reload, mutual TLS between cluster nodes; refuses to listen publicly without them
 - **EXPLAIN / PROFILE** — query plan tree with operator types; `PROFILE` adds per-operator row counts and wall-clock timing
 - **OPTIONAL MATCH** — left-outer-join semantics for graph patterns (unmatched bindings become `nil`)
 - **Byte-budgeted node cache** — sharded concurrent LRU cache with memory-based eviction (default 128 MB); predictable memory footprint regardless of node sizes
@@ -30,9 +31,8 @@ A high-performance, embeddable graph database written in Go. Built on top of [bb
 - **Parameterized queries** — `$param` tokens in Cypher for safe substitution and plan reuse
 - **Prepared statement caching** — bounded LRU query cache (10K entries) with `PrepareCypher`/`ExecutePrepared`/`ExecutePreparedWithParams` API and server-side `/api/cypher/prepare` + `/api/cypher/execute` endpoints
 - **Streaming results** — `CypherStream()` returns a lazy `RowIterator` for O(1) memory on non-sorted queries; NDJSON streaming via `POST /api/cypher/stream`
-- **Slow query log** — configurable threshold (default 100ms); queries exceeding the threshold are logged at WARN level with duration, row count, and truncated query text
+- **Observability** — query statistics per statement shape, a slow-query log, running queries that can be stopped, latency histograms, a 24-hour metrics history in memory, and Prometheus metrics with ready-made alerts and a Grafana dashboard. See [Observability](#observability)
 - **Cursor pagination** — O(limit) cursor-based `ListNodes`/`ListEdges`/`ListNodesByLabel` APIs; no offset scanning. Server endpoints: `GET /api/nodes/cursor`, `GET /api/edges/cursor`
-- **Prometheus metrics** — dependency-free atomic counters with Prometheus text exposition at `GET /metrics`; tracks queries, slow queries, cache hits/misses, node/edge CRUD, index lookups, and live gauges
 - **Batch operations** — `AddNodeBatch` / `AddEdgeBatch` for bulk loading with single-fsync transactions
 - **Worker pool** — built-in goroutine pool for concurrent query execution
 - **Optional sharding** — hash-based partitioning across multiple bbolt files; edges co-located with source nodes for single-shard traversals
@@ -42,7 +42,7 @@ A high-performance, embeddable graph database written in Go. Built on top of [bb
 - **Cluster status endpoint** — `GET /api/cluster` exposes node ID, role, leader ID, and cluster topology
 - **Cluster dashboard** — React UI page showing per-node stats, role indicators, replication progress bars, and health status with 5-second auto-refresh; aggregator endpoint proxies to all peers
 - **Graceful shutdown** — `SIGTERM`/`SIGINT` signal handler with ordered teardown: HTTP drain (10 s) → Raft stop → bbolt close; safe for Kubernetes pod termination and `Ctrl+C`
-- **Management UI** — built-in web console with a Cypher query editor, interactive graph visualization (cytoscape.js), index management, and a node/edge explorer
+- **Management console** — Cypher editor with suggestions from your own schema, graph and plan views, explorer with editing, schema map, query statistics, metrics, cluster topology and settings
 
 ## Installation
 
@@ -509,36 +509,22 @@ labelPage, _ := db.ListNodesByLabel("Person", 0, 20)
 
 ### Slow Query Log
 
+Reads and writes that take longer than `SlowQueryThreshold` are logged at WARN
+level and kept for the console.
+
 ```go
-// Queries exceeding SlowQueryThreshold are logged at WARN level automatically.
 opts := graphdb.DefaultOptions()
 opts.SlowQueryThreshold = 50 * time.Millisecond // default: 100ms, 0 = disabled
-
-// Log output (slog):
-// WARN slow query detected query="MATCH (n) RETURN n" duration=152ms rows=50000
 ```
 
-### Prometheus Metrics
+### Metrics
 
 ```go
-// All metrics are atomic counters — zero contention, no external dependencies.
-m := db.Metrics()
-
-// Programmatic access
-snap := m.Snapshot() // map[string]any with all counters + live gauges
-
-// Prometheus text exposition (for /metrics endpoint or manual use)
-m.WritePrometheus(os.Stdout)
-// Output:
-// # HELP graphdb_queries_total Total number of Cypher query executions
-// # TYPE graphdb_queries_total counter
-// graphdb_queries_total 42
-// ...
+db.Metrics().WritePrometheus(os.Stdout) // Prometheus text format
+snap := db.Metrics().Snapshot()         // map[string]any
 ```
 
-Available metrics:
-- **Counters**: `graphdb_queries_total`, `graphdb_slow_queries_total`, `graphdb_query_errors_total`, `graphdb_cache_hits_total`, `graphdb_cache_misses_total`, `graphdb_nodes_created_total`, `graphdb_nodes_deleted_total`, `graphdb_edges_created_total`, `graphdb_edges_deleted_total`, `graphdb_index_lookups_total`, `graphdb_bloom_negatives_total`
-- **Gauges**: `graphdb_nodes_current`, `graphdb_edges_current`, `graphdb_node_cache_bytes_used`, `graphdb_node_cache_budget_bytes`, `graphdb_query_cache_entries`, `graphdb_query_cache_capacity`
+The server adds HTTP, process, storage and Raft metrics: see [Observability](#observability).
 
 ### Fluent Query Builder
 
@@ -957,6 +943,7 @@ go run ./cmd/graphdb-ui/ -db ./data4 -addr 127.0.0.1:7477 -node-id node4 -raft-a
 | `-storage-sync` | `strict`/`sync`, `bounded`/`nosync` | `strict` | Standalone durability profile. `strict` fsyncs every commit; `bounded` uses background flush every 200ms (faster, but a power failure can lose recent writes or corrupt the file; the node then restores from its latest snapshot/log or use `-raft-rebuild`). |
 | `-join` | member HTTP URLs | — | Join a running cluster (start empty, no `-bootstrap`). The node receives a snapshot and then the log. |
 | `-http-advertise` | URL | from `-addr` | HTTP address other nodes use for this node (needed with `-join` when `-addr` is `:port`). |
+| `-raft-advertise` | `host:port` | `-raft-addr` | Raft address other nodes use for this node; needed when `-raft-addr` is `:port`. |
 | `-raft-snapshot-threshold` / `-raft-snapshot-interval` / `-raft-trailing-logs` | | 8192 / 2m / 10240 | Snapshot after N new entries (checked every interval); entries kept after a snapshot for slightly lagging followers. |
 | `-raft-rebuild` | | off | Discard this node's database file and rebuild it from the cluster. Done automatically if the file is unreadable. |
 | `-migrate-to-raft DIR` | | — | Convert an existing database (see below) and exit. |
@@ -1152,6 +1139,128 @@ When `ShardCount > 1`, node IDs are hash-partitioned (`nodeID % shardCount`) acr
 
 For most use cases, `ShardCount: 1` (default) is sufficient and avoids cross-shard overhead.
 
+## Security
+
+The server is closed by default: it listens on `127.0.0.1:7474`, and it refuses
+to start on any other address until you give it tokens (or say `-auth off`).
+Using GoraphDB as a Go library is not affected; it opens no port.
+
+### Tokens
+
+```bash
+# Prints a new token once, and the token file entry for it (only a hash):
+graphdb-ui -new-token my-app:write
+
+# tokens.json: {"tokens": [{"name": "my-app", "role": "write", "sha256": "…"}]}
+graphdb-ui -db ./my-data.db -addr :7474 -auth-file tokens.json \
+  -tls-cert server.crt -tls-key server.key
+
+curl https://db.example.com:7474/api/cypher -H "Authorization: Bearer $TOKEN" \
+  -d '{"query": "MATCH (n) RETURN n LIMIT 10"}'
+```
+
+| Role | May do |
+|---|---|
+| `read` | Read queries, nodes, edges, statistics, metrics, cluster status |
+| `write` | `read`, plus change data, indexes and constraints |
+| `admin` | `write`, plus cluster membership, snapshots, compaction, settings, and query texts (statistics, slow and running queries, which it can also stop) |
+
+A `read` token cannot write through any Cypher endpoint: the query engine
+itself refuses. Add or revoke tokens by editing the file; the change applies
+within a second. Only `GET /api/health` and the console's static files need no
+token. In Go:
+
+```go
+client := goraphdb.New("https://db.example.com:7474", goraphdb.WithBearerToken(token))
+```
+
+### Securing a cluster
+
+Tokens protect the HTTP port. The Raft port needs certificates, or anyone who
+reaches it could join the conversation:
+
+```bash
+graphdb-ui -new-cluster-certs ./certs -hosts node1.example,node2.example,node3.example
+openssl rand -hex 32 > cluster-secret        # the same file on every node
+
+graphdb-ui ... -raft-addr :7000 -raft-advertise node1.example:7000 \
+  -auth-file tokens.json -cluster-token-file cluster-secret \
+  -cluster-ca certs/ca.crt -cluster-cert certs/node1.example.crt -cluster-key certs/node1.example.key
+```
+
+Every node needs the same token file. Turning cluster certificates on or off
+requires stopping all nodes: nodes with and without them cannot talk.
+
+### Flags
+
+| Flag | Meaning |
+|---|---|
+| `-auth-file FILE` | Require a token from this file on every request |
+| `-auth off` | Allow a public address without tokens. Anyone who reaches it can read and change everything |
+| `-tls-cert`, `-tls-key` | Serve HTTPS. Renewed files are picked up without a restart |
+| `-tls-ca FILE` | Extra CA to trust when this node calls other nodes |
+| `-cluster-ca`, `-cluster-cert`, `-cluster-key` | Mutual TLS for Raft (and gRPC in WAL mode) |
+| `-cluster-tls off` | Allow a public Raft address without certificates, for example inside a private network |
+| `-cluster-token-file FILE` | Secret the nodes present to each other; required in a cluster with `-auth-file` |
+| `-cors-origins LIST` | Other web origins that may call the API from a browser. By default only the console's own |
+
+**Upgrading:** a server that used the default `:7474` or another public address
+must now be given `-auth-file` or `-auth off`. Browser apps on another origin
+need `-cors-origins`.
+
+## Observability
+
+Always on, and cheap: in our load test (16 clients) reads and writes were as
+fast as before, within the noise of the measurement.
+
+| You want to know | Look at |
+|---|---|
+| Is it healthy? | Console **Overview**, `GET /api/health` |
+| Which statements cost the most? | Console **Queries**, `GET /api/queries/stats`. Statements that differ only in their values count as one |
+| What runs now, and how do I stop it? | Console **Queries → Running**, `GET /api/queries/running`, `DELETE /api/queries/running/{id}` |
+| Which queries were slow, and who sent them? | Console **Queries → Slow queries**, `GET /api/slow-queries`, the log |
+| How did it change over time? | Console **Metrics**: every 5 s for an hour, every minute for a day, in memory. For longer, Prometheus |
+
+In a cluster these are per node: add `?node=node2` to ask another one.
+
+### Prometheus and Grafana
+
+```yaml
+scrape_configs:
+  - job_name: goraphdb
+    authorization: { credentials_file: /etc/prometheus/goraphdb-token }  # a read token
+    static_configs: [{ targets: ["db.example.com:7474"] }]
+```
+
+- `deployment/monitoring/alerts.yml`: nine alert rules, such as no leader, a replica that falls behind, or a slow disk
+- `deployment/k8s/operator/config/monitoring/grafana-dashboard.json`: import it in Grafana
+
+The most useful metrics:
+
+| Metric | Meaning |
+|---|---|
+| `graphdb_query_duration_seconds{kind}` | Read and write latency (histogram) |
+| `graphdb_query_errors_total`, `graphdb_slow_queries_total` | Failed and slow statements |
+| `graphdb_http_requests_total{route,code}` | HTTP requests by route and status class |
+| `graphdb_log_sync_duration_seconds` | How long the disk takes to make a commit durable |
+| `graphdb_checkpoint_wait_seconds` | Time that writers waited for a checkpoint |
+| `graphdb_storage_file_bytes`, `graphdb_storage_free_bytes` | Database size, and unused space in it |
+| `graphdb_raft_has_leader`, `graphdb_raft_apply_lag` | Cluster health, and entries left to apply |
+| `graphdb_auth_refused_total` | Requests refused for a missing token or role |
+
+### Logs
+
+| Flag | Meaning |
+|---|---|
+| `-log-format json` | One JSON object per line. Default: `text` |
+| `-log-level LEVEL` | `debug` (includes every request), `info`, `warn` or `error` |
+| `-slow-query-ms N` | Slow-query threshold, 0 = off. Default: 100 |
+
+The level and the threshold can also be changed while the server runs, in the
+console's **Settings** or with `PUT /api/settings`. Requests that carry a W3C
+`traceparent` header have its trace ID in their log lines. Membership, index,
+settings and similar changes are logged with the token's name.
+
 ## Management UI
 
 GraphDB ships with a built-in web-based management console for exploring your data visually.
@@ -1192,13 +1301,21 @@ npm run deploy                              # build + deploy to goraphdb.com (Cl
 
 | Page | What it does |
 |---|---|
-| **Query** (`/query`) | Cypher editor with syntax highlighting (`⌘/Ctrl+Enter` to run). Results as a table, an interactive graph (hover to highlight neighbors, click to inspect properties, zoom/fit controls) or raw JSON. Example queries and history. |
-| **Explorer** (`/explorer`) | Paginated node list; click a node to see its properties and its neighborhood as a graph. |
-| **Indexes** (`/indexes`) | Create, drop and rebuild property indexes. |
-| **Overview** (`/dashboard`) | Node, relationship and shard counts, disk size, active indexes and cluster role. |
-| **Cluster** (`/cluster`) | Per-node role, health, stats and replication progress, refreshed automatically. |
-| **Metrics** (`/monitoring`) | Live query, cache, slow-query and error charts from the node's metrics. (The Prometheus endpoint itself is `/metrics`.) |
-| **Slow queries** (`/slow-queries`) | Queries over the slow-query threshold, with duration and row counts. |
+| **Overview** (`/dashboard`) | Health with what to do about problems, throughput, latency, size, and the statements that take the most time |
+| **Queries** (`/queries`) | Statistics per statement, running queries (with a stop button) and slow queries |
+| **Metrics** (`/monitoring`) | Charts of queries, storage, memory and Raft for up to 24 hours, each also as a table |
+| **Cluster** (`/cluster`) | Topology, how many nodes may still fail, state of each node, add and remove nodes, snapshot |
+| **Editor** (`/query`) | Cypher with suggestions, parameters, `EXPLAIN`/`PROFILE` as a tree, results as table, graph or JSON, CSV and JSON export, saved queries and history. `⌘/Ctrl+Enter` runs |
+| **Explorer** (`/explorer`) | Browse by label, follow relationships, create, edit, connect and delete |
+| **Schema** (`/schema`) | Map of labels and relationship types, properties, vectors, indexes and constraints |
+| **Settings** (`/settings`) | Access, slow-query threshold, log level, compaction |
+
+`⌘/Ctrl+K` searches pages, labels and saved queries. With `-auth-file` the
+console asks for a token, keeps it in the browser tab only, and shows what its
+role may do.
+
+Tests: `cd ui && npm test` for the logic, and `node test/console.mjs` (after
+`npm run build`; needs Chrome and Go) for the whole console against real servers.
 
 ### REST API
 

@@ -1,19 +1,11 @@
-import CodeMirror from '@uiw/react-codemirror'
-import { sql } from '@codemirror/lang-sql'
+import { useMemo, useRef } from 'react'
+import CodeMirror, { EditorState, EditorView, Prec, keymap, type Extension } from '@uiw/react-codemirror'
+import { SQLDialect } from '@codemirror/lang-sql'
 import { createTheme } from '@uiw/codemirror-themes'
 import { tags as t } from '@lezer/highlight'
-import { Play, Loader2, Eraser } from 'lucide-react'
+import type { Schema } from '../types'
 
-interface Props {
-  value: string
-  onChange: (val: string) => void
-  onExecute: () => void
-  loading?: boolean
-}
-
-const isMac = typeof navigator !== 'undefined' && /Mac|iPhone|iPad/.test(navigator.platform)
-
-export const goraphTheme = createTheme({
+const theme = createTheme({
   theme: 'dark',
   settings: {
     background: 'transparent',
@@ -30,69 +22,84 @@ export const goraphTheme = createTheme({
     { tag: [t.keyword, t.operatorKeyword], color: '#c4b5fd' },
     { tag: [t.string, t.special(t.string)], color: '#86efac' },
     { tag: [t.number, t.bool, t.null], color: '#fdba74' },
-    { tag: [t.function(t.variableName), t.typeName], color: '#67e3f9' },
-    { tag: [t.comment, t.lineComment, t.blockComment], color: '#5b616d', fontStyle: 'italic' },
+    { tag: [t.function(t.variableName), t.standard(t.name), t.typeName], color: '#67e3f9' },
+    { tag: [t.comment, t.lineComment], color: '#7a808d', fontStyle: 'italic' },
     { tag: [t.punctuation, t.bracket, t.operator], color: '#9097a4' },
-    { tag: [t.propertyName, t.attributeName], color: '#7dd3fc' },
-    { tag: t.variableName, color: '#eceef2' },
+    { tag: t.special(t.name), color: '#fdba74' },
+    { tag: t.name, color: '#eceef2' },
   ],
 })
 
-export default function QueryEditor({ value, onChange, onExecute, loading }: Props) {
+const KEYWORDS = 'MATCH OPTIONAL WHERE RETURN CREATE MERGE SET REMOVE DELETE DETACH ORDER BY ASC DESC LIMIT SKIP DISTINCT AS AND OR NOT IN IS WITH UNWIND UNION ALL ON CONTAINS STARTS ENDS EXPLAIN PROFILE EXISTS'.split(' ')
+const FUNCTIONS = 'count sum avg min max collect id type labels coalesce size vector vector.similarity.cosine vector.similarity.euclidean'.split(' ')
+
+const cypher = SQLDialect.define({
+  keywords: KEYWORDS.join(' ').toLowerCase(),
+  builtin: 'count sum avg min max collect id type labels coalesce size vector similarity cosine euclidean',
+  types: '',
+  specialVar: '$',
+  slashComments: true,
+  doubleQuotedStrings: true,
+  backslashEscapes: true,
+  operatorChars: '*+-%<>!=&|~^/',
+})
+
+const editorLook = EditorView.theme({
+  '.cm-tooltip': { background: '#131519', border: '1px solid #363a43', borderRadius: '8px', overflow: 'hidden' },
+  '.cm-tooltip-autocomplete > ul': { fontFamily: '"Geist Mono Variable", monospace', fontSize: '12px' },
+  '.cm-tooltip-autocomplete > ul > li[aria-selected]': { background: '#23262d', color: '#fff' },
+})
+
+/** Suggests labels after ":", types inside "[:", properties after ".", else keywords. */
+function completions(schema: Schema | null) {
+  const props = new Map<string, string>()
+  for (const l of schema?.labels ?? []) for (const p of l.properties) if (!props.has(p.name)) props.set(p.name, p.types.join(' or '))
+  for (const v of schema?.vectors ?? []) props.set(v.property, `vector, ${v.dimensions}`)
+  const labels = (schema?.labels ?? []).map((l) => ({ label: l.name, type: 'class', detail: 'label' }))
+  const types = (schema?.relationships ?? []).map((r) => ({ label: r.type, type: 'type', detail: 'relationship' }))
+  const names = [...props].map(([label, detail]) => ({ label, detail, type: 'property' }))
+  const words = [...KEYWORDS.map((k) => ({ label: k, type: 'keyword', boost: 1 })), ...FUNCTIONS.map((f) => ({ label: f, type: 'function', apply: `${f}(` }))]
+  return (ctx: any) => {
+    const rel = ctx.matchBefore(/\[\w*:[\w|]*/)
+    if (rel) return { from: ctx.matchBefore(/\w*$/)?.from ?? ctx.pos, options: types }
+    const lab = ctx.matchBefore(/(\(\w*|\b\w+|\)):\w*/)
+    if (lab) return { from: ctx.matchBefore(/\w*$/)?.from ?? ctx.pos, options: labels }
+    const prop = ctx.matchBefore(/\b[A-Za-z_]\w*\.\w*/)
+    if (prop) return { from: ctx.matchBefore(/\w*$/)?.from ?? ctx.pos, options: names }
+    const word = ctx.matchBefore(/\w+/)
+    return word || ctx.explicit ? { from: word?.from ?? ctx.pos, options: words } : null
+  }
+}
+
+// A new object on every render would reset the editor on every keystroke.
+const SETUP = { foldGutter: false }
+
+interface Props {
+  value: string
+  onChange: (v: string) => void
+  onRun: () => void
+  schema: Schema | null
+}
+
+export default function QueryEditor({ value, onChange, onRun, schema }: Props) {
+  const run = useRef(onRun)
+  run.current = onRun
+  const extensions = useMemo<Extension[]>(
+    () => {
+      // The library recognizes a source by identity: create it once.
+      const data = [{ autocomplete: completions(schema), commentTokens: { line: '//' } }]
+      return [
+      cypher.language,
+      EditorState.languageData.of(() => data),
+      Prec.highest(keymap.of([{ key: 'Mod-Enter', run: () => (run.current(), true) }])),
+      EditorView.lineWrapping,
+      EditorView.contentAttributes.of({ 'aria-label': 'Cypher query' }),
+      editorLook,
+      ]
+    },
+    [schema],
+  )
   return (
-    <div className="card overflow-hidden focus-within:border-slate-700 transition-colors">
-      <div className="flex items-center justify-between h-10 px-3 border-b border-slate-800 bg-slate-925/60">
-        <div className="flex items-center gap-2">
-          <span className="badge border-violet-400/25 bg-violet-400/10 text-violet-300 font-mono">cypher</span>
-          <span className="text-[12px] text-slate-500">Query</span>
-        </div>
-        <div className="flex items-center gap-1.5">
-          <button
-            type="button"
-            onClick={() => onChange('')}
-            className="icon-btn w-7 h-7"
-            aria-label="Clear editor"
-            title="Clear editor"
-          >
-            <Eraser className="w-3.5 h-3.5" />
-          </button>
-          <button onClick={onExecute} disabled={loading} className="btn-accent h-7 pl-2.5 pr-2">
-            {loading ? (
-              <Loader2 className="w-3.5 h-3.5 animate-spin" />
-            ) : (
-              <Play className="w-3.5 h-3.5 fill-current" />
-            )}
-            {loading ? 'Running' : 'Run'}
-            <span className="ml-1 hidden sm:inline-flex items-center gap-0.5 rounded bg-slate-950/15 px-1 font-mono text-[10px]">
-              {isMac ? '⌘' : 'Ctrl'} ↵
-            </span>
-          </button>
-        </div>
-      </div>
-      <div
-        className="py-1"
-        onKeyDown={(e) => {
-          if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
-            e.preventDefault()
-            onExecute()
-          }
-        }}
-      >
-        <CodeMirror
-          value={value}
-          onChange={onChange}
-          minHeight="120px"
-          maxHeight="260px"
-          theme={goraphTheme}
-          extensions={[sql()]}
-          placeholder="MATCH (n:Person)-[:FOLLOWS]->(m) RETURN n, m LIMIT 25"
-          basicSetup={{
-            lineNumbers: true,
-            foldGutter: false,
-            highlightActiveLine: true,
-          }}
-        />
-      </div>
-    </div>
+    <CodeMirror value={value} onChange={onChange} minHeight="120px" maxHeight="300px" theme={theme} extensions={extensions} placeholder="MATCH (n:Person)-[:FOLLOWS]->(m) RETURN n, m LIMIT 25" basicSetup={SETUP} />
   )
 }

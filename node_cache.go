@@ -29,6 +29,8 @@ type cacheShard struct {
 	tail       *lruEntry // least recently used
 	budget     int64     // per-shard byte budget
 	totalBytes int64     // current estimated bytes used
+	hits       uint64
+	misses     uint64
 }
 
 // lruEntry is a doubly-linked list node in the LRU chain.
@@ -98,10 +100,24 @@ func (nc *nodeCache) Get(id NodeID) *Node {
 
 	entry, ok := s.items[id]
 	if !ok {
+		s.misses++
 		return nil
 	}
+	s.hits++
 	s.moveToFront(entry)
 	return copyNode(entry.node)
+}
+
+// HitsMisses returns how many lookups the cache answered and did not answer.
+func (nc *nodeCache) HitsMisses() (hits, misses uint64) {
+	for i := range nc.shards {
+		s := &nc.shards[i]
+		s.mu.Lock()
+		hits += s.hits
+		misses += s.misses
+		s.mu.Unlock()
+	}
+	return hits, misses
 }
 
 // Put adds or updates a node in the cache. The node is deep-copied before

@@ -213,7 +213,15 @@ func (r *GoraphDBClusterReconciler) buildEntrypointScript(cluster *goraphdbv1alp
 set -e
 
 echo "Starting GoraphDB in standalone mode..."
-exec /usr/local/bin/graphdb-ui \
+# Newer servers refuse to listen on a public address without tokens and
+# cluster certificates (design 0002). The operator does not manage those yet,
+# so keep the previous behaviour; access is limited by the cluster's network.
+SECURITY=""
+if /usr/local/bin/graphdb-ui -h 2>&1 | grep -q -- "-cluster-tls"; then
+  SECURITY="-auth off"
+fi
+
+exec /usr/local/bin/graphdb-ui ${SECURITY} \
   -db /data/db \
   -addr ":%d" \
   -shards %d
@@ -290,7 +298,15 @@ echo "  gRPC:      ${GRPC_ADDR}"
 echo "  HTTP:      ${HTTP_ADDR}"
 echo "  Peers:     ${PEERS}"
 
-exec /usr/local/bin/graphdb-ui \
+# Newer servers refuse to listen on a public address without tokens and
+# cluster certificates (design 0002). The operator does not manage those yet,
+# so keep the previous behaviour; access is limited by the cluster's network.
+SECURITY=""
+if /usr/local/bin/graphdb-ui -h 2>&1 | grep -q -- "-cluster-tls"; then
+  SECURITY="-auth off"
+fi
+
+exec /usr/local/bin/graphdb-ui ${SECURITY} \
   -db /data/db \
   -addr "${HTTP_ADDR}" \
   -shards %[8]d \

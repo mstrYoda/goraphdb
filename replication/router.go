@@ -72,6 +72,7 @@ type Router struct {
 	mu             sync.RWMutex
 	leaderHTTPAddr string // HTTP address of the leader for write forwarding
 	httpClient     *http.Client
+	nodeToken      string // presented to other nodes ("" = none)
 	// resolveLeader, if set, looks the leader's HTTP address up on demand
 	// (Raft mode: members and their addresses can change at runtime).
 	resolveLeader func() string
@@ -97,6 +98,14 @@ func WithLeaderHTTPAddr(addr string) RouterOption {
 // WithRouterLogger sets the logger for the router.
 func WithRouterLogger(l *slog.Logger) RouterOption {
 	return func(r *Router) { r.log = l }
+}
+
+// WithPeerAuth sets the secret and the transport for requests to the leader.
+func WithPeerAuth(nodeToken string, transport http.RoundTripper) RouterOption {
+	return func(r *Router) {
+		r.nodeToken = nodeToken
+		r.httpClient.Transport = transport
+	}
 }
 
 // NewRouter creates a query router for the given database.
@@ -474,6 +483,7 @@ func (r *Router) forwardCypherQuery(ctx context.Context, req CypherQueryRequest)
 	// The leader executes it; it must not bounce the query back.
 	httpReq.Header.Set("X-Graphdb-Read-Consistency", "stale")
 
+	r.authorize(httpReq)
 	resp, err := r.httpClient.Do(httpReq)
 	if err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrForwardFailed, err)
@@ -518,8 +528,20 @@ func (r *Router) forwardIndexOp(op, propName string) error {
 	return err
 }
 
+func (r *Router) authorize(req *http.Request) {
+	if r.nodeToken != "" {
+		req.Header.Set("Authorization", "Bearer "+r.nodeToken)
+	}
+}
+
 func (r *Router) postJSON(url string, body []byte) (*writeOpResponse, error) {
-	resp, err := r.httpClient.Post(url, "application/json", bytes.NewReader(body))
+	req, err := http.NewRequest(http.MethodPost, url, bytes.NewReader(body))
+	if err != nil {
+		return nil, fmt.Errorf("router: create request: %w", err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	r.authorize(req)
+	resp, err := r.httpClient.Do(req)
 	if err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrForwardFailed, err)
 	}

@@ -5,8 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
-	"net/http/httputil"
-	"net/url"
 	"strconv"
 	"strings"
 
@@ -212,15 +210,5 @@ func (s *Server) proxyToLeader(w http.ResponseWriter, r *http.Request) {
 		writeError(w, 503, "no leader known for a linearizable read; retry, or use X-Graphdb-Read-Consistency: stale")
 		return
 	}
-	target, err := url.Parse(addr)
-	if err != nil {
-		writeError(w, 500, "bad leader address: "+err.Error())
-		return
-	}
-	p := httputil.NewSingleHostReverseProxy(target)
-	p.ErrorHandler = func(w http.ResponseWriter, _ *http.Request, err error) {
-		writeError(w, 503, "proxy to leader failed: "+err.Error())
-	}
-	r.Header.Set(headerProxied, "1")
-	p.ServeHTTP(w, r)
+	s.proxyTo(w, r, addr, "leader")
 }

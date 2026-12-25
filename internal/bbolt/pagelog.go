@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"sync"
+	"time"
 
 	berrors "github.com/mstrYoda/goraphdb/internal/bbolt/errors"
 	"github.com/mstrYoda/goraphdb/internal/bbolt/internal/common"
@@ -337,9 +338,11 @@ func (l *pageLog) commit(txid common.Txid, meta []byte) error {
 	if err := pwrite(s.f, rec, s.off); err != nil {
 		return err
 	}
+	start := time.Now()
 	if err := syncData(s.f); err != nil {
 		return l.fail(err)
 	}
+	l.db.observed(ObserveSync, start)
 	if err := pwrite(l.db.file, meta, int64(metaID)*int64(l.db.pageSize)); err != nil {
 		return l.fail(err)
 	}
@@ -372,6 +375,12 @@ func (s *segment) reserve(n int64) error {
 	return nil
 }
 
+func (db *DB) observed(op ObserveOp, start time.Time) {
+	if db.observe != nil {
+		db.observe(op, time.Since(start))
+	}
+}
+
 // rotate switches segments when the active one is full and starts the
 // checkpoint that frees the full one.
 func (l *pageLog) rotate(txid common.Txid) {
@@ -388,9 +397,11 @@ func (l *pageLog) rotate(txid common.Txid) {
 		if s.off < 4*l.limit {
 			return
 		}
+		start := time.Now()
 		for !next.free && l.err == nil {
 			l.cond.Wait()
 		}
+		l.db.observed(ObserveCheckpointWait, start)
 	}
 	if l.err != nil {
 		return // the next commit reports it
@@ -408,10 +419,12 @@ func (l *pageLog) checkpoint(s *segment, txid common.Txid, epoch uint64) {
 	if l.failure() != nil {
 		return
 	}
+	start := time.Now()
 	if err := syncData(l.db.file); err != nil {
 		_ = l.fail(err)
 		return
 	}
+	l.db.observed(ObserveCheckpoint, start)
 	l.setSynced(txid)
 	s.epoch, s.off = epoch, segDataStart
 	if err := l.writeHeader(s); err != nil {

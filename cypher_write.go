@@ -630,26 +630,22 @@ func (db *DB) CypherCreate(ctx context.Context, query string) (*CypherCreateResu
 		if parsed.write == nil {
 			return nil, fmt.Errorf("cypher exec: expected a CREATE query")
 		}
-		if parsed, err = parsed.bind(db, nil); err != nil {
+		bound, err := parsed.bind(db, nil)
+		if err != nil {
 			return nil, err
 		}
-		w := parsed.write
+		w := bound.write
 		if w.Explain == ExplainOnly {
 			return &CypherCreateResult{}, nil
 		}
 
 		start := time.Now()
 		result, err := db.executeCreate(ctx, w)
-		elapsed := time.Since(start)
-
-		if db.metrics != nil {
-			db.metrics.QueriesTotal.Add(1)
-			db.metrics.recordQueryDuration(elapsed)
-			if err != nil {
-				db.metrics.QueryErrorTotal.Add(1)
-			}
+		rows := 0
+		if result != nil {
+			rows = len(result.Rows)
 		}
-
+		db.observeQuery(ctx, query, parsed, start, rows, err)
 		return result, err
 	})
 }

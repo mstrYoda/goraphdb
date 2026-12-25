@@ -56,7 +56,10 @@ func main() {
 		noRepProbe     = flag.Bool("no-rep-probe", false, "Disable replication lag probing")
 		noIndexes      = flag.Bool("no-indexes", false, "Skip index creation (test unindexed performance)")
 	)
+	token := flag.String("token", os.Getenv("GORAPHDB_TOKEN"), "Token for servers with authentication (default: $GORAPHDB_TOKEN)")
+
 	flag.Parse()
+	useToken(*token)
 
 	targets := strings.Split(*targetsStr, ",")
 	for i := range targets {

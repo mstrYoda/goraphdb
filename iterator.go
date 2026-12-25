@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"sort"
+	"time"
 
 	bolt "github.com/mstrYoda/goraphdb/internal/bbolt"
 )
@@ -65,16 +66,25 @@ func (db *DB) CypherStreamWithParams(ctx context.Context, query string, params m
 		if parsed.isWrite() {
 			return nil, fmt.Errorf("graphdb: CypherStream does not support write queries")
 		}
-		if parsed, err = parsed.bind(db, params); err != nil {
+		start := time.Now()
+		bound, err := parsed.bind(db, params)
+		if err != nil {
+			db.observeQuery(ctx, query, parsed, start, 0, err)
 			return nil, err
 		}
 
-		// NOTE: the context is not cancelled here because the iterator may
-		// outlive this function. It ends when the timeout expires or the
-		// parent context is cancelled, which is the desired behavior.
+		// The iterator outlives this function; closing it cancels ctx.
 		ctx, cancel := db.governor.wrapContext(ctx)
-		_ = cancel
-		return db.buildIterator(ctx, parsed.read)
+		it, err := db.buildIterator(ctx, bound.read)
+		if err != nil {
+			cancel()
+			db.observeQuery(ctx, query, parsed, start, 0, err)
+			return nil, err
+		}
+		return &observedIterator{RowIterator: it, done: func(rows int, err error) {
+			cancel()
+			db.observeQuery(ctx, query, parsed, start, rows, err)
+		}}, nil
 	})
 }
 
@@ -126,6 +136,33 @@ func (db *DB) buildIterator(ctx context.Context, q *CypherQuery) (RowIterator, e
 	}
 }
 
+// observedIterator records a streamed query when it is closed. The duration
+// includes the time the caller took to read the rows.
+type observedIterator struct {
+	RowIterator
+	rows   int
+	closed bool
+	done   func(rows int, err error)
+}
+
+func (it *observedIterator) Next() bool {
+	ok := it.RowIterator.Next()
+	if ok {
+		it.rows++
+	}
+	return ok
+}
+
+func (it *observedIterator) Close() {
+	if it.closed {
+		return
+	}
+	it.closed = true
+	err := it.RowIterator.Err()
+	it.RowIterator.Close()
+	it.done(it.rows, err)
+}
+
 // ---------------------------------------------------------------------------
 // Node-match streaming iterator
 // ---------------------------------------------------------------------------
@@ -154,12 +191,15 @@ func (db *DB) buildNodeMatchIterator(ctx context.Context, q *CypherQuery) (RowIt
 	}
 
 	// Streaming path: build a scanIterator that lazily reads nodes.
-	return db.newNodeScanIterator(q, nodePat, varName, columns)
+	return db.newNodeScanIterator(ctx, q, nodePat, varName, columns)
 }
 
 // nodeScanIterator lazily scans nodes from bbolt, applying filters and
 // projecting RETURN expressions one row at a time.
 type nodeScanIterator struct {
+	ctx     context.Context
+	scanned int
+	fresh   bool // the cursor is not positioned yet
 	db      *DB
 	q       *CypherQuery
 	nodePat NodePattern
@@ -178,7 +218,7 @@ type nodeScanIterator struct {
 	curTx    *bolt.Tx
 }
 
-func (db *DB) newNodeScanIterator(q *CypherQuery, nodePat NodePattern, varName string, columns []string) (RowIterator, error) {
+func (db *DB) newNodeScanIterator(ctx context.Context, q *CypherQuery, nodePat NodePattern, varName string, columns []string) (RowIterator, error) {
 	// Use index-first candidates when an index handles the pattern; otherwise
 	// stream bbolt node buckets lazily.
 	candidates, err := db.resolveNodeCandidates(q, nodePat, varName)
@@ -217,6 +257,7 @@ func (db *DB) newNodeScanIterator(q *CypherQuery, nodePat NodePattern, varName s
 	}
 
 	it := &nodeScanIterator{
+		ctx:     ctx,
 		db:      db,
 		q:       q,
 		nodePat: nodePat,
@@ -260,6 +301,16 @@ func (it *nodeScanIterator) advanceShard() {
 	c := b.Cursor()
 	it.cursor = c
 	it.curTx = tx
+	it.fresh = true
+}
+
+// step returns the next entry of the current shard.
+func (it *nodeScanIterator) step() (k, v []byte) {
+	if it.fresh {
+		it.fresh = false
+		return it.cursor.First()
+	}
+	return it.cursor.Next()
 }
 
 func (it *nodeScanIterator) Next() bool {
@@ -271,13 +322,12 @@ func (it *nodeScanIterator) Next() bool {
 	}
 
 	for it.cursor != nil {
-		var k, v []byte
-		if it.row == nil && it.emitted == 0 {
-			// First call — seek to beginning.
-			k, v = it.cursor.First()
-		} else {
-			k, v = it.cursor.Next()
+		if it.scanned++; it.scanned%256 == 0 {
+			if it.err = it.ctx.Err(); it.err != nil {
+				return false
+			}
 		}
+		k, v := it.step()
 
 		for k == nil {
 			// Move to next shard.
@@ -290,7 +340,7 @@ func (it *nodeScanIterator) Next() bool {
 			if it.cursor == nil {
 				return false
 			}
-			k, v = it.cursor.First()
+			k, v = it.step()
 		}
 
 		// Decode and filter.

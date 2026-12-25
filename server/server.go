@@ -16,6 +16,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	graphdb "github.com/mstrYoda/goraphdb"
@@ -88,6 +89,25 @@ type Server struct {
 	// readConsistency is the default read mode in Raft replication mode
 	// ("" = leader). See consistency.go.
 	readConsistency string
+
+	// Authentication and origin checks, see auth.go.
+	auth           Authenticator // nil = everyone may do everything
+	nodeToken      string
+	peerTransport  http.RoundTripper
+	allowedOrigins []string
+	localOnly      bool
+
+	// Observability, see observe.go.
+	routeTable  map[string]*route // by mux pattern
+	cypherRoute *route
+	noRoute     *route
+	inFlight    atomic.Int64
+	authRefused atomic.Uint64
+	running     runningQueries
+	schema      schemaCache
+	compacting  atomic.Bool
+	history     history
+	logLevel    *slog.LevelVar
 }
 
 // New creates a ready-to-use Server.
@@ -96,6 +116,11 @@ func New(db *graphdb.DB, uiDir string) *Server {
 		db:    db,
 		uiDir: uiDir,
 		stmts: make(map[string]*graphdb.PreparedQuery),
+
+		routeTable:    make(map[string]*route),
+		noRoute:       &route{pattern: "none", role: RoleRead},
+		running:       runningQueries{m: make(map[uint64]*runningQuery)},
+		peerTransport: http.DefaultTransport,
 	}
 	s.mux = http.NewServeMux()
 	s.routes()
@@ -114,22 +139,42 @@ func (s *Server) SetCluster(c ClusterInfoProvider) {
 	s.cluster = c
 }
 
-// ServeHTTP implements http.Handler with CORS headers.
-func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+// serve checks and answers a request.
+func (s *Server) serve(w http.ResponseWriter, r *http.Request, rt *route) {
 	// Browsers send Origin on cross-origin requests; non-browser API clients
 	// do not need the CORS response headers and benefit from the smaller
 	// response/header allocation footprint.
-	if r.Header.Get("Origin") != "" {
+	if s.localOnly && !localHost(r.Host) {
+		writeError(w, http.StatusForbidden, "this server has no authentication and only answers on localhost")
+		return
+	}
+	if origin := r.Header.Get("Origin"); origin != "" {
+		if !s.originAllowed(r, origin) {
+			writeError(w, http.StatusForbidden, "requests from this web origin are not allowed (see -cors-origins)")
+			return
+		}
 		h := w.Header()
-		h.Set("Access-Control-Allow-Origin", "*")
+		h.Set("Access-Control-Allow-Origin", origin)
+		h.Add("Vary", "Origin")
 		h.Set("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS")
-		h.Set("Access-Control-Allow-Headers", "Content-Type, "+HeaderWriteDurability+", "+HeaderReadConsistency+", "+HeaderMinIndex+", "+HeaderIncludeGraph)
+		h.Set("Access-Control-Allow-Headers", "Content-Type, Authorization, "+HeaderWriteDurability+", "+HeaderReadConsistency+", "+HeaderMinIndex+", "+HeaderIncludeGraph)
 		h.Set("Access-Control-Expose-Headers", HeaderIndex)
 	}
 	if r.Method == http.MethodOptions {
 		return
 	}
-	w, r, ok := s.withRequestOptions(w, r)
+	r, ok := s.authorize(w, r, rt)
+	if !ok {
+		return
+	}
+	if rt.local && s.proxyToNode(w, r) {
+		return
+	}
+	if rt.audit {
+		sw, audited := w.(*statusWriter), r // both are replaced below
+		defer func() { auditLog(audited, sw.code) }()
+	}
+	w, r, ok = s.withRequestOptions(w, r)
 	if !ok {
 		return
 	}
@@ -149,62 +194,100 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 // Routes
 // ---------------------------------------------------------------------------
 
+// handle registers a route together with the role it needs.
+func (s *Server) handle(role Role, pattern string, h http.HandlerFunc) {
+	s.route(role, pattern, h)
+}
+
+func (s *Server) route(role Role, pattern string, h http.HandlerFunc) *route {
+	rt := &route{pattern: pattern, role: role}
+	s.routeTable[pattern] = rt
+	s.mux.HandleFunc(pattern, h)
+	return rt
+}
+
+// handleLocal registers a route that describes one node: ?node=ID asks
+// another member of the cluster.
+func (s *Server) handleLocal(role Role, pattern string, h http.HandlerFunc) {
+	s.route(role, pattern, h).local = true
+}
+
+// handleAudited registers a route whose use is logged with the caller's name.
+func (s *Server) handleAudited(role Role, pattern string, h http.HandlerFunc) *route {
+	rt := s.route(role, pattern, h)
+	rt.audit = true
+	return rt
+}
+
 func (s *Server) routes() {
+	s.handle(RoleRead, "GET /api/whoami", s.handleWhoAmI)
+
 	// Stats
-	s.mux.HandleFunc("GET /api/stats", s.handleStats)
+	s.handle(RoleRead, "GET /api/stats", s.handleStats)
 
 	// Indexes
-	s.mux.HandleFunc("GET /api/indexes", s.handleListIndexes)
-	s.mux.HandleFunc("POST /api/indexes", s.handleCreateIndex)
-	s.mux.HandleFunc("DELETE /api/indexes/{name}", s.handleDropIndex)
-	s.mux.HandleFunc("POST /api/indexes/{name}/reindex", s.handleReIndex)
+	s.handle(RoleRead, "GET /api/schema", s.handleSchema)
+	s.handle(RoleRead, "GET /api/indexes", s.handleListIndexes)
+	s.handleAudited(RoleWrite, "POST /api/indexes", s.handleCreateIndex)
+	s.handleAudited(RoleWrite, "DELETE /api/indexes/{name}", s.handleDropIndex)
+	s.handleAudited(RoleWrite, "POST /api/indexes/{name}/reindex", s.handleReIndex)
 
 	// Cypher
-	s.mux.HandleFunc("POST /api/cypher", s.handleCypher)
-	s.mux.HandleFunc("POST /api/cypher/binary", s.handleCypher)
-	s.mux.HandleFunc("POST /api/cypher/batch", s.handleCypherBatch)
-	s.mux.HandleFunc("POST /api/cypher/stream", s.handleCypherStream)
-	s.mux.HandleFunc("POST /api/cypher/prepare", s.handleCypherPrepare)
-	s.mux.HandleFunc("POST /api/cypher/execute", s.handleCypherExecute)
-	s.mux.HandleFunc("GET /api/cache/stats", s.handleCacheStats)
+	s.cypherRoute = s.route(RoleRead, "POST /api/cypher", s.handleCypher)
+	s.handle(RoleRead, "POST /api/cypher/binary", s.handleCypher)
+	s.handle(RoleRead, "POST /api/cypher/batch", s.handleCypherBatch)
+	s.handle(RoleRead, "POST /api/cypher/stream", s.handleCypherStream)
+	s.handle(RoleRead, "POST /api/cypher/prepare", s.handleCypherPrepare)
+	s.handle(RoleRead, "POST /api/cypher/execute", s.handleCypherExecute)
+	s.handle(RoleRead, "GET /api/cache/stats", s.handleCacheStats)
 
 	// Nodes
-	s.mux.HandleFunc("GET /api/nodes", s.handleListNodes)
-	s.mux.HandleFunc("GET /api/nodes/cursor", s.handleListNodesCursor)
-	s.mux.HandleFunc("GET /api/nodes/{id}", s.handleGetNode)
-	s.mux.HandleFunc("GET /api/nodes/{id}/neighborhood", s.handleNodeNeighborhood)
-	s.mux.HandleFunc("POST /api/nodes", s.handleCreateNode)
-	s.mux.HandleFunc("PUT /api/nodes/{id}", s.handleUpdateNode)
-	s.mux.HandleFunc("DELETE /api/nodes/{id}", s.handleDeleteNode)
+	s.handle(RoleRead, "GET /api/nodes", s.handleListNodes)
+	s.handle(RoleRead, "GET /api/nodes/cursor", s.handleListNodesCursor)
+	s.handle(RoleRead, "GET /api/nodes/{id}", s.handleGetNode)
+	s.handle(RoleRead, "GET /api/nodes/{id}/neighborhood", s.handleNodeNeighborhood)
+	s.handle(RoleWrite, "POST /api/nodes", s.handleCreateNode)
+	s.handle(RoleWrite, "PUT /api/nodes/{id}", s.handleUpdateNode)
+	s.handle(RoleWrite, "DELETE /api/nodes/{id}", s.handleDeleteNode)
 
 	// Edges
-	s.mux.HandleFunc("POST /api/edges", s.handleCreateEdge)
-	s.mux.HandleFunc("GET /api/edges/cursor", s.handleListEdgesCursor)
-	s.mux.HandleFunc("DELETE /api/edges/{id}", s.handleDeleteEdge)
+	s.handle(RoleWrite, "POST /api/edges", s.handleCreateEdge)
+	s.handle(RoleRead, "GET /api/edges/cursor", s.handleListEdgesCursor)
+	s.handle(RoleWrite, "DELETE /api/edges/{id}", s.handleDeleteEdge)
 
 	// Unique Constraints
-	s.mux.HandleFunc("GET /api/constraints", s.handleListConstraints)
-	s.mux.HandleFunc("POST /api/constraints", s.handleCreateConstraint)
-	s.mux.HandleFunc("DELETE /api/constraints", s.handleDropConstraint)
+	s.handle(RoleRead, "GET /api/constraints", s.handleListConstraints)
+	s.handleAudited(RoleWrite, "POST /api/constraints", s.handleCreateConstraint)
+	s.handleAudited(RoleWrite, "DELETE /api/constraints", s.handleDropConstraint)
 
 	// Cluster & Health
-	s.mux.HandleFunc("POST /api/write", s.handleForwardedWrite)
-	s.mux.HandleFunc("GET /api/cluster", s.handleClusterStatus)
-	s.mux.HandleFunc("GET /api/cluster/nodes", s.handleClusterNodes)
-	s.mux.HandleFunc("GET /api/cluster/checksum", s.handleClusterChecksum)
-	s.mux.HandleFunc("GET /api/cluster/members", s.handleClusterMembers)
-	s.mux.HandleFunc("POST /api/cluster/join", s.handleClusterJoin)
-	s.mux.HandleFunc("DELETE /api/cluster/members/{id}", s.handleClusterLeave)
-	s.mux.HandleFunc("POST /api/cluster/snapshot", s.handleClusterSnapshot)
-	s.mux.HandleFunc("GET /api/health", s.handleHealth)
+	s.handle(roleNode, "POST /api/write", s.handleForwardedWrite)
+	s.handle(RoleRead, "GET /api/cluster", s.handleClusterStatus)
+	s.handle(RoleRead, "GET /api/cluster/nodes", s.handleClusterNodes)
+	s.handle(RoleRead, "GET /api/cluster/checksum", s.handleClusterChecksum)
+	s.handle(RoleRead, "GET /api/cluster/members", s.handleClusterMembers)
+	s.handleAudited(RoleAdmin, "POST /api/cluster/join", s.handleClusterJoin)
+	s.handleAudited(RoleAdmin, "DELETE /api/cluster/members/{id}", s.handleClusterLeave)
+	s.handleAudited(RoleAdmin, "POST /api/cluster/snapshot", s.handleClusterSnapshot)
+	s.handle(RolePublic, "GET /api/health", s.handleHealth)
 
 	// Metrics & Observability
-	s.mux.HandleFunc("GET /metrics", s.handleMetrics)
-	s.mux.HandleFunc("GET /api/metrics", s.handleMetricsJSON)
-	s.mux.HandleFunc("GET /api/slow-queries", s.handleSlowQueries)
+	s.handleLocal(RoleRead, "GET /metrics", s.handleMetrics)
+	s.handleLocal(RoleRead, "GET /api/metrics", s.handleMetricsJSON)
+	s.handleLocal(RoleRead, "GET /api/metrics/history", s.handleHistory)
+	// Query texts can contain data.
+	s.handleLocal(RoleAdmin, "GET /api/slow-queries", s.handleSlowQueries)
+	s.handleLocal(RoleAdmin, "GET /api/queries/stats", s.handleQueryStats)
+	s.handleAudited(RoleAdmin, "DELETE /api/queries/stats", s.handleResetQueryStats).local = true
+	s.handleLocal(RoleAdmin, "GET /api/queries/running", s.handleRunning)
+	s.handleAudited(RoleAdmin, "DELETE /api/queries/running/{id}", s.handleStopQuery).local = true
+	s.handleAudited(RoleAdmin, "POST /api/compact", s.handleCompact).local = true
+	s.handleLocal(RoleRead, "GET /api/settings", s.handleSettings)
+	s.handleAudited(RoleAdmin, "PUT /api/settings", s.handleChangeSettings).local = true
 
 	// SPA fallback — must be last.
 	if s.uiDir != "" {
+		s.routeTable["/"] = &route{pattern: "/", role: RolePublic} // static files; the data behind them needs a token
 		s.mux.Handle("/", s.spaHandler())
 	}
 }
@@ -218,6 +301,14 @@ func (s *Server) spaHandler() http.Handler {
 	fileServer := http.FileServer(fsys)
 
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// The console holds a token: load nothing from elsewhere, and do not
+		// let other sites frame it.
+		h := w.Header()
+		h.Set("Content-Security-Policy", "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'")
+		h.Set("X-Content-Type-Options", "nosniff")
+		h.Set("X-Frame-Options", "DENY")
+		h.Set("Referrer-Policy", "no-referrer")
+
 		// Try to open the requested path as a static file.
 		p := r.URL.Path
 		if p == "/" {
@@ -336,6 +427,37 @@ type cypherResponse struct {
 	Graph      *graphData       `json:"graph,omitempty" msgpack:"graph,omitempty"`
 	RowCount   int              `json:"rowCount" msgpack:"rowCount"`
 	ExecTimeMs float64          `json:"execTimeMs" msgpack:"execTimeMs"`
+	Plan       *planJSON        `json:"plan,omitempty" msgpack:"plan,omitempty"` // EXPLAIN and PROFILE
+}
+
+// planJSON is a query plan in a response.
+type planJSON struct {
+	Profile bool      `json:"profile" msgpack:"profile"`
+	Root    *planNode `json:"root" msgpack:"root"`
+}
+
+type planNode struct {
+	Operator  string      `json:"operator" msgpack:"operator"`
+	Details   string      `json:"details,omitempty" msgpack:"details,omitempty"`
+	EstRows   int         `json:"est_rows" msgpack:"est_rows"`
+	Rows      int         `json:"rows" msgpack:"rows"`
+	ElapsedMs float64     `json:"elapsed_ms" msgpack:"elapsed_ms"`
+	Children  []*planNode `json:"children,omitempty" msgpack:"children,omitempty"`
+}
+
+func planOf(p *graphdb.QueryPlan) *planJSON {
+	if p == nil || p.Root == nil {
+		return nil
+	}
+	var conv func(n *graphdb.PlanNode) *planNode
+	conv = func(n *graphdb.PlanNode) *planNode {
+		out := &planNode{Operator: string(n.Operator), Details: n.Details, EstRows: n.EstRows, Rows: n.ActualRows, ElapsedMs: float64(n.ElapsedTime.Microseconds()) / 1000}
+		for _, c := range n.Children {
+			out.Children = append(out.Children, conv(c))
+		}
+		return out
+	}
+	return &planJSON{Profile: p.Profile, Root: conv(p.Root)}
 }
 
 // shouldIncludeGraph reports whether the request opted into the visualization
@@ -398,10 +520,15 @@ func (s *Server) writeCypherResult(w http.ResponseWriter, r *http.Request, resul
 			Graph:      graph,
 			RowCount:   len(rows),
 			ExecTimeMs: execTimeMs,
+			Plan:       planOf(result.Plan),
 		}
 		w.Header().Set("Content-Type", "application/x-msgpack")
 		w.WriteHeader(http.StatusOK)
 		_ = msgpack.NewEncoder(w).Encode(resp)
+		return
+	}
+	if result.Plan != nil {
+		writeJSON(w, 200, cypherResponse{Columns: cols, Rows: rows, Graph: graph, RowCount: len(rows), ExecTimeMs: execTimeMs, Plan: planOf(result.Plan)})
 		return
 	}
 	bufPtr := jsonBytesPool.Get().(*[]byte)
@@ -417,6 +544,7 @@ func (s *Server) writeCypherResult(w http.ResponseWriter, r *http.Request, resul
 			Graph:      graph,
 			RowCount:   len(rows),
 			ExecTimeMs: execTimeMs,
+			Plan:       planOf(result.Plan),
 		}
 		writeJSON(w, 200, resp)
 		return
@@ -434,6 +562,8 @@ type graphNode struct {
 	ID    uint64         `json:"id" msgpack:"id"`
 	Props map[string]any `json:"props" msgpack:"props"`
 	Label string         `json:"label" msgpack:"label"` // display label derived from props
+
+	Labels []string `json:"labels,omitempty" msgpack:"labels,omitempty"`
 }
 
 type graphEdge struct {
@@ -488,11 +618,13 @@ func (s *Server) handleCypher(w http.ResponseWriter, r *http.Request) {
 
 	start := time.Now()
 
-	result, err := s.runCypher(r.Context(), query, params)
+	ctx := s.track(r, query)
+	defer ctx.done()
+	result, err := s.runCypher(ctx, query, params)
 	elapsed := time.Since(start)
 
 	if err != nil {
-		writeQueryError(w, err)
+		writeQueryError(w, ctx.explain(err))
 		return
 	}
 
@@ -536,12 +668,14 @@ func (s *Server) handleCypherBatch(w http.ResponseWriter, r *http.Request) {
 	}
 
 	start := time.Now()
+	ctx := s.track(r, strings.Join(req.Queries, ";\n"))
+	defer ctx.done()
 	var results []*graphdb.CypherResult
 	var err error
 	if s.router != nil {
 		results = make([]*graphdb.CypherResult, 0, len(req.Queries))
 		for i, q := range req.Queries {
-			res, qerr := s.runCypher(r.Context(), q, params[i])
+			res, qerr := s.runCypher(ctx, q, params[i])
 			if qerr != nil {
 				err = qerr
 				break
@@ -549,11 +683,11 @@ func (s *Server) handleCypherBatch(w http.ResponseWriter, r *http.Request) {
 			results = append(results, res)
 		}
 	} else {
-		results, err = s.db.CypherBatchWithParams(r.Context(), req.Queries, params)
+		results, err = s.db.CypherBatchWithParams(ctx, req.Queries, params)
 	}
 	elapsed := time.Since(start)
 	if err != nil {
-		writeQueryError(w, err)
+		writeQueryError(w, ctx.explain(err))
 		return
 	}
 
@@ -637,6 +771,9 @@ func (s *Server) extractGraphData(result *graphdb.CypherResult) graphData {
 		for _, val := range row {
 			if n := extractNode(val); n != nil && !nodeSet[n.ID] {
 				nodeSet[n.ID] = true
+				if n.Labels == nil {
+					n.Labels, _ = s.db.GetLabels(graphdb.NodeID(n.ID))
+				}
 				gd.Nodes = append(gd.Nodes, *n)
 			}
 		}
@@ -671,6 +808,8 @@ func extractNode(val any) *graphNode {
 			ID:    uint64(v.ID),
 			Props: v.Props,
 			Label: nodeLabel(v.Props),
+
+			Labels: v.Labels,
 		}
 	case map[string]any:
 		// Serialized node: {"id": N, "props": {...}}
@@ -722,9 +861,11 @@ func (s *Server) handleCypherStream(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	iter, err := s.db.CypherStreamWithParams(r.Context(), req.Query, req.Params)
+	ctx := s.track(r, req.Query)
+	defer ctx.done()
+	iter, err := s.db.CypherStreamWithParams(ctx, req.Query, req.Params)
 	if err != nil {
-		writeQueryError(w, err)
+		writeQueryError(w, ctx.explain(err))
 		return
 	}
 	defer iter.Close()
@@ -747,13 +888,16 @@ func (s *Server) handleCypherStream(w http.ResponseWriter, r *http.Request) {
 	}
 	if iterErr := iter.Err(); iterErr != nil {
 		// Best effort: write error as final NDJSON line.
-		_ = enc.Encode(map[string]string{"error": iterErr.Error()})
+		_ = enc.Encode(map[string]string{"error": ctx.explain(iterErr).Error()})
 	}
 }
 
 // ---------------------------------------------------------------------------
 // Prepared Statements
 // ---------------------------------------------------------------------------
+
+// maxPreparedStatements bounds the memory clients can take with statements.
+const maxPreparedStatements = 10000
 
 func (s *Server) handleCypherPrepare(w http.ResponseWriter, r *http.Request) {
 	var req struct {
@@ -779,6 +923,12 @@ func (s *Server) handleCypherPrepare(w http.ResponseWriter, r *http.Request) {
 	stmtID := hex.EncodeToString(h[:8]) // 16-char hex
 
 	s.stmtsMu.Lock()
+	if _, known := s.stmts[stmtID]; !known && len(s.stmts) >= maxPreparedStatements {
+		for id := range s.stmts { // drop any one; its client prepares it again after the 404
+			delete(s.stmts, id)
+			break
+		}
+	}
 	s.stmts[stmtID] = pq
 	s.stmtsMu.Unlock()
 
@@ -813,18 +963,20 @@ func (s *Server) handleCypherExecute(w http.ResponseWriter, r *http.Request) {
 	}
 
 	start := time.Now()
+	ctx := s.track(r, pq.String())
+	defer ctx.done()
 	var result *graphdb.CypherResult
 	var err error
 	if s.router != nil {
 		// The text is already in the plan cache, so this does not re-parse.
-		result, err = s.runCypher(r.Context(), pq.String(), req.Params)
+		result, err = s.runCypher(ctx, pq.String(), req.Params)
 	} else {
-		result, err = s.db.ExecutePreparedWithParams(r.Context(), pq, req.Params)
+		result, err = s.db.ExecutePreparedWithParams(ctx, pq, req.Params)
 	}
 	elapsed := time.Since(start)
 
 	if err != nil {
-		writeQueryError(w, err)
+		writeQueryError(w, ctx.explain(err))
 		return
 	}
 
@@ -916,6 +1068,11 @@ func (s *Server) handleNodeNeighborhood(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
+	// ?limit=N keeps a node with very many edges displayable.
+	total := len(allEdges)
+	if n := intQuery(r, "limit", 0); n > 0 && total > n {
+		allEdges = allEdges[:n]
+	}
 	edges := make([]graphEdge, 0, len(allEdges))
 	neighborIDs := make(map[uint64]bool)
 	for _, e := range allEdges {
@@ -938,16 +1095,17 @@ func (s *Server) handleNodeNeighborhood(w http.ResponseWriter, r *http.Request) 
 			continue
 		}
 		neighbors = append(neighbors, graphNode{
-			ID: uint64(n.ID), Props: n.Props, Label: nodeLabel(n.Props),
+			ID: uint64(n.ID), Props: n.Props, Label: nodeLabel(n.Props), Labels: n.Labels,
 		})
 	}
 
 	writeJSON(w, 200, map[string]any{
 		"center": graphNode{
-			ID: uint64(center.ID), Props: center.Props, Label: nodeLabel(center.Props),
+			ID: uint64(center.ID), Props: center.Props, Label: nodeLabel(center.Props), Labels: center.Labels,
 		},
-		"neighbors": neighbors,
-		"edges":     edges,
+		"neighbors":   neighbors,
+		"total_edges": total,
+		"edges":       edges,
 	})
 }
 
@@ -1097,7 +1255,13 @@ func (s *Server) handleListNodesCursor(w http.ResponseWriter, r *http.Request) {
 	cursor := uint64Query(r, "cursor", 0)
 	limit := intQuery(r, "limit", 50)
 
-	page, err := s.db.ListNodes(graphdb.NodeID(cursor), limit)
+	var page *graphdb.NodePage
+	var err error
+	if label := r.URL.Query().Get("label"); label != "" {
+		page, err = s.db.ListNodesByLabel(label, graphdb.NodeID(cursor), limit)
+	} else {
+		page, err = s.db.ListNodes(graphdb.NodeID(cursor), limit)
+	}
 	if err != nil {
 		writeError(w, 500, err.Error())
 		return
@@ -1156,25 +1320,6 @@ func (s *Server) handleListEdgesCursor(w http.ResponseWriter, r *http.Request) {
 // ---------------------------------------------------------------------------
 // Prometheus Metrics
 // ---------------------------------------------------------------------------
-
-func (s *Server) handleMetrics(w http.ResponseWriter, _ *http.Request) {
-	m := s.db.Metrics()
-	if m == nil {
-		writeError(w, 500, "metrics not initialized")
-		return
-	}
-	w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
-	m.WritePrometheus(w)
-}
-
-func (s *Server) handleMetricsJSON(w http.ResponseWriter, _ *http.Request) {
-	m := s.db.Metrics()
-	if m == nil {
-		writeError(w, 500, "metrics not initialized")
-		return
-	}
-	writeJSON(w, 200, m.Snapshot())
-}
 
 func (s *Server) handleSlowQueries(w http.ResponseWriter, r *http.Request) {
 	limit := intQuery(r, "limit", 50)
@@ -1274,6 +1419,8 @@ func writeErrStatus(err error, fallback int) int {
 	switch {
 	case errors.Is(err, graphdb.ErrReadOnlyReplica), errors.Is(err, graphdb.ErrWriteOutcomeUnknown):
 		return 503
+	case errors.Is(err, graphdb.ErrWriteNotAllowed):
+		return 403
 	case errors.Is(err, graphdb.ErrNotFound):
 		return 404
 	case errors.Is(err, graphdb.ErrUniqueConstraintViolation):
@@ -1314,7 +1461,7 @@ func (s *Server) handleClusterNodes(w http.ResponseWriter, r *http.Request) {
 		stats, _ := s.db.Stats()
 		var metricsData map[string]any
 		if m := s.db.Metrics(); m != nil {
-			metricsData = m.Snapshot()
+			metricsData = s.metricsSnapshot()
 		}
 		var statsData map[string]any
 		if stats != nil {
@@ -1350,7 +1497,7 @@ func (s *Server) handleClusterNodes(w http.ResponseWriter, r *http.Request) {
 	peerAddrs := s.cluster.PeerHTTPAddrs()
 
 	// Use a short timeout for peer requests.
-	httpClient := &http.Client{Timeout: 3 * time.Second}
+	httpClient := &http.Client{Timeout: 3 * time.Second, Transport: s.peerTransport}
 
 	type result struct {
 		nodeID string
@@ -1472,11 +1619,17 @@ func (s *Server) fetchPeerJSON(ctx context.Context, client *http.Client, url str
 	if err != nil {
 		return nil, err
 	}
+	if s.nodeToken != "" {
+		req.Header.Set("Authorization", "Bearer "+s.nodeToken)
+	}
 	resp, err := client.Do(req)
 	if err != nil {
 		return nil, err
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
+		return nil, fmt.Errorf("the node refused this node's credentials (HTTP %d)", resp.StatusCode)
+	}
 
 	body, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20)) // 1MB limit
 	if err != nil {

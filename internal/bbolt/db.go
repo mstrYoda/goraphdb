@@ -154,6 +154,7 @@ type DB struct {
 	pageLog     *pageLog
 	usePageLog  bool
 	pageLogSize int
+	observe     func(ObserveOp, time.Duration) // may be nil
 
 	ops struct {
 		writeAt func(b []byte, off int64) (n int, err error)
@@ -331,6 +332,7 @@ func open(path string, mode os.FileMode, options *Options) (db *DB, err error) {
 	}
 
 	db.pageLogSize = options.PageLogSize
+	db.observe = options.Observe
 	db.usePageLog = options.PageLog && pageLogSupported && !db.readOnly && !db.NoSync
 	if db.usePageLog {
 		if db.pageLog, err = startPageLog(db, options.PageLogSize); err != nil {
@@ -1400,6 +1402,18 @@ func newFreelist(freelistType FreelistType) fl.Interface {
 	return fl.NewArrayFreelist()
 }
 
+// ObserveOp names an operation reported to Options.Observe.
+type ObserveOp int
+
+const (
+	// ObserveSync is the log sync that makes a commit durable.
+	ObserveSync ObserveOp = iota
+	// ObserveCheckpoint is a background sync of the database file.
+	ObserveCheckpoint
+	// ObserveCheckpointWait is a commit that had to wait for a checkpoint.
+	ObserveCheckpointWait
+)
+
 // Options represents the options that can be set when opening a database.
 type Options struct {
 	// Timeout is the amount of time to wait to obtain a file lock.
@@ -1460,6 +1474,11 @@ type Options struct {
 	// PageLogSize is the size in bytes at which a log file is checkpointed.
 	// Default: 64 MiB.
 	PageLogSize int
+
+	// Observe, if set, is called with the duration of page log operations:
+	// ObserveSync, ObserveCheckpoint and ObserveCheckpointWait. It runs on
+	// the committing goroutine and must be fast.
+	Observe func(op ObserveOp, d time.Duration)
 
 	// OpenFile is used to open files. It defaults to os.OpenFile. This option
 	// is useful for writing hermetic tests.

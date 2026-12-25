@@ -11,7 +11,7 @@ services:
       context: ..
       dockerfile: bench/Dockerfile.goraphdb
     image: graphbench-goraphdb:local
-    command: ["-db", "/data", "-addr", ":7474"]
+    command: ["-db", "/data", "-addr", ":7474", "-auth", "off"]
     ports:
       - "7474:7474"
     cpus: 4

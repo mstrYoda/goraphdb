@@ -1,509 +1,138 @@
-import { useState, useEffect, useCallback } from 'react'
-import {
-  Server,
-  Crown,
-  Users,
-  Wifi,
-  WifiOff,
-  RefreshCw,
-  HardDrive,
-  CircleDot,
-  GitBranch,
-  Activity,
-  Gauge,
-  BookOpen,
-  PenLine,
-  AlertTriangle,
-} from 'lucide-react'
+import { useState } from 'react'
+import { useNavigate } from 'react-router-dom'
+import { Camera, Crown, Gauge, Plus, Server, UserMinus, WifiOff } from 'lucide-react'
 import { api } from '../api/client'
-import type { ClusterNodesResponse, ClusterNodeInfo } from '../types'
-
-const REFRESH_INTERVAL = 5000 // 5 seconds
-
-// ---------------------------------------------------------------------------
-// Helpers
-// ---------------------------------------------------------------------------
-
-function formatBytes(bytes: number): string {
-  if (bytes === 0) return '0 B'
-  const units = ['B', 'KB', 'MB', 'GB', 'TB']
-  const i = Math.floor(Math.log(bytes) / Math.log(1024))
-  return `${(bytes / Math.pow(1024, i)).toFixed(1)} ${units[i]}`
-}
-
-function formatNumber(n: number | undefined): string {
-  if (n === undefined || n === null) return '—'
-  return n.toLocaleString()
-}
-
-function roleBadgeColor(role: string): string {
-  switch (role) {
-    case 'leader':
-      return 'bg-amber-500/15 text-amber-400 border-amber-500/30'
-    case 'follower':
-      return 'bg-blue-500/15 text-blue-400 border-blue-500/30'
-    case 'standalone':
-      return 'bg-purple-500/15 text-purple-400 border-purple-500/30'
-    default:
-      return 'bg-slate-500/15 text-slate-400 border-slate-500/30'
-  }
-}
-
-function statusDotColor(status: string, reachable: boolean): string {
-  if (!reachable) return 'bg-red-400'
-  switch (status) {
-    case 'ok':
-      return 'bg-emerald-400'
-    case 'readonly':
-      return 'bg-amber-400'
-    case 'unavailable':
-      return 'bg-red-400'
-    default:
-      return 'bg-slate-400'
-  }
-}
-
-function statusLabel(status: string, reachable: boolean): string {
-  if (!reachable) return 'Unreachable'
-  switch (status) {
-    case 'ok':
-      return 'Healthy'
-    case 'readonly':
-      return 'Read Only'
-    case 'unavailable':
-      return 'Unavailable'
-    default:
-      return status
-  }
-}
-
-// ---------------------------------------------------------------------------
-// Node Card
-// ---------------------------------------------------------------------------
-
-function NodeCard({ node, leaderWalLSN }: { node: ClusterNodeInfo; leaderWalLSN: number }) {
-  const isLeader = node.role === 'leader'
-  const RoleIcon = isLeader ? Crown : Users
-
-  // Replication lag calculation
-  const appliedLSN = node.replication?.applied_lsn ?? 0
-  const walLSN = node.replication?.wal_last_lsn ?? 0
-  const effectiveLeaderLSN = isLeader ? walLSN : leaderWalLSN
-  const lag = effectiveLeaderLSN > 0 ? effectiveLeaderLSN - appliedLSN : 0
-  const replPercent =
-    effectiveLeaderLSN > 0 ? Math.min(100, (appliedLSN / effectiveLeaderLSN) * 100) : (isLeader ? 100 : 0)
-
-  return (
-    <div
-      className={`bg-slate-900 border rounded-xl p-5 transition-all ${
-        !node.reachable
-          ? 'border-red-500/30 opacity-70'
-          : isLeader
-            ? 'border-amber-500/30'
-            : 'border-slate-800'
-      }`}
-    >
-      {/* Header */}
-      <div className="flex items-center justify-between mb-4">
-        <div className="flex items-center gap-2.5">
-          <div
-            className={`p-2 rounded-lg ${
-              isLeader ? 'bg-amber-500/10 text-amber-400' : 'bg-blue-500/10 text-blue-400'
-            }`}
-          >
-            <RoleIcon className="w-4 h-4" />
-          </div>
-          <div>
-            <h3 className="text-sm font-semibold text-white">{node.node_id}</h3>
-            <span
-              className={`inline-flex items-center px-2 py-0.5 text-[10px] font-medium rounded-full border mt-0.5 ${roleBadgeColor(node.role)}`}
-            >
-              {node.role.toUpperCase()}
-            </span>
-          </div>
-        </div>
-
-        {/* Status dot */}
-        <div className="flex items-center gap-1.5">
-          <div className={`w-2 h-2 rounded-full ${statusDotColor(node.status, node.reachable)} animate-pulse`} />
-          <span className="text-[11px] text-slate-500">{statusLabel(node.status, node.reachable)}</span>
-        </div>
-      </div>
-
-      {/* Unreachable state */}
-      {!node.reachable && (
-        <div className="flex items-center gap-2 text-red-400/80 text-xs mb-3 bg-red-500/5 rounded-lg p-3">
-          <WifiOff className="w-3.5 h-3.5 flex-shrink-0" />
-          <span>{node.error || 'Connection failed'}</span>
-        </div>
-      )}
-
-      {/* Stats grid */}
-      {node.reachable && node.stats && (
-        <div className="grid grid-cols-2 gap-3 mb-4">
-          <div className="flex items-center gap-2">
-            <CircleDot className="w-3.5 h-3.5 text-blue-400/60" />
-            <div>
-              <p className="text-[10px] text-slate-600 uppercase">Nodes</p>
-              <p className="text-sm font-semibold text-white">
-                {formatNumber(node.stats.node_count)}
-              </p>
-            </div>
-          </div>
-          <div className="flex items-center gap-2">
-            <GitBranch className="w-3.5 h-3.5 text-emerald-400/60" />
-            <div>
-              <p className="text-[10px] text-slate-600 uppercase">Edges</p>
-              <p className="text-sm font-semibold text-white">
-                {formatNumber(node.stats.edge_count)}
-              </p>
-            </div>
-          </div>
-          <div className="flex items-center gap-2">
-            <HardDrive className="w-3.5 h-3.5 text-amber-400/60" />
-            <div>
-              <p className="text-[10px] text-slate-600 uppercase">Disk</p>
-              <p className="text-sm font-semibold text-white">
-                {formatBytes(node.stats.disk_size_bytes ?? 0)}
-              </p>
-            </div>
-          </div>
-          <div className="flex items-center gap-2">
-            <Gauge className="w-3.5 h-3.5 text-purple-400/60" />
-            <div>
-              <p className="text-[10px] text-slate-600 uppercase">Queries</p>
-              <p className="text-sm font-semibold text-white">
-                {formatNumber(node.metrics?.queries_total)}
-              </p>
-            </div>
-          </div>
-        </div>
-      )}
-
-      {/* Capabilities */}
-      {node.reachable && (
-        <div className="flex items-center gap-2 mb-4">
-          <div
-            className={`flex items-center gap-1 px-2 py-1 rounded text-[10px] font-medium ${
-              node.readable ? 'bg-emerald-500/10 text-emerald-400' : 'bg-slate-800 text-slate-600'
-            }`}
-          >
-            <BookOpen className="w-3 h-3" />
-            Reads
-          </div>
-          <div
-            className={`flex items-center gap-1 px-2 py-1 rounded text-[10px] font-medium ${
-              node.writable ? 'bg-emerald-500/10 text-emerald-400' : 'bg-slate-800 text-slate-600'
-            }`}
-          >
-            <PenLine className="w-3 h-3" />
-            Writes
-          </div>
-        </div>
-      )}
-
-      {/* Replication progress */}
-      {node.reachable && node.replication && (
-        <div>
-          <div className="flex items-center justify-between mb-1.5">
-            <span className="text-[10px] text-slate-600 uppercase">
-              {isLeader ? 'WAL Progress' : 'Replication'}
-            </span>
-            <span className="text-[10px] text-slate-500">
-              {isLeader
-                ? `LSN ${formatNumber(walLSN)}`
-                : `${formatNumber(appliedLSN)} / ${formatNumber(effectiveLeaderLSN)}`}
-            </span>
-          </div>
-          <div className="w-full h-2 bg-slate-800 rounded-full overflow-hidden">
-            <div
-              className={`h-full rounded-full transition-all duration-500 ${
-                replPercent >= 99
-                  ? 'bg-emerald-500'
-                  : replPercent >= 80
-                    ? 'bg-blue-500'
-                    : replPercent >= 50
-                      ? 'bg-amber-500'
-                      : 'bg-red-500'
-              }`}
-              style={{ width: `${replPercent}%` }}
-            />
-          </div>
-          {!isLeader && lag > 0 && (
-            <p className="text-[10px] text-amber-400 mt-1">
-              {lag} {lag === 1 ? 'entry' : 'entries'} behind leader
-            </p>
-          )}
-          {!isLeader && lag === 0 && effectiveLeaderLSN > 0 && (
-            <p className="text-[10px] text-emerald-400 mt-1">Fully synced</p>
-          )}
-        </div>
-      )}
-
-      {/* Addresses footer */}
-      {node.reachable && (
-        <div className="mt-4 pt-3 border-t border-slate-800/60">
-          <div className="flex flex-wrap gap-x-4 gap-y-1 text-[10px] text-slate-600">
-            {node.http_addr && <span>HTTP: {node.http_addr}</span>}
-            {node.grpc_addr && <span>gRPC: {node.grpc_addr}</span>}
-            {node.raft_addr && <span>Raft: {node.raft_addr}</span>}
-          </div>
-        </div>
-      )}
-    </div>
-  )
-}
-
-// ---------------------------------------------------------------------------
-// Replication Overview Table
-// ---------------------------------------------------------------------------
-
-function ReplicationTable({
-  nodes,
-  leaderWalLSN,
-}: {
-  nodes: ClusterNodeInfo[]
-  leaderWalLSN: number
-}) {
-  const followers = nodes.filter((n) => n.role === 'follower')
-  if (followers.length === 0) return null
-
-  return (
-    <div className="card p-5">
-      <div className="flex items-center gap-2 mb-4">
-        <Activity className="w-4 h-4 text-slate-500" />
-        <h2 className="text-[13px] font-medium text-slate-200">
-          Replication Status
-        </h2>
-        {leaderWalLSN > 0 && (
-          <span className="ml-auto text-xs text-slate-600">
-            Leader WAL LSN: {formatNumber(leaderWalLSN)}
-          </span>
-        )}
-      </div>
-
-      <div className="space-y-3">
-        {followers.map((node) => {
-          const applied = node.replication?.applied_lsn ?? 0
-          const lag = leaderWalLSN > 0 ? leaderWalLSN - applied : 0
-          const pct = leaderWalLSN > 0 ? Math.min(100, (applied / leaderWalLSN) * 100) : 0
-
-          return (
-            <div key={node.node_id}>
-              <div className="flex items-center justify-between mb-1">
-                <div className="flex items-center gap-2">
-                  <div
-                    className={`w-1.5 h-1.5 rounded-full ${
-                      node.reachable ? 'bg-blue-400' : 'bg-red-400'
-                    }`}
-                  />
-                  <span className="text-sm text-white font-medium">{node.node_id}</span>
-                </div>
-                <div className="text-xs text-slate-500">
-                  {node.reachable ? (
-                    <>
-                      <span className="text-white font-mono">{formatNumber(applied)}</span>
-                      <span className="mx-1">/</span>
-                      <span className="font-mono">{formatNumber(leaderWalLSN)}</span>
-                      <span className="mx-2">·</span>
-                      {lag === 0 ? (
-                        <span className="text-emerald-400">synced</span>
-                      ) : (
-                        <span className="text-amber-400">lag={lag}</span>
-                      )}
-                      <span className="mx-2">·</span>
-                      <span>{pct.toFixed(1)}%</span>
-                    </>
-                  ) : (
-                    <span className="text-red-400">unreachable</span>
-                  )}
-                </div>
-              </div>
-              <div className="w-full h-1.5 bg-slate-800 rounded-full overflow-hidden">
-                <div
-                  className={`h-full rounded-full transition-all duration-500 ${
-                    !node.reachable
-                      ? 'bg-red-500/50'
-                      : pct >= 99
-                        ? 'bg-emerald-500'
-                        : pct >= 80
-                          ? 'bg-blue-500'
-                          : 'bg-amber-500'
-                  }`}
-                  style={{ width: `${node.reachable ? pct : 0}%` }}
-                />
-              </div>
-            </div>
-          )
-        })}
-      </div>
-    </div>
-  )
-}
-
-// ---------------------------------------------------------------------------
-// Cluster Overview Summary
-// ---------------------------------------------------------------------------
-
-function ClusterSummary({ data }: { data: ClusterNodesResponse }) {
-  const total = data.nodes.length
-  const healthy = data.nodes.filter((n) => n.reachable && n.status === 'ok').length
-  const readonly = data.nodes.filter((n) => n.reachable && n.status === 'readonly').length
-  const unreachable = data.nodes.filter((n) => !n.reachable).length
-  const leader = data.nodes.find((n) => n.role === 'leader')
-
-  return (
-    <div className="grid grid-cols-2 md:grid-cols-4 xl:grid-cols-6 gap-3 mb-6">
-      <div className="bg-slate-900 border border-slate-800 rounded-lg p-3">
-        <p className="text-[10px] text-slate-600 uppercase">Mode</p>
-        <p className="text-lg font-bold text-white capitalize">{data.mode}</p>
-      </div>
-      <div className="bg-slate-900 border border-slate-800 rounded-lg p-3">
-        <p className="text-[10px] text-slate-600 uppercase">Total Nodes</p>
-        <p className="text-lg font-bold text-white">{total}</p>
-      </div>
-      <div className="bg-slate-900 border border-slate-800 rounded-lg p-3">
-        <p className="text-[10px] text-slate-600 uppercase">Healthy</p>
-        <p className="text-lg font-bold text-emerald-400">{healthy}</p>
-      </div>
-      {readonly > 0 && (
-        <div className="bg-slate-900 border border-slate-800 rounded-lg p-3">
-          <p className="text-[10px] text-slate-600 uppercase">Read Only</p>
-          <p className="text-lg font-bold text-amber-400">{readonly}</p>
-        </div>
-      )}
-      {unreachable > 0 && (
-        <div className="bg-slate-900 border border-red-500/20 rounded-lg p-3">
-          <p className="text-[10px] text-slate-600 uppercase">Unreachable</p>
-          <p className="text-lg font-bold text-red-400">{unreachable}</p>
-        </div>
-      )}
-      <div className="bg-slate-900 border border-slate-800 rounded-lg p-3">
-        <p className="text-[10px] text-slate-600 uppercase">Leader</p>
-        <p className="text-lg font-bold text-amber-400">
-          {leader ? leader.node_id : <span className="text-red-400">None</span>}
-        </p>
-      </div>
-    </div>
-  )
-}
-
-// ---------------------------------------------------------------------------
-// Main Component
-// ---------------------------------------------------------------------------
+import { Dialog, ErrorBox, Fallback, PageHeader, useAction, useFeedback } from '../components/ui'
+import { bytes, compact, count, duration, ms } from '../lib/format'
+import { usePoll } from '../lib/hooks'
+import { useSession } from '../session'
+import type { ClusterNode, ClusterNodes } from '../types'
 
 export default function ClusterPage() {
-  const [data, setData] = useState<ClusterNodesResponse | null>(null)
-  const [error, setError] = useState('')
-  const [loading, setLoading] = useState(true)
-  const [refreshing, setRefreshing] = useState(false)
-  const [lastUpdated, setLastUpdated] = useState<Date | null>(null)
-
-  const fetchData = useCallback(async (isManual = false) => {
-    try {
-      if (isManual) setRefreshing(true)
-      const res = await api.getClusterNodes()
-      setData(res)
-      setError('')
-      setLastUpdated(new Date())
-    } catch (e: any) {
-      setError(e.message)
-    } finally {
-      setLoading(false)
-      setRefreshing(false)
-    }
-  }, [])
-
-  // Initial load + auto-refresh
-  useEffect(() => {
-    fetchData()
-    const interval = setInterval(() => fetchData(), REFRESH_INTERVAL)
-    return () => clearInterval(interval)
-  }, [fetchData])
-
-  if (loading) {
-    return (
-      <div className="flex items-center justify-center h-64 text-slate-500">
-        <RefreshCw className="w-5 h-5 animate-spin mr-2" />
-        Loading cluster info…
-      </div>
-    )
-  }
-
-  if (error && !data) {
-    return (
-      <div className="bg-red-500/10 border border-red-500/20 rounded-lg p-4 text-red-400 text-sm">
-        <AlertTriangle className="w-4 h-4 inline mr-2" />
-        Failed to load cluster info: {error}
-      </div>
-    )
-  }
-
-  if (!data) return null
-
-  // Find leader's WAL LSN for replication lag calculation
-  const leaderNode = data.nodes.find((n) => n.role === 'leader')
-  const leaderWalLSN = leaderNode?.replication?.wal_last_lsn ?? 0
+  const { can, status } = useSession()
+  const { run, busy } = useAction()
+  const p = usePoll(api.clusterNodes, 3000)
+  const [adding, setAdding] = useState(false)
+  if (!p.data) return <><PageHeader title="Cluster" /><div className="card"><Fallback error={p.error} loading={p.loading} what="the cluster" /></div></>
+  const d = p.data
+  const single = d.mode === 'standalone'
+  const raft = status?.replication === 'raft'
+  const up = d.nodes.filter((n) => n.reachable).length
+  const need = Math.floor(d.nodes.length / 2) + 1
+  const spare = up - need
 
   return (
-    <div>
-      {/* Header */}
-      <div className="flex items-center justify-between mb-6">
-        <div>
-          <h1 className="page-title">Cluster</h1>
-          <p className="page-subtitle">
-            {data.mode === 'standalone' ? 'Running in standalone mode' : `Connected as ${data.self}`}
-            {lastUpdated && (
-              <span className="ml-2">
-                · Updated {lastUpdated.toLocaleTimeString()}
-              </span>
-            )}
-          </p>
-        </div>
-        <button
-          onClick={() => fetchData(true)}
-          disabled={refreshing}
-          className="btn-secondary"
-        >
-          <RefreshCw className={`w-3.5 h-3.5 ${refreshing ? 'animate-spin' : ''}`} />
-          Refresh
-        </button>
-      </div>
+    <div className="max-w-7xl mx-auto">
+      <PageHeader title="Cluster" sub={single ? 'One server, no replication.' : `${d.nodes.length} nodes, connected to ${d.self}`}>
+        {raft && can('admin') && <>
+          <button className="btn-secondary" disabled={busy} onClick={() => run(api.snapshot, `Snapshot taken on ${d.self}`)}><Camera className="w-3.5 h-3.5" /> Snapshot</button>
+          <button className="btn-accent" onClick={() => setAdding(true)}><Plus className="w-3.5 h-3.5" /> Add node</button>
+        </>}
+      </PageHeader>
+      {p.error && <div className="mb-4"><ErrorBox title="Not up to date" error={p.error.message} /></div>}
 
-      {/* Error banner (non-fatal) */}
-      {error && data && (
-        <div className="bg-amber-500/10 border border-amber-500/20 rounded-lg p-3 text-amber-400 text-xs mb-4">
-          <AlertTriangle className="w-3.5 h-3.5 inline mr-1" />
-          Refresh failed: {error}. Showing last known state.
-        </div>
+      {!single && (
+        <section className="card p-4 mb-4 grid md:grid-cols-[1fr_300px] gap-6 items-center">
+          <Topology d={d} />
+          <div className="text-[13px]">
+            <p className={`text-base font-medium ${spare < 0 || !d.leader_id ? 'text-red-300' : 'text-white'}`}>
+              {!d.leader_id ? 'No leader: writes fail' : spare < 0 ? 'Too few nodes: writes fail' : spare === 0 ? 'Writes work, but no more nodes may fail' : `${spare} more ${spare === 1 ? 'node' : 'nodes'} may fail`}
+            </p>
+            <p className="mt-1.5 text-slate-400 leading-relaxed">{up} of {d.nodes.length} nodes answer. A write needs {need}.</p>
+          </div>
+        </section>
       )}
 
-      {/* Summary bar */}
-      <ClusterSummary data={data} />
-
-      {/* Node cards grid */}
-      <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4 mb-6">
-        {data.nodes.map((node) => (
-          <NodeCard key={node.node_id} node={node} leaderWalLSN={leaderWalLSN} />
-        ))}
+      <div className="grid md:grid-cols-2 xl:grid-cols-3 gap-4">
+        {d.nodes.map((n) => <NodeCard key={n.node_id} n={n} d={d} removable={raft && can('admin') && d.nodes.length > 1} refresh={p.refresh} />)}
       </div>
 
-      {/* Replication overview */}
-      {data.mode === 'cluster' && (
-        <ReplicationTable nodes={data.nodes} leaderWalLSN={leaderWalLSN} />
+      {single && (
+        <p className="mt-4 text-xs text-slate-500">To replicate the data, start three servers with <code className="text-slate-300">-node-id</code>, <code className="text-slate-300">-raft-addr</code> and <code className="text-slate-300">-peers</code>.</p>
       )}
-
-      {/* Standalone hint */}
-      {data.mode === 'standalone' && (
-        <div className="card p-5 text-center">
-          <Server className="w-8 h-8 text-slate-600 mx-auto mb-2" />
-          <p className="text-sm text-slate-400">Running in Standalone Mode</p>
-          <p className="text-xs text-slate-600 mt-1">
-            Start with <code className="text-blue-400">-node-id</code> and{' '}
-            <code className="text-blue-400">-peers</code> flags to enable cluster mode
-          </p>
-        </div>
+      {adding && (
+        <Dialog title="Add a node" onClose={() => setAdding(false)}>
+          <form className="space-y-4" onSubmit={async (e) => {
+            e.preventDefault()
+            const f = new FormData(e.currentTarget)
+            const v = (k: string) => String(f.get(k)).trim()
+            if (await run(() => api.join(v('id'), v('raft'), v('http')), `${v('id')} was added`)) { setAdding(false); p.refresh() }
+          }}>
+            <p className="text-xs leading-relaxed text-slate-400">Start the new server first, with the same security settings as the others. It then receives all data from the leader.</p>
+            <label className="block text-xs text-slate-400">Node id<input name="id" autoFocus required className="input mt-1.5 font-mono" placeholder="node4" /></label>
+            <label className="block text-xs text-slate-400">Raft address<input name="raft" required className="input mt-1.5 font-mono" placeholder="10.0.0.4:7000" /></label>
+            <label className="block text-xs text-slate-400">HTTP address<input name="http" required className="input mt-1.5 font-mono" placeholder="10.0.0.4:7474" /></label>
+            <div className="flex justify-end gap-2"><button type="button" className="btn-secondary" onClick={() => setAdding(false)}>Cancel</button><button className="btn-accent" disabled={busy}>Add node</button></div>
+          </form>
+        </Dialog>
       )}
     </div>
+  )
+}
+
+function Topology({ d }: { d: ClusterNodes }) {
+  const W = 560
+  const lead = d.nodes.find((n) => n.node_id === d.leader_id)
+  const rest = d.nodes.filter((n) => n !== lead)
+  const x = (i: number) => (W / (rest.length + 1)) * (i + 1)
+  const cut = (s: string) => (s.length > 16 ? s.slice(0, 15) + '…' : s)
+  const dot = (n: ClusterNode, cx: number, cy: number) => (
+    <g key={n.node_id}>
+      <circle cx={cx} cy={cy} r="20" fill="#0e1013" stroke={!n.reachable ? '#f87171' : n === lead ? '#fbbf24' : '#2dd4f0'} strokeWidth="1.5" strokeDasharray={n.reachable ? undefined : '4 4'} />
+      {n.reachable ? (n === lead ? <Crown x={cx - 8} y={cy - 8} width={16} height={16} color="#fbbf24" /> : <Server x={cx - 7} y={cy - 7} width={14} height={14} color="#67e3f9" />) : <WifiOff x={cx - 7} y={cy - 7} width={14} height={14} color="#f87171" />}
+    </g>
+  )
+  return (
+    <svg viewBox={`0 0 ${W} 176`} className="w-full max-h-48" role="img" aria-label={`Leader ${d.leader_id || 'none'}, ${rest.length} other nodes`}>
+      {lead && rest.map((n, i) => (
+        <g key={n.node_id}>
+          <line x1={W / 2} y1={56} x2={x(i)} y2={112} stroke={n.reachable ? '#363a43' : '#5b2a2e'} strokeWidth="1.5" />
+          {n.reachable && lead.reachable && <line x1={W / 2} y1={56} x2={x(i)} y2={112} stroke="#2dd4f0" strokeWidth="1.5" strokeDasharray="4 14" className="cluster-flow" />}
+        </g>
+      ))}
+      {lead && <>{dot(lead, W / 2, 34)}<text x={W / 2 + 30} y={38} fontSize="12" fill="#eceef2" className="font-mono">{cut(lead.node_id)}</text></>}
+      {rest.map((n, i) => <g key={n.node_id}>{dot(n, x(i), 134)}<text x={x(i)} y={171} fontSize="12" fill="#eceef2" textAnchor="middle" className="font-mono">{cut(n.node_id)}</text></g>)}
+    </svg>
+  )
+}
+
+function NodeCard({ n, d, removable, refresh }: { n: ClusterNode; d: ClusterNodes; removable: boolean; refresh: () => void }) {
+  const go = useNavigate()
+  const { setNode } = useSession()
+  const { confirm } = useFeedback()
+  const { run, busy } = useAction()
+  const leader = n.node_id === d.leader_id
+  const m = n.metrics
+  const r = m?.raft
+  const state = !n.reachable ? ['bg-red-400', 'Unreachable'] : n.writable || n.readable ? ['bg-emerald-400', leader ? 'Leader' : n.role === 'standalone' ? 'Running' : 'Follower'] : ['bg-amber-300', 'Not serving']
+  const facts: [string, string][] = [
+    ['Nodes', compact(n.stats?.node_count)], ['Relationships', compact(n.stats?.edge_count)],
+    ['On disk', bytes(m?.storage ? m.storage.file_bytes + m.storage.log_bytes : n.stats?.disk_size_bytes)], ['Uptime', duration(m?.process?.uptime_seconds)],
+    ['Read p99', ms(m?.latency?.read?.p99_ms)], ['Write p99', ms(m?.latency?.write?.p99_ms)],
+    ...(r ? ([['Term', count(r.term)], ['Left to apply', count(r.apply_lag)]] as [string, string][]) : []),
+  ]
+  const remove = async () => {
+    if (await confirm({ title: `Remove ${n.node_id}?`, danger: true, action: 'Remove node', type: n.node_id, body: <>The node no longer receives data and no longer counts for the majority. Its files stay on its disk.{leader && ' It is the leader, so another node takes over first.'}</> }))
+      if (await run(() => api.leave(n.node_id), `${n.node_id} was removed`)) refresh()
+  }
+  return (
+    <section className={`card p-4 ${n.reachable ? '' : 'border-red-500/30'}`} aria-label={n.node_id}>
+      <div className="flex items-center gap-2.5">
+        <span className={`w-2 h-2 rounded-full ${state[0]}`} />
+        <h2 className="font-mono text-sm text-white truncate">{n.node_id}</h2>
+        {leader && <Crown className="w-3.5 h-3.5 text-amber-300" aria-hidden />}
+        <span className="text-xs text-slate-400 ml-auto">{state[1]}{n.node_id === d.self && !(d.mode === 'standalone') && ' · connected'}</span>
+      </div>
+      {n.reachable ? (
+        <dl className="mt-4 grid grid-cols-2 gap-x-4 gap-y-3">
+          {facts.map(([k, v]) => <div key={k}><dt className="text-[11px] text-slate-500">{k}</dt><dd className="text-sm text-slate-100 tabular-nums">{v}</dd></div>)}
+        </dl>
+      ) : <p className="mt-3 text-xs text-red-300 break-words">{n.error || 'No answer'}</p>}
+      {(n.http_addr || n.raft_addr) && <p className="mt-4 font-mono text-[11px] text-slate-500 break-all">{n.http_addr && `http ${n.http_addr.replace(/^http:\/\//, '')}`}{n.raft_addr && ` · raft ${n.raft_addr}`}</p>}
+      <div className="mt-3 pt-3 border-t border-slate-800 flex gap-1 -mb-1 -ml-2">
+        {n.reachable && <button className="btn-ghost h-8 px-2" onClick={() => { setNode(n.node_id === d.self ? undefined : n.node_id); go('/monitoring') }}><Gauge className="w-3.5 h-3.5" /> Metrics</button>}
+        {removable && <button className="btn-ghost h-8 px-2 ml-auto hover:text-red-300" disabled={busy} onClick={remove}><UserMinus className="w-3.5 h-3.5" /> Remove</button>}
+      </div>
+    </section>
   )
 }

@@ -1,17 +1,22 @@
 package replication
 
 import (
+	"crypto/tls"
 	"fmt"
 	"log/slog"
 	"net"
+	"net/http"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/hashicorp/raft"
 	graphdb "github.com/mstrYoda/goraphdb"
 	pb "github.com/mstrYoda/goraphdb/replication/proto"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials"
 )
 
 // ---------------------------------------------------------------------------
@@ -97,6 +102,16 @@ type ClusterConfig struct {
 	WriteDurability graphdb.WriteDurability
 	// Snapshots tunes Raft snapshots and log compaction (Raft mode).
 	Snapshots SnapshotConfig
+
+	// ClusterTLS, if set, protects Raft and gRPC traffic with mutual TLS.
+	// It must require and verify client certificates. Every node of the
+	// cluster needs it, or none.
+	ClusterTLS *tls.Config
+	// NodeToken is the secret nodes present to each other's HTTP API; it is
+	// needed when the servers have authentication on.
+	NodeToken string
+	// HTTPTransport is used for HTTP requests to other nodes (nil = default).
+	HTTPTransport http.RoundTripper
 }
 
 // ClusterPeer represents another node in the cluster.
@@ -132,6 +147,8 @@ type ClusterManager struct {
 	// a barrier: from then on its commit index covers every entry
 	// committed by earlier leaders (read index safety).
 	readyTerm atomic.Uint64
+	// roleChanges counts onRoleChange calls, for monitoring.
+	roleChanges atomic.Uint64
 
 	// Map of nodeID → gRPC address for leader discovery.
 	peerGRPCAddrs map[string]string
@@ -159,6 +176,9 @@ func StartCluster(db *graphdb.DB, cfg ClusterConfig) (*ClusterManager, error) {
 	}
 	if cfg.Replication == "" {
 		cfg.Replication = ReplicationWAL
+	}
+	if err := checkClusterTLS(cfg.ClusterTLS); err != nil {
+		return nil, err
 	}
 	raftMode := cfg.Replication == ReplicationRaft
 	if !raftMode && cfg.Replication != ReplicationWAL {
@@ -216,6 +236,7 @@ func StartCluster(db *graphdb.DB, cfg ClusterConfig) (*ClusterManager, error) {
 	// address whenever the election callback fires.
 	router := NewRouter(db,
 		WithRouterLogger(log.With("component", "router")),
+		WithPeerAuth(cfg.NodeToken, cfg.HTTPTransport),
 	)
 
 	cm := &ClusterManager{
@@ -249,6 +270,7 @@ func StartCluster(db *graphdb.DB, cfg ClusterConfig) (*ClusterManager, error) {
 	}
 	election, err := NewElection(ElectionConfig{
 		FSM:           fsm,
+		TLS:           cfg.ClusterTLS,
 		Snapshots:     cfg.Snapshots,
 		SkipRestore:   skipRestore,
 		NodeID:        cfg.NodeID,
@@ -302,6 +324,7 @@ func StartCluster(db *graphdb.DB, cfg ClusterConfig) (*ClusterManager, error) {
 
 // onRoleChange is the Raft callback triggered when leadership changes.
 func (cm *ClusterManager) onRoleChange(isLeader bool) {
+	cm.roleChanges.Add(1)
 	cm.mu.Lock()
 	defer cm.mu.Unlock()
 
@@ -403,6 +426,7 @@ func (cm *ClusterManager) becomeFollower() {
 		cm.applier,
 		WithFollowerID(cm.config.NodeID),
 		WithClientLogger(cm.log),
+		WithClientTLS(cm.config.ClusterTLS),
 	)
 	cm.replClient.Start()
 
@@ -420,7 +444,11 @@ func (cm *ClusterManager) startGRPCServer() error {
 	}
 
 	cm.grpcLis = lis
-	cm.grpcServer = grpc.NewServer()
+	var opts []grpc.ServerOption
+	if cm.config.ClusterTLS != nil {
+		opts = append(opts, grpc.Creds(credentials.NewTLS(cm.config.ClusterTLS)))
+	}
+	cm.grpcServer = grpc.NewServer(opts...)
 
 	replServer := NewServer(cm.db, cm.db.WAL(), WithLogger(cm.log))
 	pb.RegisterReplicationServiceServer(cm.grpcServer, replServer)
@@ -465,6 +493,46 @@ func (cm *ClusterManager) RaftAppliedIndex() (applied, commit uint64) {
 		return 0, 0
 	}
 	return cm.db.RaftAppliedIndex(), cm.election.Raft().CommitIndex()
+}
+
+// RaftGauges returns the state of Raft for monitoring (raft mode).
+func (cm *ClusterManager) RaftGauges() map[string]float64 {
+	if !cm.raftMode() {
+		return nil
+	}
+	r := cm.election.Raft()
+	applied, commit := cm.RaftAppliedIndex()
+	b := func(v bool) float64 {
+		if v {
+			return 1
+		}
+		return 0
+	}
+	leader := cm.IsLeader()
+	g := map[string]float64{
+		"is_leader": b(leader), "has_leader": b(cm.LeaderID() != ""), "role_changes": float64(cm.roleChanges.Load()),
+		"commit_index": float64(commit), "applied_index": float64(applied), "apply_lag": float64(cm.applyLag(commit)),
+	}
+	if term, err := strconv.ParseFloat(r.Stats()["term"], 64); err == nil {
+		g["term"] = term
+	}
+	g["last_contact_seconds"] = 0
+	if t := r.LastContact(); !leader && !t.IsZero() {
+		g["last_contact_seconds"] = time.Since(t).Seconds()
+	}
+	if m, err := cm.Members(); err == nil {
+		g["peers"] = float64(len(m) - 1)
+	}
+	return g
+}
+
+// applyLag is how many committed entries the state machine has not seen. The
+// database's own index does not count entries without data (elections).
+func (cm *ClusterManager) applyLag(commit uint64) uint64 {
+	if seen := cm.election.Raft().AppliedIndex(); seen < commit {
+		return commit - seen
+	}
+	return 0
 }
 
 // Router returns the query router that handles read/write splitting
@@ -515,6 +583,9 @@ func (cm *ClusterManager) GRPCAddr() string {
 
 // RaftAddr returns this node's Raft address.
 func (cm *ClusterManager) RaftAddr() string {
+	if cm.config.RaftAdvertiseAddr != "" {
+		return cm.config.RaftAdvertiseAddr
+	}
 	return cm.config.RaftBindAddr
 }
 

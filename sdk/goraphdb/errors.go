@@ -16,6 +16,14 @@ var (
 	// ErrBadRequest is returned when the server rejects the request (HTTP 400).
 	ErrBadRequest = errors.New("goraphdb: bad request")
 
+	// ErrUnauthorized is returned when the server wants a token and got none,
+	// or one it does not know (HTTP 401). See WithBearerToken.
+	ErrUnauthorized = errors.New("goraphdb: unauthorized")
+
+	// ErrForbidden is returned when the token's role does not allow the
+	// request, for example a write with a read token (HTTP 403).
+	ErrForbidden = errors.New("goraphdb: forbidden")
+
 	// ErrReadOnlyReplica is returned when a write is attempted on a read-only
 	// follower that cannot forward to a leader (HTTP 503).
 	ErrReadOnlyReplica = errors.New("goraphdb: read-only replica")
@@ -54,6 +62,10 @@ func (e *APIError) Unwrap() error {
 	switch {
 	case e.StatusCode == 400:
 		return ErrBadRequest
+	case e.StatusCode == 401:
+		return ErrUnauthorized
+	case e.StatusCode == 403:
+		return ErrForbidden
 	case e.StatusCode == 404:
 		return ErrNotFound
 	case e.StatusCode == 409:
@@ -79,6 +91,16 @@ func IsNotFound(err error) bool {
 // IsBadRequest reports whether the error indicates a bad request.
 func IsBadRequest(err error) bool {
 	return errors.Is(err, ErrBadRequest)
+}
+
+// IsUnauthorized reports whether the server did not accept the token.
+func IsUnauthorized(err error) bool {
+	return errors.Is(err, ErrUnauthorized)
+}
+
+// IsForbidden reports whether the token's role is too low for the request.
+func IsForbidden(err error) bool {
+	return errors.Is(err, ErrForbidden)
 }
 
 // IsReadOnly reports whether the error indicates a read-only replica rejection.

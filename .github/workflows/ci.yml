@@ -31,6 +31,21 @@ jobs:
         working-directory: sdk/integration
         run: go test -count=1 ./...
 
+  console:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: build and test the console
+        working-directory: ui
+        run: npm ci && npm run build && npm test
+
   planner-gate:
     runs-on: ubuntu-latest
     timeout-minutes: 10

@@ -57,6 +57,10 @@ type parsedCypher struct {
 	// usesVectors is set if the statement calls a vector function, which must
 	// be bound to a database.
 	usesVectors bool
+
+	kind  QueryKind
+	shape string     // text without literals, see queryShape
+	stat  *queryStat // statistics of the shape; set when the plan is cached
 }
 
 // parseCypher is the entry point: tokenise + parse a Cypher query string.
@@ -72,6 +76,11 @@ func parseCypher(input string) (*parsedCypher, error) {
 		return nil, err
 	}
 	parsed.usesVectors = p.usesVectors
+	parsed.kind = QueryRead
+	if parsed.isWrite() && !parsed.explainOnly() {
+		parsed.kind = QueryWrite
+	}
+	parsed.shape = queryShape(input, tokens)
 	for _, t := range tokens {
 		if t.Kind == tokParam {
 			parsed.hasParams = true

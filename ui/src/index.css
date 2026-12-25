@@ -146,11 +146,24 @@
 .cm-editor .cm-activeLineGutter {
   background: rgb(255 255 255 / 0.025) !important;
 }
+.cm-editor .cm-content:focus-visible {
+  box-shadow: none;
+}
 .cm-editor.cm-focused {
   outline: none !important;
 }
 .cm-editor .cm-cursor {
   border-left-color: theme('colors.blue.300') !important;
+}
+
+/* Data on its way from the leader to the followers */
+@keyframes cluster-flow {
+  to {
+    stroke-dashoffset: -18;
+  }
+}
+.cluster-flow {
+  animation: cluster-flow 1.2s linear infinite;
 }
 
 @media (prefers-reduced-motion: reduce) {

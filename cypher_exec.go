@@ -54,9 +54,23 @@ func (db *DB) Cypher(ctx context.Context, query string) (*CypherResult, error) {
 // runParsed is the single execution path for a parsed statement: it binds
 // parameters and dispatches to the read or write executor.
 func (db *DB) runParsed(ctx context.Context, query string, parsed *parsedCypher, params map[string]any) (*CypherResult, error) {
+	start := time.Now()
+	result, err := db.dispatchParsed(ctx, parsed, params)
+	rows := 0
+	if result != nil {
+		rows = len(result.Rows)
+	}
+	db.observeQuery(ctx, query, parsed, start, rows, err)
+	return result, err
+}
+
+func (db *DB) dispatchParsed(ctx context.Context, parsed *parsedCypher, params map[string]any) (*CypherResult, error) {
 	parsed, err := parsed.bind(db, params)
 	if err != nil {
 		return nil, err
+	}
+	if parsed.isWrite() && !parsed.explainOnly() && IsReadOnly(ctx) {
+		return nil, ErrWriteNotAllowed
 	}
 	switch {
 	case parsed.write != nil:
@@ -65,33 +79,15 @@ func (db *DB) runParsed(ctx context.Context, query string, parsed *parsedCypher,
 		if parsed.explainOnly() {
 			return explainWrite("MERGE"), nil
 		}
-		return db.withQueryMetrics(func() (*CypherResult, error) {
-			return db.executeMerge(ctx, parsed.merge)
-		})
+		return db.executeMerge(ctx, parsed.merge)
 	case parsed.isWrite() && !parsed.explainOnly():
 		// MATCH ... SET / REMOVE / DELETE
 		if err := db.writeGuard(); err != nil {
 			return nil, err
 		}
-		return db.withQueryMetrics(func() (*CypherResult, error) {
-			return db.executeCypherMutating(ctx, parsed.read)
-		})
+		return db.executeCypherMutating(ctx, parsed.read)
 	}
-	return db.executeCypherRead(ctx, query, parsed.read)
-}
-
-// withQueryMetrics runs fn and records its duration and outcome.
-func (db *DB) withQueryMetrics(fn func() (*CypherResult, error)) (*CypherResult, error) {
-	start := time.Now()
-	result, err := fn()
-	if db.metrics != nil {
-		db.metrics.QueriesTotal.Add(1)
-		db.metrics.recordQueryDuration(time.Since(start))
-		if err != nil {
-			db.metrics.QueryErrorTotal.Add(1)
-		}
-	}
-	return result, err
+	return db.executeCypher(ctx, parsed.read)
 }
 
 // explainWrite is the EXPLAIN result of a CREATE or MERGE statement.
@@ -101,21 +97,12 @@ func explainWrite(clause string) *CypherResult {
 	}}
 }
 
-// executeCypherWrite runs a parsed CREATE query with metrics.
+// executeCypherWrite runs a parsed CREATE query.
 func (db *DB) executeCypherWrite(ctx context.Context, w *CypherWrite) (*CypherResult, error) {
 	if w.Explain == ExplainOnly {
 		return explainWrite("CREATE"), nil
 	}
-	start := time.Now()
 	cr, err := db.executeCreate(ctx, w)
-	elapsed := time.Since(start)
-	if db.metrics != nil {
-		db.metrics.QueriesTotal.Add(1)
-		db.metrics.recordQueryDuration(elapsed)
-		if err != nil {
-			db.metrics.QueryErrorTotal.Add(1)
-		}
-	}
 	if err != nil {
 		return nil, err
 	}
@@ -124,27 +111,6 @@ func (db *DB) executeCypherWrite(ctx context.Context, w *CypherWrite) (*CypherRe
 		Columns: cr.Columns,
 		Rows:    cr.Rows,
 	}, nil
-}
-
-// executeCypherRead runs a cached/parsed read query with metrics and slow-query logging.
-func (db *DB) executeCypherRead(ctx context.Context, query string, ast *CypherQuery) (*CypherResult, error) {
-	start := time.Now()
-	result, err := db.executeCypher(ctx, ast)
-	elapsed := time.Since(start)
-
-	if db.metrics != nil {
-		db.metrics.QueriesTotal.Add(1)
-		db.metrics.recordQueryDuration(elapsed)
-		if err != nil {
-			db.metrics.QueryErrorTotal.Add(1)
-		}
-	}
-
-	if err == nil {
-		db.slowQueryCheck(query, elapsed, len(result.Rows))
-	}
-
-	return result, err
 }
 
 // collectPatternVars records the variable names bound by a pattern.

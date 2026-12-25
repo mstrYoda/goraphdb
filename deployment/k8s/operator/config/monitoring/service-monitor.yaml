@@ -36,6 +36,12 @@
 #   graphdb_query_cache_capacity       — query cache max capacity
 #   graphdb_query_duration_us_max      — max observed query duration
 #
+# Also: latency histograms, HTTP, storage, process and Raft metrics. See
+# "Observability" in README.md, and deployment/monitoring/alerts.yml.
+#
+# A server with -auth-file needs a read token to be scraped: add an
+# `authorization` section with a Secret to the endpoint below.
+#
 # Note: This is a template. The operator generates the actual ServiceMonitor
 # dynamically based on the GoraphDBCluster CRD's monitoring spec.
 # This file serves as documentation and can be used for manual deployment.

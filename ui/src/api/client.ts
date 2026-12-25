@@ -1,96 +1,109 @@
 import type {
-  GraphStats,
+  ClusterNodes,
   CypherResponse,
-  IndexListResponse,
-  NodeListResponse,
   GNode,
-  NeighborhoodResponse,
+  GraphStats,
+  HistoryResponse,
   MetricsSnapshot,
-  SlowQueryResponse,
+  NeighborhoodResponse,
   NodeCursorPage,
-  EdgeCursorPage,
-  ClusterNodesResponse,
-  ClusterStatusResponse,
+  NodeStatus,
+  Props,
+  QueryStat,
+  RunningQuery,
+  Schema,
+  Settings,
+  SlowQuery,
+  WhoAmI,
 } from '../types'
 
-const BASE = '/api'
+// The token lives in this browser tab only and is gone when the tab closes.
+const KEY = 'goraphdb.token'
+let token = sessionStorage.getItem(KEY) ?? ''
+let onRefused = () => {}
 
-async function fetchJSON<T>(url: string, init?: RequestInit): Promise<T> {
-  const res = await fetch(BASE + url, {
-    headers: { 'Content-Type': 'application/json' },
-    ...init,
-  })
+export const session = {
+  hasToken: () => token !== '',
+  set(t: string) {
+    token = t
+    if (t) sessionStorage.setItem(KEY, t)
+    else sessionStorage.removeItem(KEY)
+  },
+  /** Called when the server no longer accepts the token. */
+  onRefused(f: () => void) {
+    onRefused = f
+  },
+}
+
+export class ApiError extends Error {
+  constructor(
+    message: string,
+    readonly status: number,
+  ) {
+    super(message)
+  }
+}
+
+async function call<T>(method: string, path: string, body?: unknown, signal?: AbortSignal): Promise<T> {
+  const headers: Record<string, string> = {}
+  if (body !== undefined) headers['Content-Type'] = 'application/json'
+  const sent = token
+  if (sent) headers.Authorization = `Bearer ${sent}`
+  let res: Response
+  try {
+    res = await fetch('/api' + path, { method, headers, signal, body: body === undefined ? undefined : JSON.stringify(body) })
+  } catch (e) {
+    if (signal?.aborted) throw new ApiError('Stopped', 0)
+    throw new ApiError('The server cannot be reached', 0)
+  }
   if (!res.ok) {
-    const body = await res.json().catch(() => ({}))
-    throw new Error(body.error || `HTTP ${res.status}`)
+    const b = await res.json().catch(() => ({}))
+    if (res.status === 401 && path !== '/whoami' && sent === token) onRefused()
+    throw new ApiError(b.error || `HTTP ${res.status}`, res.status)
   }
   return res.json()
 }
 
+const enc = encodeURIComponent
+/** ?node=ID asks another member of the cluster through the connected one. */
+const at = (path: string, node?: string) => (node ? `${path}${path.includes('?') ? '&' : '?'}node=${enc(node)}` : path)
+
 export const api = {
-  // ── Stats ──────────────────────────────────────────────────────────
-  getStats: () => fetchJSON<GraphStats>('/stats'),
+  whoami: () => call<WhoAmI>('GET', '/whoami'),
+  stats: () => call<GraphStats>('GET', '/stats'),
+  cypher: (query: string, params?: Record<string, unknown>, signal?: AbortSignal) =>
+    call<CypherResponse>('POST', '/cypher?graph=true', { query, params }, signal),
 
-  // ── Cypher ─────────────────────────────────────────────────────────
-  executeCypher: (query: string) =>
-    fetchJSON<CypherResponse>('/cypher?graph=true', {
-      method: 'POST',
-      body: JSON.stringify({ query }),
-    }),
+  schema: (fresh = false) => call<Schema>('GET', '/schema' + (fresh ? '?fresh=1' : '')),
+  createIndex: (property: string) => call('POST', '/indexes', { property }),
+  dropIndex: (name: string) => call('DELETE', `/indexes/${enc(name)}`),
+  rebuildIndex: (name: string) => call('POST', `/indexes/${enc(name)}/reindex`),
+  createConstraint: (label: string, property: string) => call('POST', '/constraints', { label, property }),
+  dropConstraint: (label: string, property: string) => call('DELETE', '/constraints', { label, property }),
 
-  // ── Indexes ────────────────────────────────────────────────────────
-  listIndexes: () => fetchJSON<IndexListResponse>('/indexes'),
-  createIndex: (property: string) =>
-    fetchJSON<{ status: string }>('/indexes', {
-      method: 'POST',
-      body: JSON.stringify({ property }),
-    }),
-  dropIndex: (name: string) =>
-    fetchJSON<{ status: string }>(`/indexes/${encodeURIComponent(name)}`, {
-      method: 'DELETE',
-    }),
-  reIndex: (name: string) =>
-    fetchJSON<{ status: string }>(`/indexes/${encodeURIComponent(name)}/reindex`, {
-      method: 'POST',
-    }),
+  nodes: (cursor: number, limit: number, label?: string) =>
+    call<NodeCursorPage>('GET', `/nodes/cursor?cursor=${cursor}&limit=${limit}${label ? `&label=${enc(label)}` : ''}`),
+  node: (id: number) => call<GNode>('GET', `/nodes/${id}`),
+  neighborhood: (id: number, limit = 100) => call<NeighborhoodResponse>('GET', `/nodes/${id}/neighborhood?limit=${limit}`),
+  updateNode: (id: number, props: Props) => call('PUT', `/nodes/${id}`, { props }),
+  deleteNode: (id: number) => call('DELETE', `/nodes/${id}`),
+  createEdge: (from: number, to: number, label: string) => call<{ id: number }>('POST', '/edges', { from, to, label }),
 
-  // ── Nodes ──────────────────────────────────────────────────────────
-  listNodes: (limit = 50, offset = 0) =>
-    fetchJSON<NodeListResponse>(`/nodes?limit=${limit}&offset=${offset}`),
-  getNode: (id: number) => fetchJSON<GNode>(`/nodes/${id}`),
-  getNeighborhood: (id: number) =>
-    fetchJSON<NeighborhoodResponse>(`/nodes/${id}/neighborhood`),
-  createNode: (props: Record<string, any>) =>
-    fetchJSON<{ id: number }>('/nodes', {
-      method: 'POST',
-      body: JSON.stringify({ props }),
-    }),
-  deleteNode: (id: number) =>
-    fetchJSON<{ status: string }>(`/nodes/${id}`, { method: 'DELETE' }),
+  metrics: (node?: string) => call<MetricsSnapshot>('GET', at('/metrics', node)),
+  history: (range: 'hour' | 'day', since: number, node?: string) =>
+    call<HistoryResponse>('GET', at(`/metrics/history?range=${range}&since=${since}`, node)),
+  queryStats: (node?: string) => call<{ queries: QueryStat[]; total: number; since: string }>('GET', at('/queries/stats', node)),
+  resetQueryStats: (node?: string) => call('DELETE', at('/queries/stats', node)),
+  running: (node?: string) => call<{ queries: RunningQuery[] }>('GET', at('/queries/running', node)),
+  stopQuery: (id: number, node?: string) => call('DELETE', at(`/queries/running/${id}`, node)),
+  slowQueries: (node?: string) => call<{ queries: SlowQuery[] }>('GET', at('/slow-queries?limit=100', node)),
+  settings: (node?: string) => call<Settings>('GET', at('/settings', node)),
+  changeSettings: (s: Partial<Settings>, node?: string) => call<Settings>('PUT', at('/settings', node), s),
+  compact: (node?: string) => call<{ reclaimed_bytes: number; elapsed_ms: number }>('POST', at('/compact', node)),
 
-  // ── Edges ──────────────────────────────────────────────────────────
-  createEdge: (from: number, to: number, label: string, props?: Record<string, any>) =>
-    fetchJSON<{ id: number }>('/edges', {
-      method: 'POST',
-      body: JSON.stringify({ from, to, label, props }),
-    }),
-  deleteEdge: (id: number) =>
-    fetchJSON<{ status: string }>(`/edges/${id}`, { method: 'DELETE' }),
-
-  // ── Metrics ─────────────────────────────────────────────────────────
-  getMetrics: () => fetchJSON<MetricsSnapshot>('/metrics'),
-
-  // ── Slow Queries ────────────────────────────────────────────────────
-  getSlowQueries: (limit = 50) =>
-    fetchJSON<SlowQueryResponse>(`/slow-queries?limit=${limit}`),
-
-  // ── Cursor Pagination ───────────────────────────────────────────────
-  listNodesCursor: (cursor = 0, limit = 30) =>
-    fetchJSON<NodeCursorPage>(`/nodes/cursor?cursor=${cursor}&limit=${limit}`),
-  listEdgesCursor: (cursor = 0, limit = 30) =>
-    fetchJSON<EdgeCursorPage>(`/edges/cursor?cursor=${cursor}&limit=${limit}`),
-
-  // ── Cluster ──────────────────────────────────────────────────────────
-  getClusterStatus: () => fetchJSON<ClusterStatusResponse>('/cluster'),
-  getClusterNodes: () => fetchJSON<ClusterNodesResponse>('/cluster/nodes'),
+  status: () => call<NodeStatus>('GET', '/cluster'),
+  clusterNodes: () => call<ClusterNodes>('GET', '/cluster/nodes'),
+  join: (node_id: string, raft_addr: string, http_addr: string) => call('POST', '/cluster/join', { node_id, raft_addr, http_addr }),
+  leave: (id: string) => call('DELETE', `/cluster/members/${enc(id)}`),
+  snapshot: () => call('POST', '/cluster/snapshot'),
 }

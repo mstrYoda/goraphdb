@@ -1,6 +1,7 @@
 package graphdb
 
 import (
+	"context"
 	"sync"
 	"time"
 )
@@ -12,6 +13,10 @@ type SlowQueryEntry struct {
 	DurationMs float64       `json:"duration_ms"`
 	Rows       int           `json:"rows"`
 	Timestamp  time.Time     `json:"timestamp"`
+	Kind       QueryKind     `json:"kind"`
+	User       string        `json:"user,omitempty"`     // see WithCaller
+	TraceID    string        `json:"trace_id,omitempty"` // see WithCaller
+	Error      string        `json:"error,omitempty"`
 }
 
 // slowQueryLog is a bounded ring buffer of recent slow queries.
@@ -62,40 +67,48 @@ func (l *slowQueryLog) Recent(n int) []SlowQueryEntry {
 	return result
 }
 
-// slowQueryCheck logs a warning if a query exceeded the slow query threshold.
-// Called after every Cypher execution. No-op if threshold is zero or negative.
-func (db *DB) slowQueryCheck(query string, duration time.Duration, rowCount int) {
-	threshold := db.opts.SlowQueryThreshold
-	if threshold <= 0 {
-		return
-	}
-	if duration < threshold {
-		return
-	}
+// SetSlowQueryThreshold changes Options.SlowQueryThreshold while the database
+// is running. 0 turns the slow query log off.
+func (db *DB) SetSlowQueryThreshold(d time.Duration) { db.slowThreshold.Store(int64(max(d, 0))) }
 
-	// Increment metrics counter.
-	if db.metrics != nil {
-		db.metrics.SlowQueries.Add(1)
-	}
+// SlowQueryThreshold returns the current threshold (0 = off).
+func (db *DB) SlowQueryThreshold() time.Duration { return time.Duration(db.slowThreshold.Load()) }
 
-	// Record in ring buffer for UI access.
-	if db.slowLog != nil {
-		db.slowLog.add(SlowQueryEntry{
-			Query:      truncateQuery(query, 500),
-			Duration:   duration,
-			DurationMs: float64(duration.Microseconds()) / 1000.0,
-			Rows:       rowCount,
-			Timestamp:  time.Now(),
-		})
+// recordSlowQuery adds a query to the slow query log.
+func (db *DB) recordSlowQuery(ctx context.Context, query string, kind QueryKind, now time.Time, d time.Duration, rows int, err error) {
+	db.metrics.SlowQueries.Add(1)
+	e := SlowQueryEntry{
+		Query:      truncateQuery(query, 500),
+		Duration:   d,
+		DurationMs: float64(d.Microseconds()) / 1000.0,
+		Rows:       rows,
+		Timestamp:  now,
+		Kind:       kind,
 	}
+	if c, ok := ctx.Value(callerKey{}).(Caller); ok {
+		e.User, e.TraceID = c.Name, c.TraceID
+	}
+	if err != nil {
+		e.Error = truncateQuery(err.Error(), 300)
+	}
+	db.slowLog.add(e)
 
-	db.log.Warn("slow query detected",
+	attrs := []any{
 		"query", truncateQuery(query, 200),
-		"duration", duration.String(),
-		"duration_ms", float64(duration.Microseconds())/1000.0,
-		"rows", rowCount,
-		"threshold", threshold.String(),
-	)
+		"kind", string(kind),
+		"duration_ms", e.DurationMs,
+		"rows", rows,
+	}
+	if e.User != "" {
+		attrs = append(attrs, "user", e.User)
+	}
+	if e.TraceID != "" {
+		attrs = append(attrs, "trace_id", e.TraceID)
+	}
+	if e.Error != "" {
+		attrs = append(attrs, "error", e.Error)
+	}
+	db.log.Warn("slow query detected", attrs...)
 }
 
 // SlowQueries returns the most recent slow queries (up to n).
@@ -111,5 +124,5 @@ func truncateQuery(q string, maxLen int) string {
 	if len(q) <= maxLen {
 		return q
 	}
-	return q[:maxLen] + "..."
+	return cutUTF8(q, maxLen) + "..."
 }

@@ -186,8 +186,10 @@ func (db *DB) parseCached(query string) (*parsedCypher, error) {
 	}
 	parsed, err := parseCypher(query)
 	if err != nil {
+		db.metrics.ParseErrors.Add(1)
 		return nil, err
 	}
+	parsed.stat = db.qstats.entry(parsed.shape, parsed.kind)
 	db.cache.put(query, parsed)
 	return parsed, nil
 }

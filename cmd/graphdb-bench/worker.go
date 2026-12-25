@@ -66,6 +66,24 @@ func (r *NodeRegistry) RandomPair(rng *rand.Rand) (uint64, uint64) {
 // HTTP helpers.
 // ---------------------------------------------------------------------------
 
+// tokenTransport adds the token to every request.
+type tokenTransport struct {
+	token string
+	next  http.RoundTripper
+}
+
+func (t tokenTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	r = r.Clone(r.Context())
+	r.Header.Set("Authorization", "Bearer "+t.token)
+	return t.next.RoundTrip(r)
+}
+
+func useToken(token string) {
+	if token != "" {
+		httpClient.Transport = tokenTransport{token, httpClient.Transport}
+	}
+}
+
 var httpClient = &http.Client{
 	Timeout: 30 * time.Second,
 	Transport: &http.Transport{

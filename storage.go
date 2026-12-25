@@ -90,6 +90,10 @@ type shard struct {
 	path   string
 	owner  *DB // owning DB (set after Open); used to bump read caches on writes
 
+	pageSize int
+
+	metrics *Metrics // nil on the private shards of a Snapshot
+
 	// pinned is set only on the private shards of a Snapshot: every read uses
 	// this transaction and handle is nil. See Snapshot for its lifetime.
 	pinned *bolt.Tx
@@ -156,7 +160,7 @@ type commitRequest struct {
 }
 
 // openShard opens or creates a bbolt database file at the given path.
-func openShard(path string, opts Options) (*shard, error) {
+func openShard(path string, opts Options, m *Metrics) (*shard, error) {
 	dir := filepath.Dir(path)
 	if err := os.MkdirAll(dir, 0755); err != nil {
 		return nil, fmt.Errorf("graphdb: failed to create directory %s: %w", dir, err)
@@ -181,6 +185,9 @@ func openShard(path string, opts Options) (*shard, error) {
 	// commit instead of two. After a clean close the file is an ordinary
 	// bbolt file again.
 	boltOpts.PageLog = !opts.NoSync
+	if m != nil {
+		boltOpts.Observe = m.observeStorage
+	}
 	if opts.MmapSize > 0 {
 		boltOpts.InitialMmapSize = opts.MmapSize
 	}
@@ -205,6 +212,8 @@ func openShard(path string, opts Options) (*shard, error) {
 		writeTimeout: opts.WriteTimeout,
 		boltOpts:     boltOpts,
 		syncInterval: syncInterval,
+		metrics:      m,
+		pageSize:     db.Info().PageSize,
 	}
 	s.handle.Store(db)
 
@@ -447,7 +456,10 @@ func (s *shard) writeUpdate(ctx context.Context, fn func(tx *bolt.Tx) error) err
 	var err error
 	if s.serialWrites {
 		s.swapMu.RLock()
-		err = s.bdb().Update(fn)
+		start := time.Now()
+		if err = s.bdb().Update(fn); err == nil {
+			s.observeCommit(start, 1)
+		}
 		s.swapMu.RUnlock()
 	} else {
 		err = s.enqueueCommit(fn)
@@ -456,6 +468,14 @@ func (s *shard) writeUpdate(ctx context.Context, fn func(tx *bolt.Tx) error) err
 		s.owner.bumpReadEpoch()
 	}
 	return err
+}
+
+// observeCommit records a commit that carried n grouped writes.
+func (s *shard) observeCommit(start time.Time, n int) {
+	if s.metrics != nil {
+		s.metrics.commit.observe(time.Since(start))
+		s.metrics.CommittedWrites.Add(uint64(n))
+	}
 }
 
 // enqueueCommit adds fn to the group-commit queue and waits for its result.
@@ -550,6 +570,7 @@ func (s *shard) commitBatch(batch []*commitRequest) {
 	var solo []*commitRequest
 	for len(remaining) > 0 {
 		failIdx := -1
+		start := time.Now()
 		err := s.bdb().Update(func(tx *bolt.Tx) error {
 			for i, req := range remaining {
 				if callErr := safelyCommitCall(req.fn, tx); callErr != nil {
@@ -572,6 +593,7 @@ func (s *shard) commitBatch(batch []*commitRequest) {
 			remaining = nil
 			break
 		}
+		s.observeCommit(start, len(remaining))
 		for _, req := range remaining {
 			req.done <- nil
 		}
@@ -581,9 +603,13 @@ func (s *shard) commitBatch(batch []*commitRequest) {
 	// Re-run callbacks that failed inside the group on their own so a
 	// constraint violation or missing node only fails that caller.
 	for _, req := range solo {
+		start := time.Now()
 		err := s.bdb().Update(func(tx *bolt.Tx) error {
 			return safelyCommitCall(req.fn, tx)
 		})
+		if err == nil {
+			s.observeCommit(start, 1)
+		}
 		req.done <- err
 	}
 }
@@ -606,7 +632,11 @@ func (s *shard) writeUpdateSingle(ctx context.Context, fn func(tx *bolt.Tx) erro
 	}
 	defer s.releaseWrite()
 	s.swapMu.RLock()
+	start := time.Now()
 	err := s.bdb().Update(fn)
+	if err == nil {
+		s.observeCommit(start, 1)
+	}
 	s.swapMu.RUnlock()
 	if err == nil && s.owner != nil {
 		s.owner.bumpReadEpoch()

@@ -41,6 +41,8 @@ type DB struct {
 	edgeBloom         *bloomFilter   // probabilistic edge-existence filter (avoids disk I/O for HasEdge)
 	metrics           *Metrics       // operational counters (Prometheus-compatible)
 	slowLog           *slowQueryLog  // ring buffer of recent slow queries
+	slowThreshold     atomic.Int64   // ns; see SetSlowQueryThreshold
+	qstats            *queryStats    // statistics per query shape
 	governor          *queryGovernor // enforces per-query resource limits (row cap, default timeout)
 	compactQuit       chan struct{}  // closed in Close() to stop background compaction goroutine
 	wal               *WAL           // write-ahead log for replication (nil if disabled)
@@ -114,11 +116,15 @@ func Open(dir string, opts Options) (*DB, error) {
 		log:    logger,
 	}
 	db.follower.Store(opts.Role == "follower")
+	db.metrics = newMetrics(db)
+	db.slowLog = newSlowQueryLog(100)
+	db.slowThreshold.Store(int64(max(opts.SlowQueryThreshold, 0)))
+	db.qstats = newQueryStats()
 
 	// Open all shards.
 	for i := 0; i < opts.ShardCount; i++ {
 		path := filepath.Join(dir, fmt.Sprintf("shard_%04d.db", i))
-		s, err := openShard(path, opts)
+		s, err := openShard(path, opts, db.metrics)
 		if err != nil {
 			// Close any already-opened shards on failure.
 			for j := 0; j < i; j++ {
@@ -148,8 +154,6 @@ func Open(dir string, opts Options) (*DB, error) {
 	// Scans adj_out bucket to populate the filter with all existing edges.
 	db.initBloomFilter()
 
-	db.metrics = newMetrics(db)
-	db.slowLog = newSlowQueryLog(100)
 	db.governor = &queryGovernor{
 		maxRows:        opts.MaxResultRows,
 		defaultTimeout: opts.DefaultQueryTimeout,

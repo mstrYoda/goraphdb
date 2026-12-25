@@ -2,6 +2,7 @@ package replication
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"io"
@@ -12,6 +13,7 @@ import (
 	graphdb "github.com/mstrYoda/goraphdb"
 	pb "github.com/mstrYoda/goraphdb/replication/proto"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/credentials/insecure"
 )
 
@@ -84,6 +86,7 @@ type Client struct {
 	followerID string
 	applier    *graphdb.Applier
 	log        *slog.Logger
+	tls        *tls.Config // nil = plaintext
 
 	mu     sync.Mutex
 	cancel context.CancelFunc
@@ -105,6 +108,11 @@ func WithFollowerID(id string) ClientOption {
 // WithClientLogger sets the logger for the replication client.
 func WithClientLogger(l *slog.Logger) ClientOption {
 	return func(c *Client) { c.log = l }
+}
+
+// WithClientTLS connects to the leader with mutual TLS (nil = plaintext).
+func WithClientTLS(tc *tls.Config) ClientOption {
+	return func(c *Client) { c.tls = tc }
 }
 
 // WithBackoff sets the initial and max backoff for reconnection.
@@ -202,9 +210,13 @@ func (c *Client) run(ctx context.Context) {
 // streamOnce connects to the leader, opens a StreamWAL stream, and applies
 // entries using a concurrent worker pipeline until the stream ends or error.
 func (c *Client) streamOnce(ctx context.Context) error {
+	creds := insecure.NewCredentials()
+	if c.tls != nil {
+		creds = credentials.NewTLS(c.tls)
+	}
 	conn, err := grpc.NewClient(
 		c.leaderAddr,
-		grpc.WithTransportCredentials(insecure.NewCredentials()),
+		grpc.WithTransportCredentials(creds),
 	)
 	if err != nil {
 		return fmt.Errorf("dial leader: %w", err)

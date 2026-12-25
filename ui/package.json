@@ -6,7 +6,8 @@
   "scripts": {
     "dev": "vite",
     "build": "tsc -b && vite build",
-    "preview": "vite preview"
+    "preview": "vite preview",
+    "test": "node --test test/lib.test.mjs && node test/console.mjs"
   },
   "dependencies": {
     "@codemirror/lang-sql": "^6.8.0",

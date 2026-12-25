@@ -1,10 +1,10 @@
 package replication
 
 import (
+	"crypto/tls"
 	"fmt"
 	"io"
 	"log/slog"
-	"net"
 	"os"
 	"path/filepath"
 	"time"
@@ -74,6 +74,8 @@ type ElectionConfig struct {
 	OnRoleChange RoleChangeCallback
 	// Logger for election events.
 	Logger *slog.Logger
+	// TLS, if set, protects Raft connections with mutual TLS.
+	TLS *tls.Config
 	// FSM, if set, is the replicated state machine (Raft replication mode).
 	// nil keeps the election-only no-op FSM (WAL replication mode).
 	FSM raft.FSM
@@ -173,11 +175,7 @@ func NewElection(cfg ElectionConfig) (*Election, error) {
 	}
 
 	// Transport.
-	addr, err := net.ResolveTCPAddr("tcp", cfg.BindAddr)
-	if err != nil {
-		return nil, fmt.Errorf("election: resolve bind addr: %w", err)
-	}
-	transport, err := raft.NewTCPTransport(cfg.BindAddr, addr, 3, 10*time.Second, os.Stderr)
+	transport, err := newRaftTransport(cfg.BindAddr, cfg.AdvertiseAddr, cfg.TLS)
 	if err != nil {
 		return nil, fmt.Errorf("election: create transport: %w", err)
 	}

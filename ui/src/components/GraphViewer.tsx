@@ -12,10 +12,15 @@ interface Props {
 // Categorical palette tuned for a near-black canvas (all ≥ 3:1 vs #08090b).
 const PALETTE = ['#2dd4f0', '#a78bfa', '#34d399', '#fbbf24', '#f472b6', '#60a5fa', '#fb923c', '#a3e635']
 
-/** Nodes that share the same property keys usually share a "type". */
-function schemaKey(props: Record<string, any> | undefined): string {
-  if (!props) return ''
-  return Object.keys(props).sort().join(',')
+/** What a node is: its labels or, without any, its property names. */
+function kindOf(n: GraphVizNode): string {
+  if (n.labels?.length) return ':' + n.labels.join(':')
+  return Object.keys(n.props ?? {}).sort().join(',')
+}
+
+/** The color of a kind of node. It is the same on every page. */
+export function colorOf(labels: string[] | undefined, key: string): string {
+  return PALETTE[hash(labels?.length ? ':' + labels.join(':') : key) % PALETTE.length]
 }
 
 function hash(s: string): number {
@@ -31,7 +36,7 @@ function layoutFor(count: number): cytoscape.LayoutOptions {
   if (count > 150) return { name: 'grid', padding: 40, avoidOverlap: true } as any
   return {
     name: 'cose',
-    animate: true,
+    animate: 'end', // a layout that runs while it is shown fails when the page is left
     animationDuration: 500,
     randomize: true,
     padding: 48,
@@ -46,6 +51,8 @@ function layoutFor(count: number): cytoscape.LayoutOptions {
 }
 
 export default function GraphViewer({ nodes, edges, onNodeClick }: Props) {
+  const click = useRef(onNodeClick)
+  click.current = onNodeClick
   const containerRef = useRef<HTMLDivElement>(null)
   const cyRef = useRef<cytoscape.Core | null>(null)
   const [selected, setSelected] = useState<GraphVizNode | null>(null)
@@ -55,13 +62,13 @@ export default function GraphViewer({ nodes, edges, onNodeClick }: Props) {
   const legend = useMemo(() => {
     const seen = new Map<string, { color: string; sample: string; count: number }>()
     for (const n of nodes) {
-      const k = schemaKey(n.props)
+      const k = kindOf(n)
       const entry = seen.get(k)
       if (entry) entry.count++
       else
         seen.set(k, {
-          color: PALETTE[hash(k) % PALETTE.length],
-          sample: k ? k.split(',').slice(0, 3).join(' · ') : 'no properties',
+          color: colorOf(n.labels, k),
+          sample: n.labels?.length ? n.labels.join(' ') : k ? k.split(',').slice(0, 3).join(' · ') : 'no properties',
           count: 1,
         })
     }
@@ -81,7 +88,7 @@ export default function GraphViewer({ nodes, edges, onNodeClick }: Props) {
         data: {
           id: String(n.id),
           label: n.label || `#${n.id}`,
-          color: PALETTE[hash(schemaKey(n.props)) % PALETTE.length],
+          color: colorOf(n.labels, kindOf(n)),
           size: Math.min(22 + Math.sqrt(d) * 6, 54),
         },
       })
@@ -107,6 +114,7 @@ export default function GraphViewer({ nodes, edges, onNodeClick }: Props) {
 
     const cy = cytoscape({
       container: containerRef.current,
+      motionBlur: false,
       elements,
       minZoom: 0.15,
       maxZoom: 3,
@@ -194,7 +202,7 @@ export default function GraphViewer({ nodes, edges, onNodeClick }: Props) {
       const id = evt.target.id()
       setSelected(nodeById.get(id) || null)
       const num = parseInt(id, 10)
-      if (onNodeClick && !isNaN(num)) onNodeClick(num)
+      if (!isNaN(num)) click.current?.(num)
     })
     cy.on('tap', (evt) => {
       if (evt.target === cy) setSelected(null)
@@ -202,10 +210,11 @@ export default function GraphViewer({ nodes, edges, onNodeClick }: Props) {
 
     cyRef.current = cy
     return () => {
+      cy.elements().stop()
       cy.destroy()
       cyRef.current = null
     }
-  }, [buildElements, onNodeClick, nodes.length, nodeById])
+  }, [buildElements, nodes.length, nodeById])
 
   const zoomBy = (f: number) => {
     const cy = cyRef.current
@@ -248,7 +257,7 @@ export default function GraphViewer({ nodes, edges, onNodeClick }: Props) {
       {/* Legend */}
       <div className="absolute bottom-3 left-3 flex flex-col gap-1 p-2.5 rounded-lg border border-slate-800 bg-slate-900/85 backdrop-blur max-w-[260px]">
         <div className="font-mono text-[10px] text-slate-500 mb-0.5">
-          {nodes.length} nodes · {edges.length} relationships
+          {nodes.length} {nodes.length === 1 ? 'node' : 'nodes'} · {edges.length} {edges.length === 1 ? 'relationship' : 'relationships'}
         </div>
         {legend.map((l) => (
           <div key={l.sample} className="flex items-center gap-2 text-[11px] text-slate-400">
@@ -265,7 +274,7 @@ export default function GraphViewer({ nodes, edges, onNodeClick }: Props) {
           <div className="flex items-center justify-between px-3.5 py-2.5 border-b border-slate-800">
             <div className="min-w-0">
               <div className="text-[13px] font-medium text-white truncate">{selected.label || `Node ${selected.id}`}</div>
-              <div className="font-mono text-[11px] text-slate-500">id {selected.id}</div>
+              <div className="font-mono text-[11px] text-slate-500 truncate">id {selected.id}{selected.labels?.map((l) => ` · ${l}`)}</div>
             </div>
             <button className="icon-btn w-7 h-7" onClick={() => setSelected(null)} aria-label="Close inspector">
               <X className="w-3.5 h-3.5" />

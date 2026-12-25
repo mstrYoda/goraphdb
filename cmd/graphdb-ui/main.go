@@ -35,6 +35,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"log/slog"
 	"net/http"
 	"net/http/pprof"
 	"os"
@@ -59,12 +60,13 @@ func main() {
 
 	// --- Database flags ---
 	dbPath := flag.String("db", "./data.db", "Path to GraphDB database directory")
-	addr := flag.String("addr", ":7474", "HTTP listen address")
+	addr := flag.String("addr", "127.0.0.1:7474", "HTTP listen address. Any address other than loopback needs -auth-file (or -auth off)")
 	uiDir := flag.String("ui", "", "Path to built UI static files (ui/dist)")
 	shards := flag.Int("shards", 1, "Number of database shards")
 
 	// --- Cluster flags ---
 	nodeID := flag.String("node-id", "", "Node ID for cluster mode (empty = standalone)")
+	raftAdvertise := flag.String("raft-advertise", "", "Raft address other nodes use to reach this node, e.g. node1.example:7000 (default: -raft-addr)")
 	raftAddr := flag.String("raft-addr", "", "Raft transport bind address (e.g. 127.0.0.1:7000)")
 	grpcAddr := flag.String("grpc-addr", "", "gRPC replication listen address (e.g. 127.0.0.1:7001)")
 	bootstrap := flag.Bool("bootstrap", false, "Bootstrap a new Raft cluster")
@@ -85,7 +87,21 @@ func main() {
 	gcHeadroom := flag.Int("gc-headroom-mb", 256, "Limit for -gc-percent: the heap grows by at most this many MB between collections (but always by up to 100%). 0 = no limit")
 	pprofAddr := flag.String("pprof-addr", "", "Serve Go profiling data (/debug/pprof/) on this address, e.g. 127.0.0.1:6060. Off by default; do not expose it publicly")
 
+	logFormat := flag.String("log-format", "text", `Log format: "text" or "json"`)
+	logLevel := flag.String("log-level", "info", "Log level: debug (includes every request), info, warn or error. Can be changed at runtime with PUT /api/settings")
+	slowQueryMs := flag.Float64("slow-query-ms", 100, "Log queries that take longer than this many milliseconds (0 = off). Can be changed at runtime with PUT /api/settings")
+
+	var sec securityFlags
+	sec.register()
+
 	flag.Parse()
+	if sec.runTool() {
+		return
+	}
+	level, err := setupLogging(*logFormat, *logLevel)
+	if err != nil {
+		log.Fatal(err)
+	}
 
 	if *pprofAddr != "" {
 		// Its own listener, so profiles are never reachable through the API port.
@@ -109,6 +125,7 @@ func main() {
 
 	opts := graphdb.DefaultOptions()
 	opts.ShardCount = *shards
+	opts.SlowQueryThreshold = time.Duration(*slowQueryMs * float64(time.Millisecond))
 
 	switch strings.ToLower(strings.TrimSpace(*storageSync)) {
 	case "strict", "sync":
@@ -127,15 +144,31 @@ func main() {
 	httpBase := *httpAdvertise
 	if httpBase == "" {
 		// The addr flag is the HTTP listen address (e.g. ":7474").
-		httpBase = "http://127.0.0.1" + *addr
-		if (*addr)[0] != ':' {
-			httpBase = "http://" + *addr
+		httpBase = sec.scheme() + "://127.0.0.1" + *addr
+		if !strings.HasPrefix(*addr, ":") {
+			httpBase = sec.scheme() + "://" + *addr
 		}
+	}
+	if *raftAdvertise == "" {
+		*raftAdvertise = *raftAddr
 	}
 
 	if *migrateFrom != "" {
-		runMigration(*migrateFrom, *dbPath, *nodeID, *raftAddr, httpBase, snapshots)
+		// Its Raft node runs alone and only briefly, so no network checks.
+		runMigration(*migrateFrom, *dbPath, *nodeID, *raftAddr, *raftAdvertise, httpBase, snapshots)
 		return
+	}
+
+	listens := []string{*raftAddr}
+	if *replMode == replication.ReplicationWAL {
+		listens = append(listens, *grpcAddr)
+	}
+	if !clusterMode {
+		listens = nil
+	}
+	security, err := sec.load(*addr, listens)
+	if err != nil {
+		log.Fatal(err)
 	}
 
 	raftMode := clusterMode && *replMode == replication.ReplicationRaft
@@ -196,16 +229,26 @@ func main() {
 			Peers:           clusterPeers,
 			Replication:     *replMode,
 			WriteDurability: durability,
+
+			RaftAdvertiseAddr: *raftAdvertise,
+			ClusterTLS:        security.clusterTLS,
+			NodeToken:         security.nodeToken,
+			HTTPTransport:     security.transport,
 		})
 		if err != nil {
 			log.Fatalf("failed to start cluster: %v", err)
 		}
 		if raftMode && *join != "" {
-			go joinCluster(*join, graphdbJoin(*nodeID, *raftAddr, httpBase))
+			go joinCluster(*join, graphdbJoin(*nodeID, *raftAdvertise, httpBase), security)
 		}
 	}
 
 	srv := server.New(db, *uiDir)
+	if err := security.apply(srv); err != nil {
+		log.Fatal(err)
+	}
+	srv.SetLogLevel(level)
+	stopHistory := srv.StartHistory()
 	if err := srv.SetReadConsistency(*readConsistency); err != nil {
 		log.Fatalf("invalid -read-consistency: %v", err)
 	}
@@ -222,9 +265,14 @@ func main() {
 	fmt.Println("║       GraphDB Management UI          ║")
 	fmt.Println("╚══════════════════════════════════════╝")
 	fmt.Printf("  Database : %s (%d shard(s))\n", *dbPath, *shards)
-	fmt.Printf("  API      : http://localhost%s/api/\n", *addr)
+	shown := *addr
+	if strings.HasPrefix(shown, ":") {
+		shown = "localhost" + shown
+	}
+	fmt.Printf("  API      : %s://%s/api/\n", sec.scheme(), shown)
+	fmt.Printf("  Security : %s\n", security.summary)
 	if *uiDir != "" {
-		fmt.Printf("  UI       : http://localhost%s/\n", *addr)
+		fmt.Printf("  UI       : %s://%s/\n", sec.scheme(), shown)
 	} else {
 		fmt.Println("  UI       : not configured (use -ui ./ui/dist)")
 		fmt.Println("  Dev mode : cd ui && npm run dev  (proxied to API)")
@@ -253,11 +301,16 @@ func main() {
 		ReadHeaderTimeout: 5 * time.Second,
 		IdleTimeout:       120 * time.Second,
 		MaxHeaderBytes:    1 << 20,
+		TLSConfig:         security.serverTLS,
 	}
 
 	// Start HTTP server in a goroutine.
 	go func() {
-		if err := httpServer.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+		serve := httpServer.ListenAndServe
+		if security.serverTLS != nil {
+			serve = func() error { return httpServer.ListenAndServeTLS("", "") }
+		}
+		if err := serve(); err != nil && err != http.ErrServerClosed {
 			log.Fatalf("HTTP server error: %v", err)
 		}
 	}()
@@ -279,6 +332,8 @@ func main() {
 		fmt.Println("  ✓ HTTP server stopped")
 	}
 
+	stopHistory()
+
 	// Phase 2: Stop cluster (Raft + gRPC).
 	if cluster != nil {
 		cluster.Close()
@@ -294,6 +349,24 @@ func main() {
 	fmt.Println("  Goodbye!")
 }
 
+// setupLogging sends all logs of the process to stderr in one format.
+func setupLogging(format, level string) (*slog.LevelVar, error) {
+	v := new(slog.LevelVar)
+	if err := v.UnmarshalText([]byte(level)); err != nil {
+		return nil, fmt.Errorf("invalid -log-level %q (want debug, info, warn or error)", level)
+	}
+	o := &slog.HandlerOptions{Level: v}
+	switch format {
+	case "text":
+		slog.SetDefault(slog.New(slog.NewTextHandler(os.Stderr, o)))
+	case "json":
+		slog.SetDefault(slog.New(slog.NewJSONHandler(os.Stderr, o)))
+	default:
+		return nil, fmt.Errorf("invalid -log-format %q (want text or json)", format)
+	}
+	return v, nil
+}
+
 func clusterPeersList(s string) []replication.ClusterPeer {
 	p, _ := replication.ParsePeers(s)
 	return p
@@ -305,16 +378,25 @@ func graphdbJoin(id, raftAddr, httpAddr string) server.JoinRequest {
 
 // joinCluster asks the cluster (through any listed member) to add this node,
 // retrying until a member accepts. Joining again after a restart is a no-op.
-func joinCluster(targets string, req server.JoinRequest) {
+func joinCluster(targets string, req server.JoinRequest, security *security) {
 	body, _ := json.Marshal(req)
-	client := &http.Client{Timeout: 30 * time.Second}
+	client := &http.Client{Timeout: 30 * time.Second, Transport: security.transport}
 	for attempt := 1; ; attempt++ {
 		for _, t := range strings.Split(targets, ",") {
 			t = strings.TrimRight(strings.TrimSpace(t), "/")
 			if t == "" {
 				continue
 			}
-			resp, err := client.Post(t+"/api/cluster/join", "application/json", bytes.NewReader(body))
+			hr, err := http.NewRequest(http.MethodPost, t+"/api/cluster/join", bytes.NewReader(body))
+			if err != nil {
+				log.Printf("join via %s: %v", t, err)
+				continue
+			}
+			hr.Header.Set("Content-Type", "application/json")
+			if security.nodeToken != "" {
+				hr.Header.Set("Authorization", "Bearer "+security.nodeToken)
+			}
+			resp, err := client.Do(hr)
 			if err != nil {
 				log.Printf("join via %s: %v", t, err)
 				continue
@@ -352,7 +434,7 @@ func moveAside(dir, reason string) {
 }
 
 // runMigration implements -migrate-to-raft.
-func runMigration(src, dst, nodeID, raftAddr, httpAddr string, snapshots replication.SnapshotConfig) {
+func runMigration(src, dst, nodeID, raftAddr, raftAdvertise, httpAddr string, snapshots replication.SnapshotConfig) {
 	if nodeID == "" || raftAddr == "" {
 		log.Fatal("-migrate-to-raft needs -node-id and -raft-addr: the node they name becomes the first member of the new cluster")
 	}
@@ -376,6 +458,8 @@ func runMigration(src, dst, nodeID, raftAddr, httpAddr string, snapshots replica
 		RaftDataDir:  filepath.Join(dst, "raft"),
 		HTTPAddr:     httpAddr,
 		Snapshots:    snapshots,
+
+		RaftAdvertiseAddr: raftAdvertise,
 	})
 	if err != nil {
 		log.Fatalf("migration: bootstrap Raft cluster: %v", err)

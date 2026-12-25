@@ -33,11 +33,11 @@ func TestCORSHeadersRequireOrigin(t *testing.T) {
 	}
 
 	req = httptest.NewRequest(http.MethodGet, "/api/health", nil)
-	req.Header.Set("Origin", "https://example.com")
+	req.Header.Set("Origin", "http://"+req.Host)
 	rec = httptest.NewRecorder()
 	srv.ServeHTTP(rec, req)
-	if got := rec.Header().Get("Access-Control-Allow-Origin"); got != "*" {
-		t.Fatalf("Origin response Access-Control-Allow-Origin=%q, want *", got)
+	if got := rec.Header().Get("Access-Control-Allow-Origin"); got != "http://"+req.Host {
+		t.Fatalf("Origin response Access-Control-Allow-Origin=%q, want the server's own origin", got)
 	}
 }
 

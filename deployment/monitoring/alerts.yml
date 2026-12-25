@@ -1,0 +1,77 @@
+# Prometheus alert rules for GoraphDB.
+#
+#   rule_files: [alerts.yml]
+#
+# The rules assume that every member of a cluster is scraped. The thresholds
+# are starting points: adjust the latencies to your workload.
+groups:
+  - name: goraphdb
+    rules:
+      - alert: GoraphDBDown
+        expr: up{job=~".*goraphdb.*"} == 0
+        for: 1m
+        labels: {severity: critical}
+        annotations:
+          summary: "{{ $labels.instance }} cannot be scraped"
+          description: The server is down, unreachable, or the scrape token was refused.
+
+      - alert: GoraphDBNoLeader
+        expr: max by (job) (graphdb_raft_has_leader) == 0
+        for: 30s
+        labels: {severity: critical}
+        annotations:
+          summary: The cluster has no leader
+          description: No node knows a leader, so writes fail. Check that a majority of the nodes is running and that they reach each other.
+
+      - alert: GoraphDBFollowerLost
+        expr: graphdb_raft_is_leader == 0 and graphdb_raft_last_contact_seconds > 10
+        for: 1m
+        labels: {severity: warning}
+        annotations:
+          summary: "{{ $labels.instance }} has not heard from the leader for {{ $value | humanizeDuration }}"
+
+      - alert: GoraphDBReplicaBehind
+        expr: graphdb_raft_apply_lag > 10000
+        for: 2m
+        labels: {severity: warning}
+        annotations:
+          summary: "{{ $labels.instance }} has {{ $value }} committed entries left to apply"
+          description: Reads on this node can return old data.
+
+      - alert: GoraphDBLeaderChangesOften
+        expr: increase(graphdb_raft_role_changes[15m]) > 4
+        labels: {severity: warning}
+        annotations:
+          summary: "{{ $labels.instance }} changed its Raft role {{ $value | humanize }} times in 15 minutes"
+          description: Usually an overloaded node, a slow disk or an unstable network.
+
+      - alert: GoraphDBServerErrors
+        expr: sum by (job, instance) (rate(graphdb_http_requests_total{code="5xx"}[5m])) > 0.1
+        for: 5m
+        labels: {severity: warning}
+        annotations:
+          summary: "{{ $labels.instance }} answers {{ $value | humanize }} requests per second with an error"
+
+      - alert: GoraphDBSlowReads
+        expr: histogram_quantile(0.99, sum by (job, instance, le) (rate(graphdb_query_duration_seconds_bucket{kind="read"}[5m]))) > 0.5
+        for: 10m
+        labels: {severity: warning}
+        annotations:
+          summary: "p99 of reads on {{ $labels.instance }} is {{ $value | humanizeDuration }}"
+          description: GET /api/queries/stats, or the Queries page of the console, shows which statements take the time.
+
+      - alert: GoraphDBSlowDisk
+        expr: histogram_quantile(0.99, sum by (job, instance, le) (rate(graphdb_log_sync_duration_seconds_bucket[5m]))) > 0.1
+        for: 10m
+        labels: {severity: warning}
+        annotations:
+          summary: "p99 of disk syncs on {{ $labels.instance }} is {{ $value | humanizeDuration }}"
+          description: Every write waits for a sync, so writes are slow.
+
+      - alert: GoraphDBAccessRefused
+        expr: rate(graphdb_auth_refused_total[5m]) > 1
+        for: 5m
+        labels: {severity: warning}
+        annotations:
+          summary: "{{ $labels.instance }} refuses {{ $value | humanize }} requests per second"
+          description: A client uses a wrong or expired token, or someone is trying tokens. The server's log names the addresses.

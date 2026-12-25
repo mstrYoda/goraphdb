@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"net/http"
 	"time"
 )
 
@@ -128,7 +127,7 @@ func probeOnce(
 
 func checkTargets(targets []string) error {
 	for _, t := range targets {
-		resp, err := http.Get(t + "/api/health")
+		resp, err := httpClient.Get(t + "/api/health")
 		if err != nil {
 			return fmt.Errorf("target %s unreachable: %w", t, err)
 		}
@@ -148,7 +147,7 @@ func checkTargets(targets []string) error {
 
 func detectLeader(targets []string) string {
 	for _, t := range targets {
-		resp, err := http.Get(t + "/api/cluster")
+		resp, err := httpClient.Get(t + "/api/cluster")
 		if err != nil {
 			continue
 		}
