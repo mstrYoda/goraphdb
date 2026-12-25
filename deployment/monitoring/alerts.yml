@@ -75,3 +75,12 @@ groups:
         annotations:
           summary: "{{ $labels.instance }} refuses {{ $value | humanize }} requests per second"
           description: A client uses a wrong or expired token, or someone is trying tokens. The server's log names the addresses.
+
+      - alert: GoraphDBBackupOverdue
+        # Only servers with -backup-every. Two intervals: one may be late.
+        expr: graphdb_backup_interval_seconds > 0 and time() - graphdb_backup_last_success_timestamp_seconds > 2 * graphdb_backup_interval_seconds
+        for: 15m
+        labels: {severity: critical}
+        annotations:
+          summary: "{{ $labels.instance }} has no recent backup"
+          description: Backups fail or do not run. The server's log and the console's settings page say why.

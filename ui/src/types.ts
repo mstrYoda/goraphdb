@@ -135,6 +135,20 @@ export interface MetricsSnapshot {
     go_version: string
   }
   raft?: Record<string, number>
+  /** Only with a backup directory. last_at_ms 0 = never. */
+  backup?: { every_ms: number; last_at_ms: number; failing: boolean }
+}
+
+export interface Backups {
+  enabled: boolean
+  dir?: string
+  every_ms?: number
+  keep?: number
+  running: boolean
+  last_at?: string
+  last_took_ms?: number
+  last_error?: string
+  files: { name: string; bytes: number; created_at: string }[]
 }
 
 export interface HistoryResponse {

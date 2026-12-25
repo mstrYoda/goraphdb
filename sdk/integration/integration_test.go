@@ -10,10 +10,12 @@
 package integration
 
 import (
+	"bytes"
 	"context"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -1009,5 +1011,33 @@ func TestIntegration_CypherBatch(t *testing.T) {
 	distinct, err := bin.client.Query(context.Background(), `MATCH (p:Person) RETURN count(DISTINCT p.name) AS n`)
 	if err != nil || len(distinct.Rows) != 1 || distinct.Rows[0]["n"] != int64(2) {
 		t.Fatalf("binary count distinct = %+v err=%v", distinct, err)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Backup
+// ---------------------------------------------------------------------------
+
+func TestBackupAndRestore(t *testing.T) {
+	env := newTestEnv(t)
+	for i := range 50 {
+		if _, err := env.db.AddNode(graphdb.Props{"i": i}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var b bytes.Buffer
+	if err := env.client.Backup(context.Background(), &b); err != nil {
+		t.Fatal(err)
+	}
+	dir := filepath.Join(t.TempDir(), "new")
+	info, err := graphdb.Restore(&b, dir, graphdb.RestoreOptions{})
+	if err != nil || info.Nodes != 50 {
+		t.Fatal(info, err)
+	}
+	if err := env.db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := env.client.Backup(context.Background(), &b); err == nil {
+		t.Fatal("no error from a server that cannot make a backup")
 	}
 }

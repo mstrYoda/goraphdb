@@ -1,5 +1,6 @@
 import type { ReactNode } from 'react'
 import {
+  Archive,
   KeyRound,
   Braces,
   Package,
@@ -286,7 +287,7 @@ export default function Features() {
             [ListTree, 'Ordered + range indexes', 'Equality, ranges and ORDER BY from one B-tree'],
             [Package, 'Batch SDK & msgpack', 'QueryBatch, /api/cypher/batch and binary responses'],
             [Braces, 'Prepared statements', 'Bounded 10K LRU plan cache'],
-            [Network, 'Cursor pagination', 'O(limit) scans, no offsets'],
+            [Archive, 'Backup and restore', 'While you write, on a schedule, checked'],
             [Layers, 'Graph algorithms', 'BFS, DFS, Dijkstra, topological sort'],
             [KeyRound, 'Tokens, roles and TLS', 'Read, write and admin access; encrypted between nodes'],
           ].map(([Icon, t, d]) => {

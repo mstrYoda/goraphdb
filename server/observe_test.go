@@ -219,6 +219,11 @@ func TestPanickingHandlerIsCounted(t *testing.T) {
 // Dashboards and alerts must only use series that the server exports.
 func TestMonitoringFilesUseExistingMetrics(t *testing.T) {
 	s := New(newServerTestDB(t), "")
+	stop, err := s.StartBackups(BackupSchedule{Dir: t.TempDir()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stop()
 	do(s, "GET", "/api/stats", "", "")
 	have := map[string]bool{"process_resident_memory_bytes": true} // Linux only
 	for name := range raftHelp {                                   // cluster only
@@ -259,6 +264,9 @@ func TestConsoleEndpoints(t *testing.T) {
 	}
 	g := run(`CREATE (a:Person {name: "Ann"})-[:KNOWS]->(b:Person {name: "Ben"}) RETURN a, b`)["graph"].(map[string]any)
 	n := g["nodes"].([]any)[0].(map[string]any)
+	if n["props"].(map[string]any)["name"] != "Ann" { // in any order
+		n = g["nodes"].([]any)[1].(map[string]any)
+	}
 	if l, _ := n["labels"].([]any); len(l) != 1 || l[0] != "Person" {
 		t.Errorf("graph nodes need labels: %v", n)
 	}

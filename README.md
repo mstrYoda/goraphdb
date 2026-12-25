@@ -42,6 +42,7 @@ A high-performance, embeddable graph database written in Go. Built on top of [bb
 - **Cluster status endpoint** — `GET /api/cluster` exposes node ID, role, leader ID, and cluster topology
 - **Cluster dashboard** — React UI page showing per-node stats, role indicators, replication progress bars, and health status with 5-second auto-refresh; aggregator endpoint proxies to all peers
 - **Graceful shutdown** — `SIGTERM`/`SIGINT` signal handler with ordered teardown: HTTP drain (10 s) → Raft stop → bbolt close; safe for Kubernetes pod termination and `Ctrl+C`
+- **Backup and restore** — backups while the database is in use, checked and compressed into one file; on a schedule or on request, and restorable into a new server or cluster. See [Backup and restore](#backup-and-restore)
 - **Management console** — Cypher editor with suggestions from your own schema, graph and plan views, explorer with editing, schema map, query statistics, metrics, cluster topology and settings
 
 ## Installation
@@ -1163,7 +1164,7 @@ curl https://db.example.com:7474/api/cypher -H "Authorization: Bearer $TOKEN" \
 |---|---|
 | `read` | Read queries, nodes, edges, statistics, metrics, cluster status |
 | `write` | `read`, plus change data, indexes and constraints |
-| `admin` | `write`, plus cluster membership, snapshots, compaction, settings, and query texts (statistics, slow and running queries, which it can also stop) |
+| `admin` | `write`, plus backups, cluster membership, snapshots, compaction, settings, and query texts (statistics, slow and running queries, which it can also stop) |
 
 A `read` token cannot write through any Cypher endpoint: the query engine
 itself refuses. Add or revoke tokens by editing the file; the change applies
@@ -1208,6 +1209,70 @@ requires stopping all nodes: nodes with and without them cannot talk.
 must now be given `-auth-file` or `-auth off`. Browser apps on another origin
 need `-cors-origins`.
 
+## Backup and restore
+
+A backup is one compressed file with everything: data, indexes, constraints and
+vectors, as of one moment. Reads and writes continue while it is made.
+
+### Make backups
+
+```bash
+# On a schedule: checks each file after writing it, and keeps the last 7
+graphdb-ui -db ./my-data.db -backup-dir /backups -backup-every 24h -backup-keep 7
+
+# On request (admin token)
+curl --fail -H "Authorization: Bearer $TOKEN" -o my.gdbackup https://db.example.com:7474/api/backup
+graphdb-ui -verify-backup my.gdbackup
+```
+
+The console's **Settings** page can download one too. In a cluster, any node
+answers and the backup has every write that was confirmed before the request.
+With `-backup-dir`, a node backs up its own copy, so one or two nodes with it
+are enough.
+
+Keep backups on another disk or machine, and protect them like the database:
+they are not encrypted.
+
+### Restore
+
+Restoring always creates a new database and never overwrites one. It checks
+every record before the database appears.
+
+```bash
+graphdb-ui -restore my.gdbackup -db ./restored.db
+```
+
+It prints the command to start the new database. Use the `-shards` number it
+shows, which is that of the original.
+
+To rebuild a cluster, restore on one node and let the others join it empty:
+
+```bash
+graphdb-ui -restore my.gdbackup -db ./node1 -node-id node1 -raft-addr 10.0.0.1:7000 -addr 10.0.0.1:7474
+graphdb-ui -db ./node1 -node-id node1 -raft-addr 10.0.0.1:7000 -addr 10.0.0.1:7474 ...
+graphdb-ui -db ./node2 -node-id node2 -raft-addr 10.0.0.2:7000 -addr 10.0.0.2:7474 -join http://10.0.0.1:7474 ...
+```
+
+A backup with several shards has to become a standalone database first; then
+convert it with `-migrate-to-raft`.
+
+### In Go
+
+```go
+info, err := db.Backup(ctx, w)                   // to any io.Writer
+info, err := db.BackupToFile(ctx, "my.gdbackup") // and checks the file
+info, err := graphdb.Restore(r, "./restored.db", graphdb.RestoreOptions{})
+
+err := client.Backup(ctx, w) // SDK: from a running server
+```
+
+### Good to know
+
+- What was written after the last backup is lost if you restore it. In a cluster, the loss of a minority of nodes needs no restore.
+- Test your backups: restore one into a scratch directory now and then.
+- `graphdb_backup_last_success_timestamp_seconds` and the `GoraphDBBackupOverdue` alert tell you when backups stop working. So does the console.
+- There is no recovery to a point between two backups yet.
+
 ## Observability
 
 Always on, and cheap: in our load test (16 clients) reads and writes were as
@@ -1232,7 +1297,7 @@ scrape_configs:
     static_configs: [{ targets: ["db.example.com:7474"] }]
 ```
 
-- `deployment/monitoring/alerts.yml`: nine alert rules, such as no leader, a replica that falls behind, or a slow disk
+- `deployment/monitoring/alerts.yml`: ten alert rules, such as no leader, a replica that falls behind, or no recent backup
 - `deployment/k8s/operator/config/monitoring/grafana-dashboard.json`: import it in Grafana
 
 The most useful metrics:
@@ -1247,6 +1312,7 @@ The most useful metrics:
 | `graphdb_storage_file_bytes`, `graphdb_storage_free_bytes` | Database size, and unused space in it |
 | `graphdb_raft_has_leader`, `graphdb_raft_apply_lag` | Cluster health, and entries left to apply |
 | `graphdb_auth_refused_total` | Requests refused for a missing token or role |
+| `graphdb_backup_last_success_timestamp_seconds` | When the newest backup was made (with `-backup-dir`) |
 
 ### Logs
 
@@ -1308,7 +1374,7 @@ npm run deploy                              # build + deploy to goraphdb.com (Cl
 | **Editor** (`/query`) | Cypher with suggestions, parameters, `EXPLAIN`/`PROFILE` as a tree, results as table, graph or JSON, CSV and JSON export, saved queries and history. `⌘/Ctrl+Enter` runs |
 | **Explorer** (`/explorer`) | Browse by label, follow relationships, create, edit, connect and delete |
 | **Schema** (`/schema`) | Map of labels and relationship types, properties, vectors, indexes and constraints |
-| **Settings** (`/settings`) | Access, slow-query threshold, log level, compaction |
+| **Settings** (`/settings`) | Access, slow-query threshold, log level, compaction, backups |
 
 `⌘/Ctrl+K` searches pages, labels and saved queries. With `-auth-file` the
 console asks for a token, keeps it in the browser tab only, and shows what its
@@ -1523,7 +1589,7 @@ go test -bench=. -benchmem # benchmarks
 ## Roadmap
 
 ### Phase 1 — Foundation
-- [ ] **Hot Backup / Restore** — consistent snapshot using bbolt's built-in `WriteTo`, zero downtime
+- [x] **Hot Backup / Restore** — consistent backup without stopping writes, scheduled or on request; restore into a new server or cluster
 - [x] **Write-Ahead Log (WAL)** — append-only segmented log (64 MB segments, CRC32, msgpack) with WALReader tailing support
 - [x] **Write Cypher** — `CREATE`, `MERGE` (upsert) support in the Cypher engine
 - [x] **Prometheus Metrics** — atomic counters with Prometheus text exposition
@@ -1541,7 +1607,7 @@ go test -bench=. -benchmem # benchmarks
 - [x] **Cluster Status Endpoint** — `GET /api/cluster` for topology introspection (node ID, role, leader)
 - [ ] **Point-in-Time Recovery** — replay WAL from a backup snapshot to restore data to any past timestamp
 - [ ] **Change Data Capture (CDC)** — streaming API for external consumers to subscribe to graph mutations in real time
-- [ ] **Authentication & TLS** — user/password auth and encrypted connections for network-exposed deployments
+- [x] **Authentication & TLS** — access tokens with roles, HTTPS, mutual TLS between nodes
 
 ### Phase 3 — Distributed Cluster
 - [x] ~~**gRPC Inter-Node Protocol**~~ — `StreamWAL` RPC of the deprecated WAL mode; Raft mode uses the Raft TCP transport

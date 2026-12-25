@@ -44,4 +44,10 @@ test('health findings', () => {
   assert.deepEqual(ids(null, null, null, false, 'localhost'), [])
   assert.deepEqual(ids(m, h({ reads: [10], errors: [5] }), { mode: 'cluster', leader_id: '' }, false, 'db.example'), ['leader', 'auth', 'errors', 'free'])
   assert.deepEqual(ids(null, h({ reads: [1000], errors: [1] }), null, true, 'x'), [])
+  const ok = { ...m, storage: { file_bytes: 1, log_bytes: 0, free_bytes: 0, open_reads: 0 }, process: { uptime_seconds: 9999 } }
+  const day = 86_400_000
+  assert.deepEqual(ids({ ...ok, backup: { every_ms: day, last_at_ms: Date.now() - day, failing: false } }, null, null, true, 'x'), [])
+  assert.deepEqual(ids({ ...ok, backup: { every_ms: day, last_at_ms: Date.now() - 3 * day, failing: false } }, null, null, true, 'x'), ['backup'])
+  assert.deepEqual(ids({ ...ok, backup: { every_ms: 0, last_at_ms: 0, failing: false } }, null, null, true, 'x'), [])
+  assert.deepEqual(ids({ ...ok, backup: { every_ms: 0, last_at_ms: 0, failing: true } }, null, null, true, 'x'), ['backup'])
 })

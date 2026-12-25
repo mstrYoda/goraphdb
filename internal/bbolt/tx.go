@@ -389,8 +389,7 @@ func (tx *Tx) Copy(w io.Writer) error {
 // WriteTo writes the entire database to a writer.
 // If err == nil then exactly tx.Size() bytes will be written into the writer.
 func (tx *Tx) WriteTo(w io.Writer) (n int64, err error) {
-	// Attempt to open reader with WriteFlag
-	f, err := tx.db.openFile(tx.db.path, os.O_RDONLY|tx.WriteFlag, 0)
+	f, err := tx.OpenFile()
 	if err != nil {
 		return 0, err
 	}
@@ -399,6 +398,33 @@ func (tx *Tx) WriteTo(w io.Writer) (n int64, err error) {
 			err = cerr
 		}
 	}()
+	return tx.WriteFileTo(f, w)
+}
+
+// OpenFile opens the file this transaction reads, for WriteFileTo. It fails
+// if another file took its path (GoraphDB addition: a compaction can replace
+// the file while a long copy runs, so the copy opens it at the beginning).
+func (tx *Tx) OpenFile() (*os.File, error) {
+	f, err := tx.db.openFile(tx.db.path, os.O_RDONLY|tx.WriteFlag, 0)
+	if err != nil {
+		return nil, err
+	}
+	want, err := tx.db.file.Stat()
+	if err == nil {
+		var got os.FileInfo
+		if got, err = f.Stat(); err == nil && !os.SameFile(want, got) {
+			err = fmt.Errorf("%s was replaced", tx.db.path)
+		}
+	}
+	if err != nil {
+		_ = f.Close()
+		return nil, err
+	}
+	return f, nil
+}
+
+// WriteFileTo is WriteTo with a file from OpenFile.
+func (tx *Tx) WriteFileTo(f *os.File, w io.Writer) (n int64, err error) {
 
 	// Generate a meta page. We use the same page data for both meta pages.
 	buf := make([]byte, tx.db.pageSize)

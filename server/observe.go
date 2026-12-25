@@ -550,6 +550,9 @@ func (s *Server) metricsSnapshot() map[string]any {
 	if s.cluster != nil {
 		snap["node_id"] = s.cluster.NodeID()
 	}
+	if b := s.backups.summary(); b != nil {
+		snap["backup"] = b
+	}
 	return snap
 }
 
@@ -579,6 +582,7 @@ func (s *Server) handleMetrics(w http.ResponseWriter, _ *http.Request) {
 	for _, rt := range used {
 		rt.latency.Snapshot().WritePrometheus(w, "graphdb_http_request_duration_seconds", fmt.Sprintf("route=%q", rt.pattern))
 	}
+	s.backups.writeMetrics(w)
 	gauge := func(name, help string, v float64) {
 		head(w, name, help, "gauge")
 		fmt.Fprintf(w, "%s %g\n", name, v)

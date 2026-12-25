@@ -1,4 +1,5 @@
 import type {
+  Backups,
   ClusterNodes,
   CypherResponse,
   GNode,
@@ -64,6 +65,49 @@ async function call<T>(method: string, path: string, body?: unknown, signal?: Ab
   return res.json()
 }
 
+/** Saves a response as a file and returns its size. Fails if it is not complete. */
+async function download(path: string): Promise<number> {
+  const get = async () => {
+    const res = await fetch('/api' + path, { headers: token ? { Authorization: `Bearer ${token}` } : {} }).catch(() => {
+      throw new ApiError('The server cannot be reached', 0)
+    })
+    if (!res.ok) throw new ApiError((await res.json().catch(() => ({}))).error || `HTTP ${res.status}`, res.status)
+    return res
+  }
+  const broken = () => new ApiError('The download broke off. Try again.', 0)
+  const pick = (window as any).showSaveFilePicker
+  if (pick) {
+    // Straight to the disk: a backup can be larger than the memory. The dialog
+    // comes first, because it needs the click.
+    const name = `goraphdb-${new Date().toISOString().replace(/[-:]|\.\d+/g, '')}.gdbackup`
+    let out: any
+    try {
+      out = await (await pick.call(window, { suggestedName: name })).createWritable()
+    } catch (e) {
+      if ((e as Error).name === 'AbortError') return -1
+      throw e
+    }
+    let size = 0
+    let res: Response
+    try {
+      res = await get()
+    } catch (e) {
+      await out.abort()
+      throw e
+    }
+    await res.body!.pipeThrough(new TransformStream({ transform(c, to) { size += c.byteLength; to.enqueue(c) } })).pipeTo(out).catch(() => { throw broken() })
+    return size
+  }
+  const res = await get()
+  const blob = await res.blob().catch(() => { throw broken() })
+  const a = document.createElement('a')
+  a.href = URL.createObjectURL(blob)
+  a.download = /filename="([^"]+)"/.exec(res.headers.get('Content-Disposition') ?? '')?.[1] ?? 'goraphdb.gdbackup'
+  a.click()
+  setTimeout(() => URL.revokeObjectURL(a.href), 60_000)
+  return blob.size
+}
+
 const enc = encodeURIComponent
 /** ?node=ID asks another member of the cluster through the connected one. */
 const at = (path: string, node?: string) => (node ? `${path}${path.includes('?') ? '&' : '?'}node=${enc(node)}` : path)
@@ -99,6 +143,9 @@ export const api = {
   slowQueries: (node?: string) => call<{ queries: SlowQuery[] }>('GET', at('/slow-queries?limit=100', node)),
   settings: (node?: string) => call<Settings>('GET', at('/settings', node)),
   changeSettings: (s: Partial<Settings>, node?: string) => call<Settings>('PUT', at('/settings', node), s),
+  backups: (node?: string) => call<Backups>('GET', at('/backups', node)),
+  makeBackup: (node?: string) => call<{ started: boolean }>('POST', at('/backups', node)),
+  downloadBackup: (node?: string) => download(at('/backup', node)),
   compact: (node?: string) => call<{ reclaimed_bytes: number; elapsed_ms: number }>('POST', at('/compact', node)),
 
   status: () => call<NodeStatus>('GET', '/cluster'),

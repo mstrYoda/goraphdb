@@ -59,6 +59,11 @@ type DB struct {
 	// see an update before the insert it depends on). Only used when the
 	// WAL is enabled; standalone DBs keep fully concurrent writes.
 	writeOrder sync.Mutex
+
+	// shardGate is read-held by writes to a database with several shards and
+	// no WAL, because they can commit to more than one. Backup takes it to
+	// begin on all shards between two writes.
+	shardGate sync.RWMutex
 }
 
 // Open creates or opens a graph database at the given directory path.
@@ -86,7 +91,11 @@ func resolveDurability(opts *Options) (bool, error) {
 	return noSync, nil
 }
 
+// Open opens the database in dir, or creates it.
 func Open(dir string, opts Options) (*DB, error) {
+	if m, _ := filepath.Glob(filepath.Join(dir, restorePrefix+"*")); len(m) > 0 {
+		return nil, fmt.Errorf("graphdb: %s holds an interrupted restore; empty the directory and restore again", dir)
+	}
 	if opts.ShardCount <= 0 {
 		opts.ShardCount = 1
 	}
@@ -354,11 +363,16 @@ func (db *DB) walAppend(op OpType, payloadStruct any) error {
 // lockWriteOrder acquires the commit-ordering lock (see DB.writeOrder) and
 // returns its release function. It must be held from before the bbolt write
 // until after the WAL append. It is not reentrant: public write methods must
-// not call each other while holding it. No-op when the WAL is disabled.
+// not call each other while holding it. Without the WAL it only marks a write
+// to several shards as running (see DB.shardGate).
 //
 //	defer db.lockWriteOrder()()
 func (db *DB) lockWriteOrder() func() {
 	if db.wal == nil {
+		if len(db.shards) > 1 {
+			db.shardGate.RLock()
+			return db.shardGate.RUnlock
+		}
 		return func() {}
 	}
 	db.writeOrder.Lock()

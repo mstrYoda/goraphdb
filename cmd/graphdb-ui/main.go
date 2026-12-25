@@ -89,6 +89,11 @@ func main() {
 
 	logFormat := flag.String("log-format", "text", `Log format: "text" or "json"`)
 	logLevel := flag.String("log-level", "info", "Log level: debug (includes every request), info, warn or error. Can be changed at runtime with PUT /api/settings")
+	backupDir := flag.String("backup-dir", "", "Directory for backups made by this server, best on another disk")
+	backupEvery := flag.Duration("backup-every", 0, "Make a backup into -backup-dir this often, e.g. 24h (0 = only on request)")
+	backupKeep := flag.Int("backup-keep", 7, "Backups to keep in -backup-dir; older ones are deleted (0 = keep all)")
+	restoreFrom := flag.String("restore", "", `Create the database at -db from this backup ("-" = standard input) and exit. -db must be new or empty. With -node-id and -raft-addr it becomes the first member of a new cluster`)
+	verifyBackup := flag.String("verify-backup", "", `Check that this backup is complete and undamaged ("-" = standard input), and exit`)
 	slowQueryMs := flag.Float64("slow-query-ms", 100, "Log queries that take longer than this many milliseconds (0 = off). Can be changed at runtime with PUT /api/settings")
 
 	var sec securityFlags
@@ -153,6 +158,14 @@ func main() {
 		*raftAdvertise = *raftAddr
 	}
 
+	if *verifyBackup != "" {
+		runVerifyBackup(*verifyBackup)
+		return
+	}
+	if *restoreFrom != "" {
+		runRestore(*restoreFrom, *dbPath, *nodeID, *raftAddr, *raftAdvertise, httpBase, snapshots)
+		return
+	}
 	if *migrateFrom != "" {
 		// Its Raft node runs alone and only briefly, so no network checks.
 		runMigration(*migrateFrom, *dbPath, *nodeID, *raftAddr, *raftAdvertise, httpBase, snapshots)
@@ -249,6 +262,14 @@ func main() {
 	}
 	srv.SetLogLevel(level)
 	stopHistory := srv.StartHistory()
+	stopBackups := func() {}
+	if *backupDir != "" {
+		if stopBackups, err = srv.StartBackups(server.BackupSchedule{Dir: *backupDir, Every: *backupEvery, Keep: *backupKeep}); err != nil {
+			log.Fatalf("-backup-dir: %v", err)
+		}
+	} else if *backupEvery != 0 {
+		log.Fatal("-backup-every needs -backup-dir")
+	}
 	if err := srv.SetReadConsistency(*readConsistency); err != nil {
 		log.Fatalf("invalid -read-consistency: %v", err)
 	}
@@ -328,11 +349,13 @@ func main() {
 
 	if err := httpServer.Shutdown(ctx); err != nil {
 		log.Printf("HTTP shutdown error: %v", err)
+		httpServer.Close() // downloads and streams that are still running
 	} else {
 		fmt.Println("  ✓ HTTP server stopped")
 	}
 
 	stopHistory()
+	stopBackups()
 
 	// Phase 2: Stop cluster (Raft + gRPC).
 	if cluster != nil {
@@ -445,11 +468,17 @@ func runMigration(src, dst, nodeID, raftAddr, raftAdvertise, httpAddr string, sn
 	}
 	fmt.Printf("  copied %d nodes, %d edges, %d indexes, %d composite indexes, %d constraints from %d shard(s)\n",
 		st.Nodes, st.Edges, st.Indexes, st.CompositeIndexes, st.Constraints, st.Shards)
+	firstMember(dst, nodeID, raftAddr, raftAdvertise, httpAddr, snapshots)
+}
+
+// firstMember makes a migrated or restored database the only member of a new
+// Raft cluster.
+func firstMember(dst, nodeID, raftAddr, raftAdvertise, httpAddr string, snapshots replication.SnapshotConfig) {
 	opts := graphdb.DefaultOptions()
 	opts.ShardCount = 1
 	db, err := graphdb.Open(dst, opts)
 	if err != nil {
-		log.Fatalf("open migrated database: %v", err)
+		log.Fatalf("open %s: %v", dst, err)
 	}
 	defer db.Close()
 	err = replication.FinishMigration(db, replication.ClusterConfig{
@@ -462,7 +491,7 @@ func runMigration(src, dst, nodeID, raftAddr, raftAdvertise, httpAddr string, sn
 		RaftAdvertiseAddr: raftAdvertise,
 	})
 	if err != nil {
-		log.Fatalf("migration: bootstrap Raft cluster: %v", err)
+		log.Fatalf("bootstrap Raft cluster: %v", err)
 	}
 	fmt.Println("Done. Next:")
 	fmt.Printf("  1. start this node:   graphdb-ui -db %s -node-id %s -raft-addr %s -replication raft ...\n", dst, nodeID, raftAddr)

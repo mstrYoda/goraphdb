@@ -1,9 +1,9 @@
 import { useEffect, useState, type FormEvent } from 'react'
-import { HardDrive, Info, KeyRound, LogOut, ShieldAlert, SlidersHorizontal } from 'lucide-react'
+import { Archive, Download, HardDrive, Info, KeyRound, LogOut, ShieldAlert, SlidersHorizontal } from 'lucide-react'
 import { api } from '../api/client'
 import { mod } from '../components/Layout'
 import { Fallback, PageHeader, Section, useAction, useFeedback } from '../components/ui'
-import { bytes, compact } from '../lib/format'
+import { ago, bytes, compact, duration } from '../lib/format'
 import { usePoll } from '../lib/hooks'
 import { NodePicker, useSession } from '../session'
 
@@ -86,6 +86,8 @@ export default function SettingsPage() {
         )}
       </Section>
 
+      {admin && <Backups node={node} />}
+
       <Section title="About" icon={Info}>
         <dl className="p-4 grid grid-cols-[100px_minmax(0,1fr)] sm:grid-cols-[130px_minmax(0,1fr)] gap-y-2 [&_dd]:break-words text-[13px]">
           <dt className="text-slate-500">Version</dt><dd className="font-mono text-slate-200">{m.data?.process.version ?? '—'}</dd>
@@ -95,5 +97,48 @@ export default function SettingsPage() {
         </dl>
       </Section>
     </div>
+  )
+}
+
+function Backups({ node }: { node?: string }) {
+  const { status } = useSession()
+  const { run, busy } = useAction()
+  const b = usePoll(() => api.backups(node), 5_000, [node])
+  const d = b.data
+  const [downloading, setDownloading] = useState(false)
+  const save = async () => {
+    setDownloading(true)
+    await run(() => api.downloadBackup(node), (n) => (n < 0 ? 'No backup saved' : `Saved a backup of ${bytes(n)}`))
+    setDownloading(false)
+  }
+  return (
+    <Section title="Backups" icon={Archive}>
+      <div className="p-4 space-y-4">
+        <div className="flex flex-wrap items-center gap-3">
+          <button className="btn-secondary" disabled={busy || d?.running} onClick={save}><Download className="w-3.5 h-3.5" /> {downloading ? 'Downloading…' : 'Download backup'}</button>
+          {d?.enabled && <button className="btn-secondary" disabled={busy || d.running} onClick={async () => { await run(() => api.makeBackup(node), 'Backup started'); b.refresh() }}>{d.running ? 'Backing up…' : 'Back up now'}</button>}
+          <p className="text-xs text-slate-500 flex-1 min-w-[200px]">Holds all data{status?.mode === 'cluster' && !node ? ' of the cluster' : ''}. Reads and writes continue meanwhile.</p>
+        </div>
+        {!d ? <Fallback error={b.error} loading={b.loading} what="backups" /> : d.enabled ? (
+          <>
+            {d.last_error && <p role="alert" className="text-[13px] text-red-300 break-words">The last backup failed: {d.last_error}</p>}
+            <p className="text-[13px] text-slate-300 break-words">
+              {d.every_ms ? `Every ${duration(d.every_ms / 1000)}` : 'Only on request'}{d.keep ? `, the last ${d.keep} are kept` : ''}, in <span className="font-mono text-[12px]">{d.dir}</span>
+            </p>
+            {d.files.length === 0 ? <p className="text-xs text-slate-500">No backups yet.</p> : (
+              <ul className="rounded-lg border border-slate-800 divide-y divide-slate-800 max-h-56 overflow-auto">
+                {d.files.map((f) => (
+                  <li key={f.name} className="flex flex-wrap items-baseline gap-x-3 px-3 py-2 text-[12px]">
+                    <span className="font-mono text-slate-200 break-all">{f.name}</span>
+                    <span className="ml-auto text-slate-500 tabular-nums">{bytes(f.bytes)} · {ago(f.created_at)}</span>
+                  </li>
+                ))}
+              </ul>
+            )}
+          </>
+        ) : <p className="text-xs text-slate-500">To make them automatically, start the server with <span className="font-mono text-slate-300">-backup-dir /backups -backup-every 24h</span>.</p>}
+        <p className="text-xs text-slate-500">To restore, stop using this database and create a new one: <span className="font-mono text-slate-300">graphdb-ui -restore FILE -db NEW-DIRECTORY</span></p>
+      </div>
+    </Section>
   )
 }

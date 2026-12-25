@@ -1,7 +1,7 @@
 # GoraphDB — Production Readiness Checklist
 
 ## Phase 1 — Foundation
-- [ ] **Hot Backup / Restore** — consistent snapshot using bbolt's built-in `WriteTo`, zero downtime
+- [x] **Hot Backup / Restore** — consistent backup without stopping writes, scheduled or on request; restore into a new server or cluster
 - [x] **Write-Ahead Log (WAL)** — append-only segmented log (64 MB segments, CRC32, msgpack) with WALReader tailing support; enables replication and point-in-time recovery
 - [x] **Write Cypher** — `CREATE`, `SET`, `DELETE`, `MERGE` support in the Cypher engine; `MATCH...SET` for property updates, `MATCH...DELETE` for node removal, `MERGE ON CREATE SET` / `ON MATCH SET` for conditional upserts
 - [x] **Prometheus Metrics** — atomic counters for queries, errors, cache hits/misses, node/edge CRUD, index lookups; `/metrics` Prometheus text endpoint + `/api/metrics` JSON endpoint
@@ -15,7 +15,7 @@
 - [x] **Raft-based Replication** — `hashicorp/raft` for leader election + WAL→gRPC log shipping for data replication; 1 leader + N followers with automatic failover, query router, and HTTP write forwarding
 - [ ] **Point-in-Time Recovery** — replay WAL from a backup snapshot to restore data to any past timestamp
 - [ ] **Change Data Capture (CDC)** — streaming API for external consumers to subscribe to graph mutations in real time
-- [ ] **Authentication & TLS** — user/password auth and encrypted connections for network-exposed deployments
+- [x] **Authentication & TLS** — access tokens with roles, HTTPS, mutual TLS between nodes
 - [x] **Write Cypher (CREATE)** — `CREATE (n:Label {props})`, `CREATE (a)-[:REL]->(b)`, comma-separated patterns, optional RETURN; unified `Cypher()` dispatches read/write automatically
 - [ ] **Cypher Aggregations** — `COUNT`, `SUM`, `AVG`, `MIN`, `MAX`, `COLLECT` and `WITH` clause for intermediate aggregation/filtering
 - [x] **OPTIONAL MATCH** — left-outer-join semantics for graph patterns ("find friends and their posts, even if they have none")

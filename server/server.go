@@ -108,6 +108,7 @@ type Server struct {
 	compacting  atomic.Bool
 	history     history
 	logLevel    *slog.LevelVar
+	backups     backupState
 }
 
 // New creates a ready-to-use Server.
@@ -282,6 +283,10 @@ func (s *Server) routes() {
 	s.handleLocal(RoleAdmin, "GET /api/queries/running", s.handleRunning)
 	s.handleAudited(RoleAdmin, "DELETE /api/queries/running/{id}", s.handleStopQuery).local = true
 	s.handleAudited(RoleAdmin, "POST /api/compact", s.handleCompact).local = true
+	// A backup holds all data.
+	s.handleAudited(RoleAdmin, "GET /api/backup", s.handleBackup).local = true
+	s.handleLocal(RoleAdmin, "GET /api/backups", s.handleListBackups)
+	s.handleAudited(RoleAdmin, "POST /api/backups", s.handleMakeBackup).local = true
 	s.handleLocal(RoleRead, "GET /api/settings", s.handleSettings)
 	s.handleAudited(RoleAdmin, "PUT /api/settings", s.handleChangeSettings).local = true
 

@@ -14,7 +14,15 @@
 #
 # Usage:
 #   docker build -t goraphdb:latest .
-#   docker run -p 7474:7474 -v goraphdb-data:/data/db goraphdb:latest
+#   docker run --rm goraphdb:latest -new-token my-app:admin   # put the printed entry in tokens.json
+#   docker run -p 7474:7474 -v goraphdb-data:/data/db \
+#     -v ./tokens.json:/tokens.json:ro goraphdb:latest \
+#     -db /data/db -addr :7474 -ui /ui/dist -auth-file /tokens.json
+#
+# Without tokens the server refuses to listen on a public address. To try it
+# out unprotected on your own machine only:
+#   docker run -p 127.0.0.1:7474:7474 goraphdb:latest \
+#     -db /data/db -addr :7474 -ui /ui/dist -auth off
 #
 # Cluster mode (Kubernetes operator passes these via entrypoint script):
 #   docker run -p 7474:7474 -p 7000:7000 -p 7001:7001 \

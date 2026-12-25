@@ -3,6 +3,7 @@ package goraphdb
 import (
 	"context"
 	"fmt"
+	"io"
 	"net/http"
 )
 
@@ -108,4 +109,34 @@ func (c *Client) ClusterNodes(ctx context.Context) (*ClusterNodesResult, error) 
 		return nil, err
 	}
 	return &result, nil
+}
+
+// ---------------------------------------------------------------------------
+// Backup
+// ---------------------------------------------------------------------------
+
+// Backup downloads a backup of the whole database to w. It needs an admin
+// token. Reads and writes on the server continue meanwhile.
+//
+// The client's timeout does not apply, because a download can take long; use
+// ctx to limit it. After an error, discard what was written: a backup that is
+// not complete cannot be restored. Restore one with graphdb-ui -restore.
+func (c *Client) Backup(ctx context.Context, w io.Writer) error {
+	unlimited := *c.cfg
+	hc := *c.cfg.httpClient
+	hc.Timeout = 0
+	unlimited.httpClient = &hc
+	long := &Client{baseURL: c.baseURL, cfg: &unlimited}
+	resp, err := long.doRawInnerAccept(ctx, http.MethodGet, "/api/backup", nil, "application/octet-stream")
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if err := checkStatus(resp); err != nil {
+		return err
+	}
+	if _, err := io.Copy(w, resp.Body); err != nil {
+		return fmt.Errorf("goraphdb: backup: %w", err)
+	}
+	return nil
 }

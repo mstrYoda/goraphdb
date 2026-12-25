@@ -98,6 +98,8 @@ func consistentRead(r *http.Request) bool {
 	case p == "/api/stats", p == "/api/indexes", p == "/api/constraints",
 		strings.HasPrefix(p, "/api/nodes"), strings.HasPrefix(p, "/api/edges"):
 		return true
+	case p == "/api/backup":
+		return r.URL.Query().Get("node") == "" // else of that node, as it is
 	}
 	return false
 }

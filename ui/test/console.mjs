@@ -46,7 +46,7 @@ async function main() {
   fs.writeFileSync(file, JSON.stringify({ tokens: Object.entries(tokens).map(([name, role]) => ({ name, role, sha256: crypto.createHash('sha256').update(secret[name]).digest('hex') })) }), { mode: 0o600 })
   const port = 17474 + (process.pid % 1000)
   const base = `http://127.0.0.1:${port}`
-  const server = start(bin, ['-db', path.join(tmp, 'db'), '-addr', `127.0.0.1:${port}`, '-ui', path.join(root, 'ui/dist'), '-auth-file', file, '-slow-query-ms', '0.000001'])
+  const server = start(bin, ['-db', path.join(tmp, 'db'), '-addr', `127.0.0.1:${port}`, '-ui', path.join(root, 'ui/dist'), '-auth-file', file, '-slow-query-ms', '0.000001', '-backup-dir', path.join(tmp, 'backups')])
   await until('server', async () => {
     if (server.exitCode !== null) throw new Error(server.log)
     return (await fetch(base + '/api/health')).ok
@@ -293,6 +293,23 @@ async function main() {
     await open('/cluster', 'One server')
     await shot('cluster')
   })
+  await step('backups: make one, download one, restore it', async () => {
+    await open('/settings', 'No backups yet')
+    await click('button', 'Back up now')
+    await see('.gdbackup')
+    await js('delete window.showSaveFilePicker; delete Window.prototype.showSaveFilePicker; window.showSaveFilePicker = undefined')
+    const saved = path.join(tmp, 'saved')
+    fs.mkdirSync(saved)
+    await cdp('Browser.setDownloadBehavior', { behavior: 'allow', downloadPath: saved })
+    await until('button enabled', () => js(`!(${el('button', 'Download backup')})?.disabled`))
+    await click('button', 'Download backup')
+    await see('Saved a backup of')
+    const file = await until('the file', () => fs.readdirSync(saved).find((f) => f.endsWith('.gdbackup')))
+    await js(`${el('button', 'Download backup')}.scrollIntoView({ block: 'center' })`)
+    await shot('backups')
+    const out = execFileSync(bin, ['-restore', path.join(saved, file), '-db', path.join(tmp, 'restored')]).toString()
+    assert.match(out, /Restored and checked: \d+ nodes/)
+  })
   await step('old addresses still work', async () => {
     await open('/slow-queries', 'Statements that took longer')
     await open('/indexes', 'Property indexes')
@@ -346,6 +363,7 @@ async function main() {
     await shot('cluster3')
     await cdp('Page.navigate', { url: `http://${at(1, mine)}/monitoring` })
     await see('Entries left to apply')
+    await until('node picker', () => js(`!!document.querySelector('select option[value="n${other}"]')`))
     await js(`(() => { const s = document.querySelector('select'); Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value').set.call(s, 'n${other}'); s.dispatchEvent(new Event('change', { bubbles: true })) })()`)
     await cdp('Page.navigate', { url: `http://${at(1, mine)}/dashboard` })
     await see(`n${other} · up`)

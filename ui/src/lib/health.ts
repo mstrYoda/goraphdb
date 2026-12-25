@@ -1,5 +1,5 @@
 import type { HistoryResponse, MetricsSnapshot, NodeStatus } from '../types'
-import { bytes, ms, percent } from './format.ts'
+import { bytes, duration, ms, percent } from './format.ts'
 
 export type Level = 'critical' | 'warning' | 'info'
 export interface Finding {
@@ -25,6 +25,10 @@ export function findings(m: MetricsSnapshot | null, h: HistoryResponse | null, s
     out.push({ id: 'contact', level: 'warning', title: 'This node has lost the leader', detail: `Last heard from ${Math.round(raft.last_contact_seconds)} s ago. Reads here can be old.`, to: '/cluster', action: 'View cluster' })
   if (raft && raft.apply_lag > 10_000)
     out.push({ id: 'lag', level: 'warning', title: 'This node is behind', detail: `${Math.round(raft.apply_lag)} committed entries are not applied yet.`, to: '/cluster', action: 'View cluster' })
+  const b = m?.backup
+  if (b?.failing) out.push({ id: 'backup', level: 'warning', title: 'The last backup failed', detail: b.last_at_ms ? `The newest good one is ${duration((Date.now() - b.last_at_ms) / 1000)} old.` : 'There is no good one yet.', to: '/settings', action: 'Backups' })
+  else if (b && b.every_ms > 0 && Date.now() - b.last_at_ms > 2 * b.every_ms && (m?.process?.uptime_seconds ?? 0) > 600)
+    out.push({ id: 'backup', level: 'warning', title: 'The last backup is too old', detail: `One is due every ${duration(b.every_ms / 1000)}.`, to: '/settings', action: 'Backups' })
   if (authOn === false && !/^(localhost|127\.|\[?::1)/.test(host))
     out.push({ id: 'auth', level: 'critical', title: 'Anyone who reaches this server has full access', detail: 'It runs without tokens. Start it with -auth-file and -tls-cert.', to: '/settings', action: 'Security' })
 
