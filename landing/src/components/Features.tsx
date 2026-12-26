@@ -237,7 +237,7 @@ export default function Features() {
             className="md:col-span-2"
             icon={Activity}
             title="Observable by default"
-            body="See which statements cost the most, stop one that runs too long, and look back 24 hours in the console. Prometheus metrics, alert rules and a Grafana dashboard are included."
+            body="See which statements cost the most, stop one that runs too long, and look back 24 hours in the console. Prometheus metrics, alert rules and a Grafana dashboard are included. When too many searches arrive at once, extra ones wait their turn and quick lookups keep moving."
           >
             <div className="grid grid-cols-3 gap-3">
               {[
