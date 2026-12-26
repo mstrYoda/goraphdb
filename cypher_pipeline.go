@@ -1188,25 +1188,6 @@ func evalOrderByExpr(e *Expression, pr projectedRow) (any, error) {
 	return nil, nil
 }
 
-func applyCompOpValues(left any, op CompOp, right any) bool {
-	cmp := compareValues(left, right)
-	switch op {
-	case OpEq:
-		return cmp == 0
-	case OpNeq:
-		return cmp != 0
-	case OpLt:
-		return cmp < 0
-	case OpGt:
-		return cmp > 0
-	case OpLte:
-		return cmp <= 0
-	case OpGte:
-		return cmp >= 0
-	}
-	return false
-}
-
 // evalAggregateExpr evaluates an expression in grouped mode. Aggregate calls
 // are computed over the group; other sub-expressions evaluate against a
 // representative row.
@@ -1232,35 +1213,25 @@ func evalAggregateExpr(e *Expression, group []map[string]any) (any, error) {
 		if err != nil {
 			return nil, err
 		}
-		return applyCompOpValues(left, e.Op, right), nil
-	case ExprAnd:
+		return evalComparisonValues(e.Op, left, right), nil
+	case ExprAnd, ExprOr:
+		l := logic{stop: e.Kind == ExprOr}
 		for i := range e.Operands {
 			v, err := evalAggregateExpr(&e.Operands[i], group)
 			if err != nil {
 				return nil, err
 			}
-			if !toBool(v) {
-				return false, nil
+			if l.add(v) {
+				return l.stop, nil
 			}
 		}
-		return true, nil
-	case ExprOr:
-		for i := range e.Operands {
-			v, err := evalAggregateExpr(&e.Operands[i], group)
-			if err != nil {
-				return nil, err
-			}
-			if toBool(v) {
-				return true, nil
-			}
-		}
-		return false, nil
+		return l.result(), nil
 	case ExprNot:
 		v, err := evalAggregateExpr(e.Inner, group)
 		if err != nil {
 			return nil, err
 		}
-		return !toBool(v), nil
+		return notValue(v), nil
 	case ExprCase:
 		var operand any
 		hasOperand := e.CaseOperand != nil
@@ -1277,11 +1248,7 @@ func evalAggregateExpr(e *Expression, group []map[string]any) (any, error) {
 			if err != nil {
 				return nil, err
 			}
-			matched := toBool(wv)
-			if hasOperand {
-				matched = compareValues(operand, wv) == 0
-			}
-			if matched {
+			if caseMatches(hasOperand, operand, wv) {
 				return evalAggregateExpr(&w.Then, group)
 			}
 		}

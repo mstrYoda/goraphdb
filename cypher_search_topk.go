@@ -16,11 +16,14 @@ import (
 //	RETURN ..., search.text(...) or search.hybrid(...) AS s
 //	ORDER BY s DESC [SKIP x] LIMIT y
 //
+// or MATCH (:Scope {name: $scope})-[:HAS]->(n[:Label] [{...}]), if the rest of
+// the query uses only n.
+//
 // A text is dropped as soon as its words are counted, so a search over many
 // nodes needs a few bytes for each instead of the node.
 type labelSearch struct {
 	label      string
-	candidates []NodeID // if not nil, only these; sorted
+	candidates []NodeID // if not nil, only these; no duplicates
 	hybrid     bool
 
 	// keep drops nodes. They are only valid during the call, unless fresh is set.
@@ -50,11 +53,17 @@ type searchDoc struct {
 func (db *DB) newLabelSearch(q *CypherQuery) (ls *labelSearch, call *Expression, err error) {
 	pat := q.Match.Pattern
 	if len(q.OrderBy) != 1 || !q.OrderBy[0].Desc || q.Limit <= 0 ||
-		len(q.Match.Parts) > 1 || len(pat.Nodes) != 1 || len(pat.Rels) != 0 ||
-		len(pat.Nodes[0].Labels) > 1 || pat.Nodes[0].Variable == "" ||
+		len(q.Match.Parts) > 1 || len(pat.Nodes) == 0 || len(pat.Nodes) > 2 || len(pat.Rels) != len(pat.Nodes)-1 ||
 		q.OptionalMatch != nil || len(q.ExtraMatches) > 0 || q.UnionNext != nil ||
 		q.With != nil || len(q.ExtraWiths) > 0 || q.Unwind != nil || q.Return.Distinct ||
 		itemsHaveAggregate(q.Return.Items) || orderItemsHaveAggregate(q.OrderBy) {
+		return nil, nil, nil
+	}
+	np := pat.Nodes[len(pat.Nodes)-1] // the nodes to rank
+	if len(np.Labels) > 1 || np.Variable == "" {
+		return nil, nil, nil
+	}
+	if len(pat.Rels) == 1 && !searchableHop(q) {
 		return nil, nil, nil
 	}
 	calls := 0
@@ -76,7 +85,6 @@ func (db *DB) newLabelSearch(q *CypherQuery) (ls *labelSearch, call *Expression,
 		return nil, nil, nil
 	}
 
-	np := pat.Nodes[0]
 	ls = &labelSearch{hybrid: call.FuncName == searchFuncHybrid}
 	if len(np.Labels) == 1 {
 		ls.label = np.Labels[0]
@@ -141,6 +149,63 @@ func (db *DB) newLabelSearch(q *CypherQuery) (ls *labelSearch, call *Expression,
 	return ls, call, nil
 }
 
+// searchableHop reports whether the pattern (a)-[r]->(n) of q only selects
+// nodes n: a is found by its properties, and nothing else refers to a or r.
+func searchableHop(q *CypherQuery) bool {
+	a, rel, n := q.Match.Pattern.Nodes[0], q.Match.Pattern.Rels[0], q.Match.Pattern.Nodes[1]
+	// ORDER BY is a search function of n or an alias, which may have the name of a
+	// variable.
+	rest := *q
+	rest.OrderBy = nil
+	return len(a.Props) > 0 && a.Variable != n.Variable && !analyzeVarUsage(&rest, a.Variable).referenced &&
+		!rel.VarLength && rel.Dir != Both && len(rel.Props) == 0 &&
+		rel.Variable != n.Variable && !analyzeVarUsage(&rest, rel.Variable).referenced
+}
+
+// hopCandidates returns the nodes at the other end of the relationships of a
+// searchableHop, in the order a traversal finds them. ok is false if one is found
+// twice: it then has several rows.
+func (db *DB) hopCandidates(ctx context.Context, q *CypherQuery) (ids []NodeID, ok bool, err error) {
+	rel := q.Match.Pattern.Rels[0]
+	starts, err := db.findCandidatesMode(q.Match.Pattern.Nodes[0], true)
+	if err != nil {
+		return nil, false, err
+	}
+	ids = []NodeID{}
+	sorted := true
+	for _, a := range starts {
+		if err := ctx.Err(); err != nil {
+			return nil, false, err
+		}
+		err := db.shardFor(a.ID).view(func(tx *bolt.Tx) error {
+			newTxReader(tx).forEachAdj(a.ID, rel.Dir, func(_ EdgeID, from, to NodeID, label []byte) bool {
+				if rel.Label != "" && !labelBytesEqualFold(label, rel.Label) {
+					return true
+				}
+				id := to
+				if rel.Dir == Incoming {
+					id = from
+				}
+				sorted = sorted && (len(ids) == 0 || ids[len(ids)-1] < id)
+				ids = append(ids, id)
+				return true
+			})
+			return nil
+		})
+		if err != nil {
+			return nil, false, err
+		}
+	}
+	if !sorted {
+		byID := slices.Clone(ids)
+		slices.Sort(byID)
+		if len(slices.Compact(byID)) < len(ids) {
+			return nil, false, nil
+		}
+	}
+	return ids, true, nil
+}
+
 // trySearchTopK answers a labelSearch. handled is false if q is not one, or if
 // an index finds the candidates faster than a scan.
 func (db *DB) trySearchTopK(ctx context.Context, q *CypherQuery) (res *CypherResult, handled bool, err error) {
@@ -148,8 +213,15 @@ func (db *DB) trySearchTopK(ctx context.Context, q *CypherQuery) (res *CypherRes
 	if ls == nil || err != nil {
 		return nil, false, err
 	}
-	np := q.Match.Pattern.Nodes[0]
-	if db.filterHasIndex(q, np) {
+	pat := q.Match.Pattern
+	np := pat.Nodes[len(pat.Nodes)-1]
+	if len(pat.Rels) == 1 {
+		ids, ok, err := db.hopCandidates(ctx, q)
+		if !ok || err != nil {
+			return nil, false, err
+		}
+		ls.candidates = ids
+	} else if db.filterHasIndex(q, np) {
 		return nil, false, nil
 	}
 
@@ -215,25 +287,18 @@ func (db *DB) searchNodes(ctx context.Context, ls *labelSearch, k int, fn func(n
 	})
 }
 
-// ids returns the nodes of a shard to look at, in order.
+// ids returns the nodes of a shard to look at. The label of candidates is not
+// checked yet.
 func (ls *labelSearch) ids(ctx context.Context, db *DB, s *shard, tx *bolt.Tx) ([]NodeID, error) {
 	var ids []NodeID
 	if ls.candidates != nil {
-		labels := tx.Bucket(bucketIdxNodeLabel).Cursor()
-		for i, id := range ls.candidates {
-			if i&0x3ff == 0 && ctx.Err() != nil {
-				return nil, ctx.Err()
+		if len(db.shards) == 1 {
+			return ls.candidates, nil
+		}
+		for _, id := range ls.candidates {
+			if db.shardFor(id) == s {
+				ids = append(ids, id)
 			}
-			if db.shardFor(id) != s {
-				continue
-			}
-			if ls.label != "" {
-				key := encodeLabelIndexKey(ls.label, id)
-				if k, _ := labels.Seek(key); !slices.Equal(k, key) {
-					continue
-				}
-			}
-			ids = append(ids, id)
 		}
 		return ids, nil
 	}
@@ -255,7 +320,7 @@ func (ls *labelSearch) ids(ctx context.Context, db *DB, s *shard, tx *bolt.Tx) (
 	return ids, nil
 }
 
-// scan reads the candidates of one shard, in the order of their IDs.
+// scan reads the candidates of one shard, in the order of ids.
 func (ls *labelSearch) scan(ctx context.Context, db *DB, s *shard, tx *bolt.Tx) ([]searchDoc, error) {
 	ids, err := ls.ids(ctx, db, s, tx)
 	if err != nil {
@@ -265,6 +330,7 @@ func (ls *labelSearch) scan(ctx context.Context, db *DB, s *shard, tx *bolt.Tx) 
 	read := func(from, to int) error {
 		reader := newTxReader(tx)
 		vectors := tx.Bucket(bucketVectors).Cursor()
+		labels := tx.Bucket(bucketIdxNodeLabel).Cursor()
 		var (
 			node    Node
 			props   Props
@@ -274,6 +340,12 @@ func (ls *labelSearch) scan(ctx context.Context, db *DB, s *shard, tx *bolt.Tx) 
 		for i := from; i < to; i++ {
 			if i&0x3ff == 0 && ctx.Err() != nil {
 				return ctx.Err()
+			}
+			if ls.candidates != nil && ls.label != "" {
+				key := encodeLabelIndexKey(ls.label, ids[i])
+				if k, _ := labels.Seek(key); !slices.Equal(k, key) {
+					continue
+				}
 			}
 			var n *Node
 			var err error

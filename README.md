@@ -590,12 +590,12 @@ GraphDB supports a broad read/write subset of the [Cypher](https://neo4j.com/doc
 | Node matching | `MATCH (n)`, labels `(n:Person:Actor)`, inline props `{name: "Alice"}`, comma-separated parts, multiple `MATCH` stages | Indexed equality/range lookups and unique constraints are checked before label scans |
 | Relationships | Single-hop fixed patterns, fixed chains of any length `(a)-[:R]->(b)-[:R]->(c)`, variable-length `*min..max`, any type `-[r]->`, incoming/bidirectional, inline rel props, bound rel variables | Variable-length relationships inside multi-stage/fixed-chain joins are not supported |
 | Paths | `p = shortestPath((a)-[:R*..N]->(b))`, `length(p)` | Endpoints can be indexed/bound; direction, label, and hop bounds respected |
-| Filtering | `WHERE`, `AND`/`OR`/`NOT`, `=`, `<>`, `<`, `<=`, `>`, `>=`, `CONTAINS`, `STARTS WITH`, `ENDS WITH`, missing/null-safe matching | String predicates are case-sensitive; non-string/nil operands are false |
+| Filtering | `WHERE`, `AND`/`OR`/`NOT`, parentheses, `=`, `<>`, `<`, `<=`, `>`, `>=`, `CONTAINS`, `STARTS WITH`, `ENDS WITH`, `IS NULL`, `IS NOT NULL` | A comparison with a missing value, or `<` between a number and a string, is null, and `WHERE` drops the row; use `IS NULL` to find missing values. String predicates are case-sensitive |
 | Projection | Property access, `type(r)`, `id(n)`, `length(...)`, aliases (`AS`), literals/lists, `DISTINCT`, `CASE [expr] WHEN ... THEN ... [ELSE ...] END` | |
 | Aggregation/grouping | `count(*)`, `count(expr)`, `count(DISTINCT expr)`, `collect`, `sum`, `min`, `max`, `avg`, grouping by non-aggregate return items, aggregate aliases in `ORDER BY` | `count(expr)` skips nil; empty pure aggregate returns one row |
 | Set operations | `UNION`, `UNION ALL`; final-branch `ORDER BY`/`SKIP`/`LIMIT` applies to the combined result | Column names come from the first branch; branches must return the same column count |
 | Row pipeline | `WITH ... [WHERE/ORDER BY/SKIP/LIMIT]`, chained multiple `WITH` stages, `UNWIND expr AS x`, `ORDER BY`, `SKIP`, `LIMIT` | One `UNWIND` clause per query |
-| Reads/writes | `CREATE` nodes/paths/batches, relationship props, `MATCH ... CREATE` edges between bound endpoints, `MERGE` nodes and relationships (`MATCH ... MERGE (a)-[r:R]->(b)`), `ON CREATE SET`/`ON MATCH SET`, `MATCH ... SET`, `REMOVE n.prop` / `REMOVE n:Label`, `MATCH ... [DETACH] DELETE`, `OPTIONAL MATCH` with single/multi-hop chains and `WHERE` | `DELETE` on a node always removes its relationships too, with or without `DETACH`. `SET n.prop = null` removes the property. `SET n:Label` and `CREATE` after `WITH`/`UNWIND`/`SET`/`REMOVE`/`DELETE`/`OPTIONAL MATCH` are not supported |
+| Reads/writes | `CREATE` nodes/paths/batches, relationship props, `MATCH ... CREATE` edges between bound endpoints, `MERGE` nodes and relationships (`MATCH ... MERGE (a)-[r:R]->(b)`), `ON CREATE SET`/`ON MATCH SET`, `MATCH ... SET`, `REMOVE n.prop` / `REMOVE n:Label`, `MATCH ... [DETACH] DELETE`, `OPTIONAL MATCH` with single/multi-hop chains and `WHERE` | `DELETE` on a node always removes its relationships too, with or without `DETACH`. `SET n.prop = null` removes the property. `MERGE` with a null property is an error. `SET n:Label` and `CREATE` after `WITH`/`UNWIND`/`SET`/`REMOVE`/`DELETE`/`OPTIONAL MATCH` are not supported |
 | Vectors | `vector(list)`, `vector(n.prop)`, `vector.similarity.cosine(a, b)`, `vector.similarity.euclidean(a, b)` | See [Vector Search](#vector-search) |
 | Search | `search.text(n.prop, $words)`, `search.hybrid(n.text, $words, n.embedding, $vector)` | Only in `RETURN` and `ORDER BY`. See [Text and Hybrid Search](#text-and-hybrid-search) |
 | Tooling | Parameters `$param`, prepared statements, `EXPLAIN`, `PROFILE`, streaming `CypherStream`, `DB.CypherBatch`, query cache | |
@@ -912,8 +912,9 @@ for _, hit := range found {
 - **The functions work in `RETURN` and `ORDER BY`**, because a score depends on all
   matched rows. The words and the vector you search for must be parameters or
   constants.
-- **There is no text index.** Every matched text is read: about 1 ms for the 1,000
-  memories of one user and 15 to 30 ms for 100,000, on a laptop. Writes cost
+- **There is no text index.** Every matched text is read: under 1 ms for the 1,000
+  memories of one user, about 4 ms for 10,000 and 15 to 30 ms for 100,000, on a
+  laptop. Writes cost
   nothing extra.
 - **Not supported:** word forms ("run" does not find "running"), phrases, typing
   errors, and languages written without spaces, such as Chinese.

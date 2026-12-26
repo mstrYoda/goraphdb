@@ -38,6 +38,7 @@ import (
 
 // parser holds the state for parsing a token stream.
 type parser struct {
+	depth  int // of nested expressions
 	tokens []Token
 	pos    int
 	write  *CypherWrite // non-nil when a MATCH ... CREATE query was parsed
@@ -984,8 +985,16 @@ func (p *parser) parseOrderItems() ([]OrderItem, error) {
 
 // parseExpr → parseOrExpr
 func (p *parser) parseExpr() (Expression, error) {
+	if p.depth++; p.depth > maxExprDepth {
+		return Expression{}, fmt.Errorf("cypher parser: expression is nested more than %d levels deep", maxExprDepth)
+	}
+	defer func() { p.depth-- }()
 	return p.parseOrExpr()
 }
+
+// maxExprDepth keeps a statement from overflowing the stack, which would end the
+// process.
+const maxExprDepth = 500
 
 // parseOrExpr → parseAndExpr (OR parseAndExpr)*
 func (p *parser) parseOrExpr() (Expression, error) {
@@ -1050,6 +1059,19 @@ func (p *parser) parseComparison() (Expression, error) {
 		return Expression{}, err
 	}
 
+	// IS NULL, IS NOT NULL. IS is not a keyword: it can still be a name.
+	if t := p.cur(); t.Kind == tokIdent && strings.EqualFold(t.Text, "IS") {
+		op := OpIsNull
+		p.advance()
+		if p.match(tokNot) {
+			op = OpIsNotNull
+		}
+		if _, err := p.expect(tokNull); err != nil {
+			return Expression{}, fmt.Errorf("cypher parser: expected NULL or NOT NULL after IS")
+		}
+		return compExpr(left, op, litExpr(nil)), nil
+	}
+
 	// String predicates: CONTAINS, STARTS WITH, ENDS WITH.
 	switch p.cur().Kind {
 	case tokContains:
@@ -1104,12 +1126,23 @@ func (p *parser) parseComparison() (Expression, error) {
 
 // parsePrimary parses:
 //
+//	'(' expr ')'       → the inner expression
 //	ident '.' ident    → PropAccess
 //	ident '(' expr ')' → FuncCall
 //	ident              → VarRef
 //	literal            → Literal
 func (p *parser) parsePrimary() (Expression, error) {
 	t := p.cur()
+
+	// ( expr )
+	if p.match(tokLParen) {
+		inner, err := p.parseExpr()
+		if err != nil {
+			return Expression{}, err
+		}
+		_, err = p.expect(tokRParen)
+		return inner, err
+	}
 
 	// CASE expression.
 	if t.Kind == tokCase {

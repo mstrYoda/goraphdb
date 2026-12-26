@@ -220,6 +220,19 @@ func (db *DB) executeMerge(ctx context.Context, m *CypherMerge) (*CypherResult, 
 		return nil, err
 	}
 
+	// Null equals nothing, so such a MERGE would create a copy every time.
+	merged := []map[string]any{m.Pattern.Props}
+	if r := m.Relationship; r != nil {
+		merged = append(merged, r.From.Props, r.Rel.Props, r.To.Props)
+	}
+	for _, props := range merged {
+		for name, v := range props {
+			if isNull(v) {
+				return nil, fmt.Errorf("cypher exec: MERGE cannot use null for property %q", name)
+			}
+		}
+	}
+
 	baseBindings := []map[string]any{{}}
 	if m.Match != nil {
 		matched, err := db.collectMatchBindings(ctx, m.Match)

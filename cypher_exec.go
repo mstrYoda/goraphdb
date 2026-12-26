@@ -1155,7 +1155,10 @@ func (db *DB) execSingleHopMatch(ctx context.Context, q *CypherQuery) (*CypherRe
 				continue
 			}
 
-			// Apply "b" inline property filter.
+			// Apply the labels and the inline property filter of "b".
+			if !matchLabels(bNode.Labels, bPat.Labels) {
+				continue
+			}
 			if needBProps && !matchProps(bNode.Props, bPat.Props) {
 				continue
 			}
@@ -1241,6 +1244,9 @@ func (db *DB) execSingleHopMatch(ctx context.Context, q *CypherQuery) (*CypherRe
 							bNode, err = reader.node(targetID, needBProps, needBLabels, bProjectProps)
 						}
 						if err != nil {
+							return true
+						}
+						if !matchLabels(bNode.Labels, bPat.Labels) {
 							return true
 						}
 						if needBProps && !matchProps(bNode.Props, bPat.Props) {
@@ -1342,6 +1348,9 @@ func (db *DB) execSingleHopMatch(ctx context.Context, q *CypherQuery) (*CypherRe
 						bNode, nextReuseProps, err := reader.nodeInto(targetID, needBProps, needBLabels, bProjectProps, &reuseNode, reuseProps)
 						reuseProps = nextReuseProps
 						if err != nil {
+							return true
+						}
+						if !matchLabels(bNode.Labels, bPat.Labels) {
 							return true
 						}
 						if needBProps && !matchProps(bNode.Props, bPat.Props) {
@@ -2397,36 +2406,25 @@ func evalExpr(e *Expression, bindings map[string]any) (any, error) {
 	case ExprComparison:
 		return evalComparison(e, bindings)
 
-	case ExprAnd:
-		for _, op := range e.Operands {
-			v, err := evalBool(&op, bindings)
+	case ExprAnd, ExprOr:
+		l := logic{stop: e.Kind == ExprOr}
+		for i := range e.Operands {
+			v, err := evalExpr(&e.Operands[i], bindings)
 			if err != nil {
 				return nil, err
 			}
-			if !v {
-				return false, nil
+			if l.add(v) {
+				return l.stop, nil
 			}
 		}
-		return true, nil
-
-	case ExprOr:
-		for _, op := range e.Operands {
-			v, err := evalBool(&op, bindings)
-			if err != nil {
-				return nil, err
-			}
-			if v {
-				return true, nil
-			}
-		}
-		return false, nil
+		return l.result(), nil
 
 	case ExprNot:
-		v, err := evalBool(e.Inner, bindings)
+		v, err := evalExpr(e.Inner, bindings)
 		if err != nil {
 			return nil, err
 		}
-		return !v, nil
+		return notValue(v), nil
 
 	case ExprList:
 		out := make([]any, len(e.Operands))
@@ -2467,11 +2465,7 @@ func evalCaseExpr(e *Expression, bindings map[string]any) (any, error) {
 		if err != nil {
 			return nil, err
 		}
-		matched := toBool(wv)
-		if hasOperand {
-			matched = compareValues(operand, wv) == 0
-		}
-		if matched {
+		if caseMatches(hasOperand, operand, wv) {
 			return evalExpr(&cw.Then, bindings)
 		}
 	}
@@ -2522,34 +2516,24 @@ func evalNodeExprFast(e *Expression, varName string, n *Node) (any, bool, error)
 			return nil, false, err
 		}
 		return evalComparisonValues(e.Op, left, right), true, nil
-	case ExprAnd:
+	case ExprAnd, ExprOr:
+		l := logic{stop: e.Kind == ExprOr}
 		for i := range e.Operands {
 			v, ok, err := evalNodeExprFast(&e.Operands[i], varName, n)
 			if err != nil || !ok {
 				return nil, false, err
 			}
-			if !toBool(v) {
-				return false, true, nil
+			if l.add(v) {
+				return l.stop, true, nil
 			}
 		}
-		return true, true, nil
-	case ExprOr:
-		for i := range e.Operands {
-			v, ok, err := evalNodeExprFast(&e.Operands[i], varName, n)
-			if err != nil || !ok {
-				return nil, false, err
-			}
-			if toBool(v) {
-				return true, true, nil
-			}
-		}
-		return false, true, nil
+		return l.result(), true, nil
 	case ExprNot:
 		v, ok, err := evalNodeExprFast(e.Inner, varName, n)
 		if err != nil || !ok {
 			return nil, false, err
 		}
-		return !toBool(v), true, nil
+		return notValue(v), true, nil
 	case ExprCase:
 		// CASE can be evaluated without bindings when it only references the
 		// single node variable; otherwise fall back to generic evaluation.
@@ -2601,37 +2585,6 @@ func exprUsesOnlyVar(e *Expression, varName string) bool {
 	return true
 }
 
-func evalComparisonValues(op CompOp, left, right any) bool {
-	cmp := compareValues(left, right)
-	switch op {
-	case OpEq:
-		return cmp == 0
-	case OpNeq:
-		return cmp != 0
-	case OpLt:
-		return cmp < 0
-	case OpGt:
-		return cmp > 0
-	case OpLte:
-		return cmp <= 0
-	case OpGte:
-		return cmp >= 0
-	case OpContains:
-		ls, lok := left.(string)
-		rs, rok := right.(string)
-		return lok && rok && strings.Contains(ls, rs)
-	case OpStartsWith:
-		ls, lok := left.(string)
-		rs, rok := right.(string)
-		return lok && rok && strings.HasPrefix(ls, rs)
-	case OpEndsWith:
-		ls, lok := left.(string)
-		rs, rok := right.(string)
-		return lok && rok && strings.HasSuffix(ls, rs)
-	}
-	return false
-}
-
 func evalBoolNode(e *Expression, varName string, n *Node) (bool, error) {
 	if e == nil {
 		return true, nil
@@ -2656,45 +2609,7 @@ func evalComparison(e *Expression, bindings map[string]any) (any, error) {
 		return nil, err
 	}
 
-	cmp := compareValues(left, right)
-
-	switch e.Op {
-	case OpEq:
-		return cmp == 0, nil
-	case OpNeq:
-		return cmp != 0, nil
-	case OpLt:
-		return cmp < 0, nil
-	case OpGt:
-		return cmp > 0, nil
-	case OpLte:
-		return cmp <= 0, nil
-	case OpGte:
-		return cmp >= 0, nil
-	case OpContains:
-		ls, lok := left.(string)
-		rs, rok := right.(string)
-		if !lok || !rok {
-			return false, nil
-		}
-		return strings.Contains(ls, rs), nil
-	case OpStartsWith:
-		ls, lok := left.(string)
-		rs, rok := right.(string)
-		if !lok || !rok {
-			return false, nil
-		}
-		return strings.HasPrefix(ls, rs), nil
-	case OpEndsWith:
-		ls, lok := left.(string)
-		rs, rok := right.(string)
-		if !lok || !rok {
-			return false, nil
-		}
-		return strings.HasSuffix(ls, rs), nil
-	default:
-		return false, nil
-	}
+	return evalComparisonValues(e.Op, left, right), nil
 }
 
 // evalFunc evaluates a built-in function call.
@@ -2780,7 +2695,8 @@ func getProperty(obj any, prop string) any {
 	return nil
 }
 
-// matchProps checks whether a node's properties match all constraints.
+// matchProps checks whether a node's properties match all constraints. Null
+// matches nothing, like in a comparison.
 func matchProps(actual Props, constraints map[string]any) bool {
 	if constraints == nil {
 		return true
@@ -2790,7 +2706,7 @@ func matchProps(actual Props, constraints map[string]any) bool {
 		if !ok {
 			return false
 		}
-		if compareValues(actual, expected) != 0 {
+		if isNull(actual) || isNull(expected) || compareValues(actual, expected) != 0 {
 			return false
 		}
 	}
@@ -2881,18 +2797,6 @@ func compareValues(a, b any) int {
 
 	// Mixed types: align ordering with the ordered/range index type tags
 	// (number < string < bool), then fall back to string forms.
-	typeRank := func(v any) int {
-		if _, ok := toFloat64(v); ok {
-			return 1
-		}
-		switch v.(type) {
-		case string:
-			return 2
-		case bool:
-			return 3
-		}
-		return 4
-	}
 	ra, rb := typeRank(a), typeRank(b)
 	if ra != rb {
 		if ra < rb {
@@ -2901,6 +2805,19 @@ func compareValues(a, b any) int {
 		return 1
 	}
 	return strings.Compare(fmt.Sprint(a), fmt.Sprint(b))
+}
+
+func typeRank(v any) int {
+	if _, ok := toFloat64(v); ok {
+		return 1
+	}
+	switch v.(type) {
+	case string:
+		return 2
+	case bool:
+		return 3
+	}
+	return 4
 }
 
 // toBool coerces a value to bool.

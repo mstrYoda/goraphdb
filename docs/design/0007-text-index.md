@@ -1,6 +1,29 @@
 # 0007: Optional text index
 
-Status: proposed
+Status: postponed on December 26, 2026
+
+## Decision
+
+Not built for now. Before starting, a profile showed that `recall` spent most of
+its time loading nodes one after another, not splitting texts. A search in one
+scope now reads its nodes the way a search over a label does: in parallel, only
+the properties it needs, and without keeping them. Through the Go API, top 10:
+
+| Memories in the scope | Before | Now |
+|---|---|---|
+| 1,000 | 1.6 ms | 0.7 ms |
+| 10,000 | 13.1 to 13.9 ms | 3.7 to 4.3 ms |
+| 50,000 | 66 ms | 14 to 17 ms |
+
+With 8 clients at once, 10,000 memories went from about 260 to 430 searches per
+second.
+
+That is more than the factor of two this index had to reach, without a new file
+format, slower commits or an upgrade order for clusters. An index would still be
+faster for large scopes and whole graphs. It becomes worth its cost when users
+often search more than about 50,000 texts at once, or many clients search scopes of
+10,000. The rest of this document is the plan for that day; its comparison
+must then be made with the numbers above.
 
 ## Goal
 

@@ -23,7 +23,7 @@ func searchFixture(t testing.TB, db *DB, n int) {
 		}
 		return strings.Join(out, " ")
 	}
-	scope, err := db.AddNodeWithLabels([]string{"Scope"}, Props{"name": "s"})
+	scope, err := db.AddNodeWithLabels([]string{"Scope"}, Props{"name": "s", "n": -10})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -49,6 +49,29 @@ func searchFixture(t testing.TB, db *DB, n int) {
 	if err := db.SetVectors(context.Background(), "e", vectors); err != nil {
 		t.Fatal(err)
 	}
+	// More scopes: found in another order than by ID, linked twice, linked the
+	// other way round, and with a node of another label.
+	var more []NodeID
+	for i, name := range []string{"backwards", "twice", "in", "mixed"} {
+		id, err := db.AddNodeWithLabels([]string{"Scope"}, Props{"name": name, "n": -20 - i})
+		if err != nil {
+			t.Fatal(err)
+		}
+		more = append(more, id)
+	}
+	other, err := db.AddNodeWithLabels([]string{"Other"}, Props{"n": -1, "text": "red cat", "kind": 2})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := min(len(ids), 300) - 1; i >= 0; i-- {
+		edges = append(edges, Edge{From: more[0], To: ids[i], Label: "HAS"},
+			Edge{From: more[1], To: ids[i], Label: "HAS"}, Edge{From: ids[i], To: more[2], Label: "IN"},
+			Edge{From: more[3], To: ids[i], Label: []string{"HAS", "HAD"}[i%2]})
+		if i%50 == 0 {
+			edges = append(edges, Edge{From: more[1], To: ids[i], Label: "HAS"})
+		}
+	}
+	edges = append(edges, Edge{From: more[3], To: other, Label: "HAS"})
 	if _, err := db.AddEdgeBatch(edges); err != nil {
 		t.Fatal(err)
 	}
@@ -61,12 +84,21 @@ func TestLimitedSearchEqualsFullSort(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			opts := DefaultOptions()
 			opts.ShardCount = shards
-			db, err := Open(t.TempDir(), opts)
+			dir := t.TempDir()
+			db, err := Open(dir, opts)
 			if err != nil {
 				t.Fatal(err)
 			}
-			defer db.Close()
 			searchFixture(t, db, 1500)
+			// The node cache still has the numbers as the fixture's int; read
+			// everything from the file.
+			if err := db.Close(); err != nil {
+				t.Fatal(err)
+			}
+			if db, err = Open(dir, opts); err != nil {
+				t.Fatal(err)
+			}
+			defer db.Close()
 			params := map[string]any{"w": "red cat", "q": []any{1.0, 0.0, 0.0}, "none": nil}
 
 			for _, match := range []string{
@@ -76,6 +108,16 @@ func TestLimitedSearchEqualsFullSort(t *testing.T) {
 				`MATCH (m) WHERE m.n < 900`,
 				`MATCH (s:Scope {name: "s"})-[:HAS]->(m:M)`,
 				`MATCH (s:Scope {name: "s"})-[:HAS]->(m) WHERE m.kind = 2`,
+				`MATCH (s:Scope {name: "backwards"})-[:HAS]->(m:M) WHERE m.kind <> 1`,
+				`MATCH (s:Scope {name: "twice"})-[:HAS]->(m:M)`,
+				`MATCH (m:M)-[:IN]->(s:Scope {name: "in"})`,
+				`MATCH (s:Scope {name: "in"})<-[r:IN]-(m:M {kind: 0})`,
+				`MATCH (s:Scope {name: "mixed"})-[:has]->(m:M)`,
+				`MATCH (s:Scope {name: "mixed"})-[]->(m)`,
+				`MATCH (s:Scope {name: "mixed"})-[r]->(m) WHERE type(r) = "HAD"`,
+				`MATCH (s:Scope {name: "s"})-[:HAS]->(m:M) WHERE s.name <> "s" OR m.kind = 1`,
+				`MATCH (s:Scope {name: "nobody"})-[:HAS]->(m:M)`,
+				`MATCH (s:Scope)-[:HAS]->(m:M) WHERE s.name = "backwards"`,
 			} {
 				for _, rest := range []string{
 					`RETURN m.n AS n, search.text(m.text, $w) AS s ORDER BY s DESC`,
@@ -138,6 +180,36 @@ func TestLimitedSearchEqualsFullSort(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// The search of an agent's memories must take the way that keeps no nodes, and
+// patterns it cannot answer must not.
+func TestScopedSearchShortcut(t *testing.T) {
+	db := testDB(t)
+	searchFixture(t, db, 400)
+	const rest = ` RETURN m.n AS n, search.text(m.text, "red cat") AS s ORDER BY s DESC LIMIT 5`
+	for match, want := range map[string]bool{
+		`MATCH (s:Scope {name: "s"})-[:HAS]->(m:M)`:                        true,
+		`MATCH (:Scope {name: "backwards"})-[:HAS]->(m:M {kind: 1})`:       true,
+		`MATCH (s:Scope {name: "in"})<-[:IN]-(m:M)`:                        true,
+		`MATCH (s:Scope {name: "nobody"})-[:HAS]->(m:M)`:                   true,
+		`MATCH (s:Scope {name: "twice"})-[:HAS]->(m:M)`:                    false,
+		`MATCH (s:Scope {name: "s"})-[:HAS]->(m:M) WHERE s.name = "s"`:     false,
+		`MATCH (s:Scope {name: "mixed"})-[r]->(m:M) WHERE type(r) = "HAD"`: false,
+		`MATCH (s:Scope {name: "s"})-[:HAS*1..2]->(m:M)`:                   false,
+		`MATCH (s:Scope {name: "s"})-[:HAS]-(m:M)`:                         false,
+		`MATCH (s:Scope)-[:HAS]->(m:M)`:                                    false,
+		`MATCH (s:Scope {name: "in"})<-[:IN]-(m:M)<-[:HAS]-(x:Scope)`:      false,
+	} {
+		ast, err := parseCypher(match + rest)
+		if err != nil {
+			t.Fatalf("%s: %v", match, err)
+		}
+		_, handled, err := db.trySearchTopK(context.Background(), ast.read)
+		if err != nil || handled != want {
+			t.Errorf("%s: handled = %v, %v, want %v", match, handled, err, want)
+		}
 	}
 }
 

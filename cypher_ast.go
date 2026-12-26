@@ -266,6 +266,8 @@ const (
 	OpContains                 // CONTAINS
 	OpStartsWith               // STARTS WITH
 	OpEndsWith                 // ENDS WITH
+	OpIsNull                   // IS NULL; the right side is a null literal
+	OpIsNotNull                // IS NOT NULL; the right side is a null literal
 )
 
 // Expression is a polymorphic AST node for all expression types.
