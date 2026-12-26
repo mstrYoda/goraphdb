@@ -32,6 +32,9 @@ func analyzeVarUsage(q *CypherQuery, varName string) cypherVarUsage {
 	if q == nil || varName == "" {
 		return u
 	}
+	if q.observedBy != nil {
+		q = q.observedBy
+	}
 	var walk func(e *Expression)
 	walk = func(e *Expression) {
 		if e == nil {

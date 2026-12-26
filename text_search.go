@@ -146,70 +146,96 @@ func inParallel(n int, fn func(from, to int) error) error {
 	return nil
 }
 
+// textCounts is what BM25 needs to know about one text. The text itself is not
+// needed after counting.
+type textCounts struct {
+	words int       // length of the text
+	hits  []wordHit // query words in it, by term
+}
+
+type wordHit struct{ term, count int32 }
+
+// queryTerms numbers the distinct words of a query.
+func queryTerms(query string) map[string]int32 {
+	terms := map[string]int32{}
+	forEachWord(query, nil, func(w []byte) {
+		if _, ok := terms[string(w)]; !ok {
+			terms[string(w)] = int32(len(terms))
+		}
+	})
+	return terms
+}
+
+// add counts the words of text. buf is reused between calls.
+func (c *textCounts) add(text string, terms map[string]int32, buf []byte) []byte {
+	return forEachWord(text, buf, func(w []byte) {
+		c.words++
+		t, ok := terms[string(w)]
+		if !ok {
+			return
+		}
+		for j := range c.hits {
+			if c.hits[j].term == t {
+				c.hits[j].count++
+				return
+			}
+		}
+		c.hits = append(c.hits, wordHit{t, 1})
+	})
+}
+
+// finish puts the hits in a fixed order, so that equal texts get exactly equal
+// scores.
+func (c *textCounts) finish() {
+	slices.SortFunc(c.hits, func(a, b wordHit) int { return cmp.Compare(a.term, b.term) })
+}
+
 // textScores returns the BM25 score of every text for the words of query; 0
 // means that no word matches. Empty texts do not count as texts.
 func textScores(texts []string, query string) ([]float64, error) {
-	scores := make([]float64, len(texts))
-	terms := map[string]int{}
-	forEachWord(query, nil, func(w []byte) {
-		if _, ok := terms[string(w)]; !ok {
-			terms[string(w)] = len(terms)
-		}
-	})
+	terms := queryTerms(query)
 	if len(terms) == 0 || len(texts) == 0 {
-		return scores, nil
+		return make([]float64, len(texts)), nil
 	}
-
-	type hit struct{ term, count int32 }
-	hits := make([][]hit, len(texts))
-	lengths := make([]int, len(texts))
+	counts := make([]textCounts, len(texts))
 	err := inParallel(len(texts), func(from, to int) error {
 		var buf []byte
 		for i := from; i < to; i++ {
-			buf = forEachWord(texts[i], buf, func(w []byte) {
-				lengths[i]++
-				t, ok := terms[string(w)]
-				if !ok {
-					return
-				}
-				for j := range hits[i] {
-					if hits[i][j].term == int32(t) {
-						hits[i][j].count++
-						return
-					}
-				}
-				hits[i] = append(hits[i], hit{int32(t), 1})
-			})
-			// Fixed order, so that equal texts get exactly equal scores.
-			slices.SortFunc(hits[i], func(a, b hit) int { return cmp.Compare(a.term, b.term) })
+			buf = counts[i].add(texts[i], terms, buf)
+			counts[i].finish()
 		}
 		return nil
 	})
 	if err != nil {
 		return nil, err
 	}
+	return bm25(counts, len(terms)), nil
+}
 
+// bm25 scores texts by their counts.
+func bm25(texts []textCounts, terms int) []float64 {
+	scores := make([]float64, len(texts))
 	docs, words := 0, 0
-	found := make([]int, len(terms)) // texts that contain the word
+	found := make([]int, terms) // texts that contain the word
 	for i := range texts {
-		if lengths[i] == 0 {
+		if texts[i].words == 0 {
 			continue
 		}
 		docs++
-		words += lengths[i]
-		for _, h := range hits[i] {
+		words += texts[i].words
+		for _, h := range texts[i].hits {
 			found[h.term]++
 		}
 	}
 	for i := range texts {
-		for _, h := range hits[i] {
+		for _, h := range texts[i].hits {
 			n, tf := float64(found[h.term]), float64(h.count)
 			rarity := math.Log(1 + (float64(docs)-n+0.5)/(n+0.5))
-			length := float64(lengths[i]) * float64(docs) / float64(words)
+			length := float64(texts[i].words) * float64(docs) / float64(words)
 			scores[i] += rarity * tf * (bm25K1 + 1) / (tf + bm25K1*(1-bm25B+bm25B*length))
 		}
 	}
-	return scores, nil
+	return scores
 }
 
 // addRanks adds 1/(rrfK+rank) for every item with a positive score. Equal
@@ -269,7 +295,7 @@ type HybridSearchOptions struct {
 	// those found by a traversal. IDs that do not exist are ignored.
 	Candidates []NodeID
 	// Filter, if set, drops the nodes it returns false for before anything is
-	// ranked. It must not modify the node.
+	// ranked. It must not modify the node or write to the database.
 	Filter func(*Node) bool
 }
 
@@ -315,104 +341,30 @@ func (db *DB) HybridSearch(ctx context.Context, opts HybridSearchOptions) ([]Hyb
 		ctx = context.Background()
 	}
 
-	nodes, err := db.searchCandidates(ctx, opts)
-	if err != nil {
-		return nil, err
-	}
-	sum := make([]float64, len(nodes))
+	ls := &labelSearch{label: opts.Label, hybrid: true, vector: query, vectorProp: opts.VectorProperty}
 	if opts.Text != "" {
-		texts := make([]string, len(nodes))
-		for i, n := range nodes {
-			texts[i] = textOf(n.Props[opts.TextProperty])
-		}
-		scores, err := textScores(texts, opts.Text)
-		if err != nil {
-			return nil, err
-		}
-		addRanks(sum, scores)
-	}
-	if query != nil {
-		scores, err := db.vectorScores(ctx, len(nodes), query, func(i int) (vectorRef, bool) {
-			return vectorRef{nodes[i].ID, opts.VectorProperty}, true
-		}, nil)
-		if err != nil {
-			return nil, err
-		}
-		addRanks(sum, scores)
-	}
-	var out []HybridMatch
-	for i, n := range nodes {
-		if sum[i] > 0 {
-			out = append(out, HybridMatch{Node: n, Score: sum[i]})
-		}
-	}
-	slices.SortFunc(out, func(a, b HybridMatch) int {
-		if c := cmp.Compare(b.Score, a.Score); c != 0 {
-			return c
-		}
-		return cmp.Compare(a.Node.ID, b.Node.ID)
-	})
-	return out[:min(opts.K, len(out))], nil
-}
-
-// searchCandidates loads the nodes a HybridSearch ranks.
-func (db *DB) searchCandidates(ctx context.Context, opts HybridSearchOptions) ([]*Node, error) {
-	var nodes []*Node
-	add := func(n *Node) error {
-		if len(nodes)%1024 == 0 && ctx.Err() != nil {
-			return ctx.Err()
-		}
-		if opts.Filter == nil || opts.Filter(n) {
-			nodes = append(nodes, n)
-		}
-		return nil
+		ls.terms = queryTerms(opts.Text)
+		ls.textProps = []string{opts.TextProperty}
+		ls.wanted = map[string]bool{opts.TextProperty: true}
+	} else {
+		ls.wanted = map[string]bool{}
 	}
 	if opts.Candidates != nil {
-		ids := slices.Clone(opts.Candidates)
-		slices.Sort(ids)
-		for i, id := range slices.Compact(ids) {
-			if i%1024 == 0 && ctx.Err() != nil {
-				return nil, ctx.Err()
-			}
-			n, err := db.findNode(id)
-			if err != nil {
-				return nil, err
-			}
-			if n == nil || (opts.Label != "" && !slices.Contains(n.Labels, opts.Label)) {
-				continue
-			}
-			if err := add(n); err != nil {
-				return nil, err
-			}
-		}
-		return nodes, nil
+		ls.candidates = append([]NodeID{}, opts.Candidates...)
+		slices.Sort(ls.candidates)
+		ls.candidates = slices.Compact(ls.candidates)
 	}
-	if opts.Label != "" {
-		all, err := db.FindByLabel(opts.Label)
-		if err != nil {
-			return nil, err
-		}
-		for _, n := range all {
-			if err := add(n); err != nil {
-				return nil, err
-			}
-		}
-		return nodes, nil
+	if opts.Filter != nil {
+		ls.fresh = true
+		ls.keep = func(n *Node) (bool, error) { return opts.Filter(n), nil }
 	}
-	return nodes, db.ForEachNode(add)
-}
-
-// findNode returns a node, or nil if there is none with this ID.
-func (db *DB) findNode(id NodeID) (*Node, error) {
-	exists := false
-	err := db.shardFor(id).view(func(tx *bolt.Tx) error {
-		exists = tx.Bucket(bucketNodes).Get(encodeNodeID(id)) != nil
-		return nil
+	var out []HybridMatch
+	err := db.searchNodes(ctx, ls, opts.K, func(n *Node, score float64) {
+		if score > 0 {
+			out = append(out, HybridMatch{Node: n, Score: score})
+		}
 	})
-	if err != nil || !exists {
-		return nil, err
-	}
-	return db.getNode(id)
+	return out, err
 }
 
 // vectorRef names a stored vector.
@@ -421,19 +373,17 @@ type vectorRef struct {
 	name string
 }
 
-// vectorScores returns the cosine similarity between query and n vectors. A
-// missing one scores 0, any other more: the similarity of an exactly opposite
-// vector is replaced by the smallest positive number. ref names the i-th vector;
+// vectorScores returns the similarity between query and n vectors. A
+// missing one scores 0, any other more: a similarity of 0 (an exactly opposite
+// vector) is replaced by the smallest positive number. ref names the i-th vector;
 // if it is not a stored one (ok is false), it is read with other.
-func (db *DB) vectorScores(ctx context.Context, n int, query *boundVector,
+func (db *DB) vectorScores(ctx context.Context, metric VectorMetric, n int, query *boundVector,
 	ref func(i int) (r vectorRef, ok bool), other func(i int, fn func(v []float32, norm float32) error) error) ([]float64, error) {
 	scores := make([]float64, n)
 	score := func(i int, v []float32, norm float32) error {
-		if len(v) != len(query.v) {
-			return fmt.Errorf("%w: query has %d, stored vector has %d", ErrVectorDimensions, len(query.v), len(v))
-		}
-		scores[i] = max(CosineSimilarity.score(query.v, v, query.norm, norm), math.SmallestNonzeroFloat64)
-		return nil
+		var err error
+		scores[i], err = query.similarity(metric, v, norm)
+		return err
 	}
 	err := inParallel(n, func(from, to int) error {
 		stored := make([][]int, len(db.shards)) // items by shard: one transaction each

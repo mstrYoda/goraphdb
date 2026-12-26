@@ -52,6 +52,10 @@ type CypherQuery struct {
 	// ranked is set if RETURN or ORDER BY calls a search function, which needs
 	// all rows (cypher_search.go).
 	ranked bool
+	// observedBy is set on the match part of a query with search functions: it
+	// returns whole variables, but only what observedBy uses of them is read.
+	// Never set it for writes: they need to know the old properties.
+	observedBy *CypherQuery
 }
 
 // mutates reports whether the query has SET, REMOVE or DELETE clauses.

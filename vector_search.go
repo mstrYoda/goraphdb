@@ -88,6 +88,10 @@ type VectorSearchOptions struct {
 	Filter func(*Node) bool
 	// MinScore drops results with a lower score.
 	MinScore float64
+
+	// filterProps, if not nil, names the only properties the filter looks at.
+	// The filter then gets a node that is only valid during the call.
+	filterProps map[string]bool
 }
 
 // VectorMatch is one result of a VectorSearch.
@@ -249,8 +253,16 @@ func (t *vectorTop) add(h vectorHit) {
 	}
 }
 
-func (q *vectorQuery) offer(tx *bolt.Tx, id NodeID, data []byte, scratch *[]float32, top *vectorTop) error {
-	v, norm, err := vectorValues(data, scratch)
+// vectorScratch is memory that one goroutine reuses for all candidates.
+type vectorScratch struct {
+	values []float32
+	reader *txReader
+	node   Node
+	props  Props
+}
+
+func (q *vectorQuery) offer(tx *bolt.Tx, id NodeID, data []byte, s *vectorScratch, top *vectorTop) error {
+	v, norm, err := vectorValues(data, &s.values)
 	if err != nil {
 		return fmt.Errorf("node %d, vector %q: %w", id, q.Property, err)
 	}
@@ -261,7 +273,15 @@ func (q *vectorQuery) offer(tx *bolt.Tx, id NodeID, data []byte, scratch *[]floa
 	if hit.score < q.MinScore || !top.accepts(hit) {
 		return nil
 	}
-	if q.keep != nil {
+	if q.keep != nil && q.filterProps != nil {
+		var n *Node
+		if n, s.props, err = s.reader.nodeInto(id, true, false, q.filterProps, &s.node, s.props); err != nil {
+			return err
+		}
+		if ok, err := q.keep(n); err != nil || !ok {
+			return err
+		}
+	} else if q.keep != nil {
 		if hit.node, err = getNodeInTx(tx, id); err != nil {
 			return err
 		}
@@ -276,7 +296,7 @@ func (q *vectorQuery) offer(tx *bolt.Tx, id NodeID, data []byte, scratch *[]floa
 func (q *vectorQuery) scanCandidates(ctx context.Context, tx *bolt.Tx, ids []NodeID, top *vectorTop) error {
 	vectors, labels := tx.Bucket(bucketVectors), tx.Bucket(bucketIdxNodeLabel)
 	key := vectorKey(q.Property, 0)
-	var scratch []float32
+	scratch := vectorScratch{reader: newTxReader(tx)}
 	for i, id := range ids {
 		if i%1024 == 0 && ctx.Err() != nil {
 			return ctx.Err()
@@ -388,7 +408,7 @@ func (q *vectorQuery) scanRange(tx *bolt.Tx, from, to NodeID, top *vectorTop) er
 	if q.Label != "" {
 		lab = newIDCursor(tx.Bucket(bucketIdxNodeLabel), encodeLabelIndexPrefix(q.Label), to)
 	}
-	var scratch []float32
+	scratch := vectorScratch{reader: newTxReader(tx)}
 	for id, data, ok := vec.seek(from); ok; {
 		if lab != nil {
 			labelled, _, ok := lab.advance(id)

@@ -85,7 +85,7 @@ const results: [string, number][] = [
 ]
 
 const speed = [
-  ['1.6 ms', '1,000 memories of one user'],
+  ['0.7 ms', '1,000 memories of one user'],
   ['2.3 ms', '100k vectors, whole label'],
 ]
 

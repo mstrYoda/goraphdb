@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"math"
 	"reflect"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -190,9 +191,23 @@ func projectRows(
 		}
 	}
 
+	items, orderBy, err := scoreVectorRows(rows, items, cols, orderBy)
+	if err != nil {
+		return nil, nil, err
+	}
+	aggregates := itemsHaveAggregate(items) || orderItemsHaveAggregate(orderBy)
+
+	// Only a few of the sorted rows are wanted: sort before projecting.
+	if where == nil && !distinct && !aggregates && len(orderBy) > 0 && limit > 0 &&
+		skip < len(rows) && limit < len(rows)-skip {
+		if rows, err = topRows(rows, items, cols, orderBy, skip+limit); err != nil {
+			return nil, nil, err
+		}
+	}
+
 	proj := make([]projectedRow, 0, len(rows))
 
-	if itemsHaveAggregate(items) || orderItemsHaveAggregate(orderBy) {
+	if aggregates {
 		if canStreamAggregates(items, orderBy) {
 			streamProj, err := projectRowsStreamingAggregates(rows, items, cols, orderBy)
 			if err != nil {
@@ -223,6 +238,106 @@ func projectRows(
 		return nil, nil, err
 	}
 	return cols, out, nil
+}
+
+// topRows returns the k rows that come first in the order, in that order. Rows
+// that are equal keep their order, as in finalizeProjectedRows.
+func topRows(rows []map[string]any, items []ReturnItem, cols []string, orderBy []OrderItem, k int) ([]map[string]any, error) {
+	// What each part of the order means: an item, by alias or name, or an
+	// expression of its own (see evalOrderByExpr).
+	exprs := make([]*Expression, len(orderBy))
+	for j := range orderBy {
+		e := &orderBy[j].Expr
+		exprs[j] = e
+		name := exprName(*e)
+		if e.Kind != ExprVarRef && name == "expr" {
+			continue
+		}
+		// Of items with the same name the last one wins, as in the row.
+		for i := range items {
+			if cols[i] == name {
+				exprs[j] = &items[i].Expr
+			}
+		}
+	}
+
+	type sortRow struct {
+		index int
+		keys  []any
+	}
+	before := func(a, b *sortRow) bool {
+		for j := range orderBy {
+			if c := compareValues(a.keys[j], b.keys[j]); c != 0 {
+				return (c < 0) != orderBy[j].Desc
+			}
+		}
+		return a.index < b.index
+	}
+	// A heap of the best k rows so far, the worst of them on top.
+	heap := make([]sortRow, 0, k)
+	down := func(i, n int) {
+		for {
+			c := 2*i + 1
+			if c >= n {
+				return
+			}
+			if c+1 < n && before(&heap[c], &heap[c+1]) {
+				c++
+			}
+			if !before(&heap[i], &heap[c]) {
+				return
+			}
+			heap[i], heap[c] = heap[c], heap[i]
+			i = c
+		}
+	}
+	next := sortRow{keys: make([]any, len(orderBy))}
+	for r, b := range rows {
+		next.index = r
+		for j, e := range exprs {
+			v, err := evalExpr(e, b)
+			if err != nil {
+				if e != &orderBy[j].Expr {
+					return nil, err // an item, which reports its errors
+				}
+				// Same as evalOrderByExpr, which also looks at the projected row.
+				pr := projectedRow{row: make(map[string]any, len(items)), bindings: b}
+				for i := range items {
+					if pr.row[cols[i]], err = evalExpr(&items[i].Expr, b); err != nil {
+						return nil, err
+					}
+				}
+				if v, err = evalOrderByExpr(e, pr); err != nil {
+					return nil, err
+				}
+			}
+			next.keys[j] = v
+		}
+		switch {
+		case len(heap) < k:
+			heap = append(heap, sortRow{next.index, slices.Clone(next.keys)})
+			if len(heap) == k {
+				for i := k/2 - 1; i >= 0; i-- {
+					down(i, k)
+				}
+			}
+		case before(&next, &heap[0]):
+			heap[0].index = next.index
+			copy(heap[0].keys, next.keys)
+			down(0, k)
+		}
+	}
+	slices.SortFunc(heap, func(a, b sortRow) int {
+		if before(&a, &b) {
+			return -1
+		}
+		return 1
+	})
+	out := make([]map[string]any, len(heap))
+	for i := range heap {
+		out[i] = rows[heap[i].index]
+	}
+	return out, nil
 }
 
 func projectRowsLegacyAggregates(rows []map[string]any, items []ReturnItem, cols []string) ([]projectedRow, error) {

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"math"
 	"slices"
 	"strings"
 )
@@ -119,6 +120,15 @@ func bindVectorFunc(e *Expression, db *DB) error {
 		*arg = litExpr(bv)
 	}
 	return nil
+}
+
+// similarity compares q with a stored vector. An exactly opposite vector scores
+// the smallest positive number, because 0 stands for "no vector".
+func (q *boundVector) similarity(metric VectorMetric, v []float32, norm float32) (float64, error) {
+	if len(v) != len(q.v) {
+		return 0, fmt.Errorf("%w: query has %d, stored vector has %d", ErrVectorDimensions, len(q.v), len(v))
+	}
+	return max(metric.score(q.v, v, q.norm, norm), math.SmallestNonzeroFloat64), nil
 }
 
 func toBoundVector(val any) (*boundVector, error) {
@@ -285,8 +295,128 @@ func writeSet(cw cypherWriter, target any, set Props) error {
 }
 
 // ---------------------------------------------------------------------------
+// Many rows at once
+// ---------------------------------------------------------------------------
+
+// scoreVectorRows computes the similarity functions of a projection for all
+// rows together, instead of with one read transaction per row. It stores the
+// scores in the rows and returns items and an order that read them there; cols
+// are the names of the items. Only calls that compare a property with a
+// constant are replaced; the others are evaluated as usual.
+func scoreVectorRows(rows []map[string]any, items []ReturnItem, cols []string, orderBy []OrderItem) ([]ReturnItem, []OrderItem, error) {
+	if len(rows) < 2 {
+		return items, orderBy, nil
+	}
+	found := false
+	isBatch := func(e *Expression) bool {
+		if e.Kind != ExprFuncCall || e.db == nil ||
+			(e.FuncName != vectorFuncCosine && e.FuncName != vectorFuncEuclidean) {
+			return false
+		}
+		prop, query := vectorCallArgs(e)
+		return prop != nil && query != nil
+	}
+	mark := func(*Expression) { found = true }
+	for i := range items {
+		forEachCall(&items[i].Expr, isBatch, mark)
+	}
+	for i := range orderBy {
+		forEachCall(&orderBy[i].Expr, isBatch, mark)
+	}
+	if !found {
+		return items, orderBy, nil
+	}
+
+	outItems := make([]ReturnItem, len(items))
+	for i, it := range items {
+		outItems[i] = ReturnItem{Expr: cloneExpr(it.Expr), Alias: it.Alias, columnName: cols[i]}
+	}
+	outOrder := make([]OrderItem, len(orderBy))
+	for i, oi := range orderBy {
+		outOrder[i] = OrderItem{Expr: cloneExpr(oi.Expr), Desc: oi.Desc}
+		// ORDER BY repeats an item: keep the name that finds its column.
+		name := exprName(oi.Expr)
+		if (name != "expr" || oi.Expr.Kind == ExprVarRef) && slices.Contains(cols, name) {
+			outOrder[i].Expr = varRefExpr(name)
+		}
+	}
+
+	var firstErr error
+	calls := 0
+	score := func(call *Expression) {
+		if firstErr != nil {
+			return
+		}
+		prop, query := vectorCallArgs(call)
+		metric := CosineSimilarity
+		if call.FuncName == vectorFuncEuclidean {
+			metric = EuclideanSimilarity
+		}
+		db := call.db
+		scores, err := db.vectorScores(context.Background(), metric, len(rows), query, func(i int) (vectorRef, bool) {
+			return vectorRefOf(prop, rows[i])
+		}, func(i int, fn func([]float32, float32) error) error {
+			return withVectorArg(db, prop, rows[i], fn)
+		})
+		if err != nil {
+			firstErr = err
+			return
+		}
+		// No variable of a query can have this name.
+		name := fmt.Sprintf("\x00vector%d", calls)
+		calls++
+		for i, row := range rows {
+			switch scores[i] {
+			case 0:
+				row[name] = nil
+			case math.SmallestNonzeroFloat64:
+				row[name] = 0.0
+			default:
+				row[name] = scores[i]
+			}
+		}
+		*call = varRefExpr(name)
+	}
+	for i := range outItems {
+		forEachCall(&outItems[i].Expr, isBatch, score)
+	}
+	for i := range outOrder {
+		forEachCall(&outOrder[i].Expr, isBatch, score)
+	}
+	return outItems, outOrder, firstErr
+}
+
+// vectorCallArgs splits the arguments of a similarity call into the property
+// and the constant it is compared with. Either is nil if it is something else.
+func vectorCallArgs(call *Expression) (prop *Expression, query *boundVector) {
+	a, b := &call.Args[0], &call.Args[1]
+	if a.Kind != ExprPropAccess {
+		a, b = b, a
+	}
+	if a.Kind != ExprPropAccess || b.Kind != ExprLiteral {
+		return nil, nil
+	}
+	bv, _ := b.LitValue.(*boundVector)
+	return a, bv
+}
+
+// ---------------------------------------------------------------------------
 // Whole-label ranking
 // ---------------------------------------------------------------------------
+
+// filterHasIndex reports whether an equality index finds the nodes of np in q.
+func (db *DB) filterHasIndex(q *CypherQuery, np NodePattern) bool {
+	indexed := func(name string) bool {
+		return db.HasIndex(name) || (len(np.Labels) == 1 && db.HasUniqueConstraint(np.Labels[0], name))
+	}
+	for name := range np.Props {
+		if indexed(name) {
+			return true
+		}
+	}
+	name, _, ok := extractWhereEquality(q.Where, np.Variable)
+	return ok && indexed(name)
+}
 
 // tryVectorTopK answers
 //
@@ -328,13 +458,7 @@ func (db *DB) tryVectorTopK(ctx context.Context, q *CypherQuery) (*CypherResult,
 		return nil, false, nil
 	}
 	np := pat.Nodes[0]
-	for name := range np.Props {
-		if db.HasIndex(name) || (len(np.Labels) == 1 && db.HasUniqueConstraint(np.Labels[0], name)) {
-			return nil, false, nil
-		}
-	}
-	if name, _, ok := extractWhereEquality(q.Where, np.Variable); ok &&
-		(db.HasIndex(name) || (len(np.Labels) == 1 && db.HasUniqueConstraint(np.Labels[0], name))) {
+	if db.filterHasIndex(q, np) {
 		return nil, false, nil
 	}
 	var keep func(*Node) (bool, error)
@@ -352,6 +476,13 @@ func (db *DB) tryVectorTopK(ctx context.Context, q *CypherQuery) (*CypherResult,
 	}
 	if len(np.Labels) == 1 {
 		opts.Label = np.Labels[0]
+	}
+	if keep != nil {
+		// Read only what the filter looks at; the results are read in full later.
+		usage := analyzeVarUsage(&CypherQuery{Where: q.Where}, np.Variable)
+		if !usage.allProps && !usage.needsLabels {
+			opts.filterProps = projectedPropsFor(usage, np.Props)
+		}
 	}
 	hits, err := db.vectorSearch(ctx, opts, keep)
 	if err != nil {

@@ -82,10 +82,11 @@ memory (`go test -bench VectorSearch -run XXX .`):
 |---|---|---|---|
 | Whole label | 0.3 ms | 2.3 ms | 5.9 ms |
 | Whole label, `WHERE` keeps all | 0.4 ms | 2.5 ms | 6.0 ms |
-| Whole label, `WHERE` keeps few (100 nodes per 10k) | 4.0 ms | 19 ms | 27 ms |
-| 1,000 nodes found by a traversal | 1.7 ms | 1.6 ms | 1.9 ms |
+| Whole label, `WHERE` keeps few (100 nodes per 10k) | 0.7 ms | 4.2 ms | 7.7 ms |
+| 1,000 nodes found by a traversal | 0.7 ms | 0.7 ms | 0.9 ms |
 
-Not measured: concurrent searches, more than 100k vectors, vectors that do not
+With 8 clients: 5,500 searches/s over 1,000 nodes found by a traversal (384
+dimensions). Not measured: more than 100k vectors, vectors that do not
 fit in memory.
 
 ## Step 2: approximate index (HNSW)

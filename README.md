@@ -912,8 +912,8 @@ for _, hit := range found {
 - **The functions work in `RETURN` and `ORDER BY`**, because a score depends on all
   matched rows. The words and the vector you search for must be parameters or
   constants.
-- **There is no text index.** Every matched text is read: about 2 ms for the 1,000
-  memories of one user and 0.1 to 0.2 s for 100,000, on a laptop. Writes cost
+- **There is no text index.** Every matched text is read: about 1 ms for the 1,000
+  memories of one user and 15 to 30 ms for 100,000, on a laptop. Writes cost
   nothing extra.
 - **Not supported:** word forms ("run" does not find "running"), phrases, typing
   errors, and languages written without spaces, such as Chinese.

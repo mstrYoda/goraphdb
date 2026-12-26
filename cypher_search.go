@@ -118,36 +118,50 @@ func markSearchCalls(parsed *parsedCypher, total int) error {
 // forEachSearchCall calls fn with the search calls in e, not looking inside
 // their arguments. fn may replace the call.
 func forEachSearchCall(e *Expression, fn func(*Expression)) {
+	forEachCall(e, func(e *Expression) bool { return e.Kind == ExprFuncCall && isSearchFunc(e.FuncName) }, fn)
+}
+
+// forEachCall calls fn with the parts of e that match, not looking inside them.
+func forEachCall(e *Expression, match func(*Expression) bool, fn func(*Expression)) {
 	if e == nil {
 		return
 	}
-	if e.Kind == ExprFuncCall && isSearchFunc(e.FuncName) {
+	if match(e) {
 		fn(e)
 		return
 	}
 	for i := range e.Args {
-		forEachSearchCall(&e.Args[i], fn)
+		forEachCall(&e.Args[i], match, fn)
 	}
 	for i := range e.Operands {
-		forEachSearchCall(&e.Operands[i], fn)
+		forEachCall(&e.Operands[i], match, fn)
 	}
 	for _, sub := range []*Expression{e.CaseOperand, e.CaseElse, e.Left, e.Right, e.Inner} {
-		forEachSearchCall(sub, fn)
+		forEachCall(sub, match, fn)
 	}
 	for i := range e.CaseWhens {
-		forEachSearchCall(&e.CaseWhens[i].When, fn)
-		forEachSearchCall(&e.CaseWhens[i].Then, fn)
+		forEachCall(&e.CaseWhens[i].When, match, fn)
+		forEachCall(&e.CaseWhens[i].Then, match, fn)
 	}
 }
 
 // execRanked runs a query with search functions: it matches like any other
 // query that returns its variables, using the same indexes, and then ranks.
 func (db *DB) execRanked(ctx context.Context, q *CypherQuery) (*CypherResult, error) {
+	if res, handled, err := db.trySearchTopK(ctx, q); handled || err != nil {
+		return res, err
+	}
 	vars, err := collectQueryVars(q)
 	if err != nil {
 		return nil, err
 	}
-	res, err := db.executeCypherNormal(ctx, q.matchOnly(vars))
+	match := q.matchOnly(vars)
+	// Inline properties of further clauses may refer to a variable again, which
+	// analyzeVarUsage does not look at.
+	if len(q.ExtraMatches) == 0 && q.OptionalMatch == nil {
+		match.observedBy = q
+	}
+	res, err := db.executeCypherNormal(ctx, match)
 	if err != nil {
 		return nil, err
 	}
@@ -260,13 +274,8 @@ func (db *DB) searchScores(call *Expression, rows []map[string]any) ([]float64, 
 	}
 	arg := &call.Args[2]
 	docs, docOf = searchDocs(arg, rows)
-	scores, err = db.vectorScores(context.Background(), len(docs), vector, func(i int) (vectorRef, bool) {
-		if arg.Kind == ExprPropAccess {
-			if n, ok := rows[docs[i]][arg.Object].(*Node); ok && n != nil {
-				return vectorRef{n.ID, arg.Property}, true
-			}
-		}
-		return vectorRef{}, false
+	scores, err = db.vectorScores(context.Background(), CosineSimilarity, len(docs), vector, func(i int) (vectorRef, bool) {
+		return vectorRefOf(arg, rows[docs[i]])
 	}, func(i int, fn func([]float32, float32) error) error {
 		return withVectorArg(db, arg, rows[docs[i]], fn)
 	})
@@ -282,19 +291,50 @@ func (db *DB) searchScores(call *Expression, rows []map[string]any) ([]float64, 
 // docOf the index in docs for every row.
 func searchDocs(arg *Expression, rows []map[string]any) (docs, docOf []int) {
 	docOf = make([]int, len(rows))
-	seen := make(map[NodeID]int, len(rows))
-	for r, row := range rows {
-		if arg.Kind == ExprPropAccess {
-			if n, ok := row[arg.Object].(*Node); ok && n != nil {
+	docs = make([]int, 0, len(rows))
+	nodeOf := func(r int) *Node {
+		if arg.Kind != ExprPropAccess {
+			return nil
+		}
+		n, _ := rows[r][arg.Object].(*Node)
+		return n
+	}
+	// Nodes mostly arrive in the order of their IDs. As long as they do, none
+	// can come twice and nothing has to be remembered.
+	var seen map[NodeID]int
+	var last NodeID
+	first := true
+	for r := range rows {
+		if n := nodeOf(r); n != nil {
+			if seen == nil && !first && n.ID <= last {
+				seen = make(map[NodeID]int, len(rows))
+				for before := range r {
+					if n := nodeOf(before); n != nil {
+						seen[n.ID] = docOf[before]
+					}
+				}
+			}
+			if seen != nil {
 				if d, ok := seen[n.ID]; ok {
 					docOf[r] = d
 					continue
 				}
 				seen[n.ID] = len(docs)
 			}
+			last, first = n.ID, false
 		}
 		docOf[r] = len(docs)
 		docs = append(docs, r)
 	}
 	return docs, docOf
+}
+
+// vectorRefOf names the stored vector that arg stands for in a row, if it is one.
+func vectorRefOf(arg *Expression, row map[string]any) (vectorRef, bool) {
+	if arg.Kind == ExprPropAccess {
+		if n, ok := row[arg.Object].(*Node); ok && n != nil {
+			return vectorRef{n.ID, arg.Property}, true
+		}
+	}
+	return vectorRef{}, false
 }

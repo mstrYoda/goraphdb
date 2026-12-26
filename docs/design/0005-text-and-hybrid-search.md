@@ -74,8 +74,11 @@ query at a time on a laptop (`go test -bench HybridSearch -run XXX .`):
 
 | | `search.text` | `search.hybrid` |
 |---|---|---|
-| 1,000 memories of one user | 1.6 ms | 1.8 ms |
-| 100,000 nodes of a label | 114 ms | 214 ms |
+| 1,000 memories of one user | 1.0 ms | 1.2 ms |
+| 100,000 nodes of a label | 16 ms | 29 ms |
+
+The first version took 1.6 and 1.8 ms, and 114 and 214 ms. It kept every node
+until all were scored; see `docs/benchmarks/2026-12-26-search-memory-profile.md`.
 
 ## Not included
 
