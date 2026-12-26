@@ -38,6 +38,8 @@ export function findings(m: MetricsSnapshot | null, h: HistoryResponse | null, s
     out.push({ id: 'errors', level: 'warning', title: `${percent(errors / Math.max(ops, errors))} of statements fail`, detail: 'Average of the last five minutes.', to: '/queries', action: 'Find them' })
   if (avg(last(h, 'slow', N)) > 0.02)
     out.push({ id: 'slow', level: 'info', title: 'Some queries are slow', detail: 'They went over the slow-query threshold in the last five minutes.', to: '/queries?tab=slow', action: 'Slow queries' })
+  if (m?.waiting_reads)
+    out.push({ id: 'busy', level: 'warning', title: `${m.waiting_reads} ${m.waiting_reads === 1 ? 'read waits' : 'reads wait'} for others to finish`, detail: `At most ${m.max_reads} run at once (-max-reads). See which ones take the time.`, to: '/queries', action: 'Queries' })
   const sync = last(h, 'sync_p99', N).filter((v) => v > 0)
   if (sync.length >= 5 && avg(sync) > 100)
     out.push({ id: 'sync', level: 'warning', title: 'The disk is slow', detail: `p99 of a sync is ${ms(avg(sync))}. Every write waits for one.`, to: '/monitoring', action: 'Metrics' })

@@ -150,6 +150,11 @@ type runningQuery struct {
 	request         *http.Request
 	start           time.Time
 	owner           *runningQueries
+	limit           *queryLimit
+	slot            chan struct{} // it has one of these; only used by the request itself
+	unlimited       bool          // needs none
+	waiting         atomic.Bool   // for a slot
+	out             answerWriter  // see answer
 
 	stopped atomic.Bool
 	mu      sync.Mutex
@@ -199,8 +204,9 @@ func (q *runningQuery) explain(err error) error {
 	return err
 }
 
-// done removes the query from the list.
+// done removes the query from the list and gives its slot back.
 func (q *runningQuery) done() {
+	q.pause()
 	q.owner.mu.Lock()
 	delete(q.owner.m, q.id)
 	q.owner.mu.Unlock()
@@ -214,10 +220,11 @@ type runningQueries struct {
 }
 
 // track registers a query so that it can be listed and stopped. Use it as the
-// query's context, and call done when it has finished.
+// query's context, call begin before executing it, and done when it has
+// finished.
 func (s *Server) track(r *http.Request, query string) *runningQuery {
 	rq := &s.running
-	q := &runningQuery{Context: r.Context(), query: query, request: r, start: time.Now(), owner: rq}
+	q := &runningQuery{Context: r.Context(), query: query, request: r, start: time.Now(), owner: rq, limit: &s.limit}
 	rq.mu.Lock()
 	rq.next++
 	q.id = rq.next
@@ -240,13 +247,14 @@ func (s *Server) handleRunning(w http.ResponseWriter, _ *http.Request) {
 		Remote    string    `json:"remote"`
 		Started   time.Time `json:"started"`
 		ElapsedMs float64   `json:"elapsed_ms"`
+		Waiting   bool      `json:"waiting,omitempty"` // for a slot, see query_limit.go
 	}
 	now := time.Now()
 	out := []entry{}
 	s.running.mu.Lock()
 	for _, q := range s.running.m {
 		p, _ := PrincipalFrom(q.Context)
-		out = append(out, entry{q.id, clip(q.query, 2000), p.Name, q.request.RemoteAddr, q.start, float64(now.Sub(q.start).Microseconds()) / 1000})
+		out = append(out, entry{q.id, clip(q.query, 2000), p.Name, q.request.RemoteAddr, q.start, float64(now.Sub(q.start).Microseconds()) / 1000, q.waiting.Load()})
 	}
 	s.running.mu.Unlock()
 	slices.SortFunc(out, func(a, b entry) int { return a.Started.Compare(b.Started) })
@@ -551,6 +559,9 @@ func (s *Server) metricsSnapshot() map[string]any {
 	snap["http_in_flight"] = s.inFlight.Load()
 	snap["auth_refused_total"] = s.authRefused.Load()
 	snap["running_queries"] = s.running.len()
+	snap["waiting_reads"] = s.limit.waiting.Load()
+	snap["max_reads"] = cap(s.limit.slots) // 0 = no limit
+	snap["reads_refused_total"] = s.limit.refused.Load()
 	if g := s.raftGauges(); g != nil {
 		snap["raft"] = g
 	}
@@ -599,7 +610,10 @@ func (s *Server) handleMetrics(w http.ResponseWriter, _ *http.Request) {
 		fmt.Fprintf(w, "%s %g\n", name, v)
 	}
 	gauge("graphdb_http_in_flight", "HTTP requests being served", float64(s.inFlight.Load()))
-	gauge("graphdb_running_queries", "Cypher requests being executed", float64(s.running.len()))
+	gauge("graphdb_running_queries", "Cypher requests being executed, waiting to be, or being answered", float64(s.running.len()))
+	gauge("graphdb_waiting_reads", "Cypher reads waiting for others to finish", float64(s.limit.waiting.Load()))
+	gauge("graphdb_max_reads", "Cypher reads that may execute at once (0 = no limit)", float64(cap(s.limit.slots)))
+	counter("graphdb_reads_refused_total", "Cypher reads refused because too many were running", float64(s.limit.refused.Load()))
 	counter("graphdb_auth_refused_total", "Requests refused for a missing or unknown token or too low a role", float64(s.authRefused.Load()))
 
 	p := readProcess()

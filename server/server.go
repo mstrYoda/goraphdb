@@ -106,6 +106,7 @@ type Server struct {
 	inFlight    atomic.Int64
 	authRefused atomic.Uint64
 	running     runningQueries
+	limit       queryLimit
 	schema      schemaCache
 	compacting  atomic.Bool
 	history     history
@@ -614,6 +615,11 @@ func writeQueryError(w http.ResponseWriter, err error) {
 		writeError(w, http.StatusInternalServerError, graphdb.ErrQueryPanic.Error())
 		return
 	}
+	if errors.Is(err, errBusy) {
+		w.Header().Set("Retry-After", "1")
+		writeError(w, http.StatusServiceUnavailable, err.Error())
+		return
+	}
 	writeError(w, writeErrStatus(err, 400), err.Error())
 }
 
@@ -632,6 +638,10 @@ func (s *Server) handleCypher(w http.ResponseWriter, r *http.Request) {
 
 	ctx := s.track(r, query)
 	defer ctx.done()
+	if err := ctx.begin(s.db, query); err != nil {
+		writeQueryError(w, err)
+		return
+	}
 	result, err := s.runCypher(ctx, query, params)
 	elapsed := time.Since(start)
 
@@ -640,7 +650,7 @@ func (s *Server) handleCypher(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	s.writeCypherResult(w, r, result, elapsed)
+	s.writeCypherResult(ctx.answer(w), r, result, elapsed)
 }
 
 type cypherBatchResponse struct {
@@ -682,6 +692,10 @@ func (s *Server) handleCypherBatch(w http.ResponseWriter, r *http.Request) {
 	start := time.Now()
 	ctx := s.track(r, strings.Join(req.Queries, ";\n"))
 	defer ctx.done()
+	if err := ctx.begin(s.db, req.Queries...); err != nil {
+		writeQueryError(w, err)
+		return
+	}
 	var results []*graphdb.CypherResult
 	var err error
 	if s.router != nil {
@@ -703,6 +717,7 @@ func (s *Server) handleCypherBatch(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	w = ctx.answer(w)
 	execTimeMs := float64(elapsed.Microseconds()) / 1000.0
 	includeGraph := shouldIncludeGraph(r)
 	var graphs []*graphData
@@ -875,6 +890,10 @@ func (s *Server) handleCypherStream(w http.ResponseWriter, r *http.Request) {
 
 	ctx := s.track(r, req.Query)
 	defer ctx.done()
+	if err := ctx.begin(s.db, req.Query); err != nil {
+		writeQueryError(w, err)
+		return
+	}
 	iter, err := s.db.CypherStreamWithParams(ctx, req.Query, req.Params)
 	if err != nil {
 		writeQueryError(w, ctx.explain(err))
@@ -891,12 +910,14 @@ func (s *Server) handleCypherStream(w http.ResponseWriter, r *http.Request) {
 	enc := json.NewEncoder(w)
 
 	for iter.Next() {
+		ctx.pause()
 		if encErr := enc.Encode(iter.Row()); encErr != nil {
 			return // client disconnected
 		}
 		if canFlush {
 			flusher.Flush()
 		}
+		ctx.resume()
 	}
 	if iterErr := iter.Err(); iterErr != nil {
 		// Best effort: write error as final NDJSON line.
@@ -977,6 +998,10 @@ func (s *Server) handleCypherExecute(w http.ResponseWriter, r *http.Request) {
 	start := time.Now()
 	ctx := s.track(r, pq.String())
 	defer ctx.done()
+	if err := ctx.begin(s.db, pq.String()); err != nil {
+		writeQueryError(w, err)
+		return
+	}
 	var result *graphdb.CypherResult
 	var err error
 	if s.router != nil {
@@ -992,7 +1017,7 @@ func (s *Server) handleCypherExecute(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	s.writeCypherResult(w, r, result, elapsed)
+	s.writeCypherResult(ctx.answer(w), r, result, elapsed)
 }
 
 func (s *Server) handleCacheStats(w http.ResponseWriter, _ *http.Request) {

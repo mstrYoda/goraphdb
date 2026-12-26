@@ -199,7 +199,7 @@
     {
       "type": "stat",
       "title": "Running now",
-      "description": "Cypher requests being executed",
+      "description": "Cypher requests being executed, waiting to be, or being answered",
       "datasource": {
         "type": "prometheus",
         "uid": "${datasource}"
@@ -416,7 +416,7 @@
     },
     {
       "type": "timeseries",
-      "title": "Errors and slow queries",
+      "title": "Errors, slow and refused queries",
       "description": "Statements per second",
       "datasource": {
         "type": "prometheus",
@@ -450,6 +450,11 @@
           "refId": "B",
           "expr": "sum by (instance) (rate(graphdb_slow_queries_total{job=~\"$job\",instance=~\"$instance\"}[$__rate_interval]))",
           "legendFormat": "{{instance}} slow"
+        },
+        {
+          "refId": "C",
+          "expr": "sum by (instance) (rate(graphdb_reads_refused_total{job=~\"$job\",instance=~\"$instance\"}[$__rate_interval]))",
+          "legendFormat": "{{instance}} refused"
         }
       ],
       "options": {

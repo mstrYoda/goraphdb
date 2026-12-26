@@ -147,7 +147,7 @@ function Running({ poll }: { poll: ReturnType<typeof usePoll<Awaited<ReturnType<
           <li key={q.id} className="flex items-center gap-4 px-4 py-3">
             <div className="min-w-0 flex-1">
               <code className="block text-[12px] text-slate-100 truncate" title={q.query}>{q.query}</code>
-              <p className="mt-1 text-[11px] text-slate-500">{q.user && <span className="text-slate-300">{q.user} · </span>}{q.remote}</p>
+              <p className="mt-1 text-[11px] text-slate-500">{q.user && <span className="text-slate-300">{q.user} · </span>}{q.remote}{q.waiting && <span className="text-amber-400"> · waiting for its turn</span>}</p>
             </div>
             <span className="text-sm tabular-nums text-white whitespace-nowrap">{ms(q.elapsed_ms)}</span>
             <button className="btn-secondary h-8" disabled={busy} onClick={() => stop(q.id, q.query)}><CircleStop className="w-3.5 h-3.5 text-red-400" /> Stop</button>

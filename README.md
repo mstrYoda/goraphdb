@@ -1482,8 +1482,25 @@ The most useful metrics:
 | `graphdb_checkpoint_wait_seconds` | Time that writers waited for a checkpoint |
 | `graphdb_storage_file_bytes`, `graphdb_storage_free_bytes` | Database size, and unused space in it |
 | `graphdb_raft_has_leader`, `graphdb_raft_apply_lag` | Cluster health, and entries left to apply |
+| `graphdb_waiting_reads`, `graphdb_reads_refused_total` | Reads waiting for a free slot, and refused because none got free (see below) |
 | `graphdb_auth_refused_total` | Requests refused for a missing token or role |
 | `graphdb_backup_last_success_timestamp_seconds` | When the newest backup was made (with `-backup-dir`) |
+
+### Too many reads at once
+
+Every running read takes memory and CPU, and large searches use several cores.
+The server therefore executes a limited number of Cypher reads at a time. More
+of them wait for their turn, and get status `503` with `Retry-After` if it does
+not come in time. A refused query has not run, so it is safe to send it again.
+
+| Flag | Meaning |
+|---|---|
+| `-max-reads N` | Reads that may execute at once, 0 = no limit. Default: 2 per CPU core, at least 16 |
+| `-max-read-wait D` | How long a read waits for its turn. Default: `10s` |
+
+Statements that usually take under 10 ms have as many slots again, so that
+lookups do not wait behind long searches. Writes are not counted: they have their own queue, and many that wait together
+share one disk sync. Clients that read their answer slowly do not block others.
 
 ### Logs
 

@@ -120,6 +120,10 @@ export interface MetricsSnapshot {
   query_cache_capacity?: number
   auth_refused_total: number
   running_queries: number
+  waiting_reads?: number
+  /** 0 = no limit */
+  max_reads?: number
+  reads_refused_total?: number
   http_in_flight: number
   latency: Record<string, Latency>
   storage: { file_bytes: number; log_bytes: number; free_bytes: number; open_reads: number }
@@ -179,6 +183,7 @@ export interface RunningQuery {
   remote: string
   started: string
   elapsed_ms: number
+  waiting?: boolean
 }
 
 export interface SlowQuery {

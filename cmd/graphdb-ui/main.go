@@ -94,6 +94,8 @@ func main() {
 	backupKeep := flag.Int("backup-keep", 7, "Backups to keep in -backup-dir; older ones are deleted (0 = keep all)")
 	restoreFrom := flag.String("restore", "", `Create the database at -db from this backup ("-" = standard input) and exit. -db must be new or empty. With -node-id and -raft-addr it becomes the first member of a new cluster`)
 	verifyBackup := flag.String("verify-backup", "", `Check that this backup is complete and undamaged ("-" = standard input), and exit`)
+	maxReads := flag.Int("max-reads", server.DefaultMaxReads(), "Cypher reads that may execute at once; others wait for their turn (0 = no limit)")
+	readWait := flag.Duration("max-read-wait", 10*time.Second, "How long a Cypher read waits for its turn before it is refused with status 503")
 	slowQueryMs := flag.Float64("slow-query-ms", 100, "Log queries that take longer than this many milliseconds (0 = off). Can be changed at runtime with PUT /api/settings")
 
 	mcpStdio := flag.Bool("mcp-stdio", false, `Serve the database at -db to one AI agent over standard input and output (Model Context Protocol) instead of HTTP. The agent's application starts this command. A running server offers the same at /mcp`)
@@ -271,6 +273,9 @@ func main() {
 		log.Fatal(err)
 	}
 	srv.SetLogLevel(level)
+	if err := srv.SetReadLimit(*maxReads, *readWait); err != nil {
+		log.Fatalf("-max-reads, -max-read-wait: %v", err)
+	}
 	stopHistory := srv.StartHistory()
 	stopBackups := func() {}
 	if *backupDir != "" {

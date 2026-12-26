@@ -186,6 +186,9 @@ func mcpArgs(raw json.RawMessage, into any) error {
 func (s *Server) mcpRun(ctx context.Context, r *http.Request, cypher string, params map[string]any) (*graphdb.CypherResult, error) {
 	q := s.track(r.WithContext(ctx), cypher)
 	defer q.done()
+	if err := q.begin(s.db, cypher); err != nil {
+		return nil, err
+	}
 	res, err := s.runCypher(q, cypher, params)
 	if err != nil {
 		if errors.Is(err, graphdb.ErrQueryPanic) {

@@ -68,6 +68,14 @@ groups:
           summary: "p99 of disk syncs on {{ $labels.instance }} is {{ $value | humanizeDuration }}"
           description: Every write waits for a sync, so writes are slow.
 
+      - alert: GoraphDBReadsRefused
+        expr: rate(graphdb_reads_refused_total[5m]) > 0
+        for: 5m
+        labels: {severity: warning}
+        annotations:
+          summary: "{{ $labels.instance }} refuses {{ $value | humanize }} reads per second because it is busy"
+          description: More reads arrive than it can run (-max-reads). The Queries page of the console shows which ones take the time.
+
       - alert: GoraphDBAccessRefused
         expr: rate(graphdb_auth_refused_total[5m]) > 1
         for: 5m
