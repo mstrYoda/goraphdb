@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"slices"
 	"sort"
 	"strconv"
 	"sync"
@@ -58,7 +59,40 @@ func propValueEqual(actual, expected any) bool {
 			return a == e
 		}
 	}
+	if a, ok := toFloat64(actual); ok {
+		e, ok := toFloat64(expected)
+		return ok && a == e
+	}
+	switch actual.(type) {
+	case string, bool:
+		return false
+	}
 	return valueString(actual) == valueString(expected)
+}
+
+// lookupValue is the text of a value in the lookup cache: 1 and "1" differ.
+func lookupValue(v any) string {
+	if s, ok := v.(string); ok {
+		return s // as it is: this is the common case, and allocates nothing
+	}
+	return "\x00" + valueString(v)
+}
+
+// uniqueTexts returns the texts under which a value equal to v can be stored in
+// a unique index: a large whole number has another one as a float.
+func uniqueTexts(v any) []string {
+	texts := []string{valueString(v)}
+	switch n := v.(type) {
+	case int64:
+		texts = append(texts, valueString(float64(n)))
+	case int:
+		texts = append(texts, valueString(float64(n)))
+	case float64:
+		if n == float64(int64(n)) {
+			texts = append(texts, valueString(int64(n)))
+		}
+	}
+	return slices.Compact(texts)
 }
 
 // valueString formats a property value exactly like fmt.Sprintf("%v", v) for
@@ -490,7 +524,7 @@ func (db *DB) findByProperty(propName string, value interface{}, shared bool) ([
 	var cacheKey lookupCacheKey
 	if cacheable {
 		cache, _ = db.lookupCacheForRead()
-		cacheKey = lookupCacheKey{kind: 1, prop: propName, value: valueString(value)}
+		cacheKey = lookupCacheKey{kind: 1, prop: propName, value: lookupValue(value)}
 		if entry, ok := cache.get(cacheKey); ok {
 			return db.resolveCachedNodeIDs(entry.ids, shared), nil
 		}
@@ -574,13 +608,12 @@ func (db *DB) findByProperty(propName string, value interface{}, shared bool) ([
 			}
 
 			// Slow path: no usable index — full scan fallback.
-			wantValStr := valueString(value)
 			return nodesBucket.ForEach(func(k, v []byte) error {
 				props, err := decodeProps(v)
 				if err != nil {
 					return nil
 				}
-				if val, ok := props[propName]; ok && valueString(val) == wantValStr {
+				if val, ok := props[propName]; ok && propValueEqual(val, value) {
 					nodeID := decodeNodeID(k)
 					var labels []string
 					var keyBuf [8]byte

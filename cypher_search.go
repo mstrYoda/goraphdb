@@ -85,33 +85,22 @@ func isQueryConstant(e *Expression) bool {
 
 // markSearchCalls sets CypherQuery.ranked and fails if one of the total search
 // calls is in a place where it cannot be computed.
-func markSearchCalls(parsed *parsedCypher, total int) error {
+func markSearchCalls(q *CypherQuery, total int) error {
 	if total == 0 {
 		return nil
 	}
 	allowed := 0
 	count := func(*Expression) { allowed++ }
-	if q := parsed.read; q != nil {
-		union := q.UnionNext != nil
-		for ; q != nil; q = q.UnionNext {
-			before := allowed
-			for i := range q.Return.Items {
-				forEachSearchCall(&q.Return.Items[i].Expr, count)
-			}
-			// ORDER BY of a UNION sorts the combined rows; it can name a score
-			// but not compute one.
-			for i := range q.OrderBy {
-				if !union {
-					forEachSearchCall(&q.OrderBy[i].Expr, count)
-				}
-			}
-			q.ranked = allowed > before
-		}
+	for i := range q.Return.Items {
+		forEachSearchCall(&q.Return.Items[i].Expr, count)
+	}
+	for i := range q.OrderBy {
+		forEachSearchCall(&q.OrderBy[i].Expr, count)
 	}
 	if allowed != total {
-		return fmt.Errorf("cypher parser: search.text() and search.hybrid() score all rows together, " +
-			"so they can only be used in the RETURN and ORDER BY of a MATCH")
+		return fmt.Errorf("cypher parser: a search function is not in RETURN or ORDER BY")
 	}
+	q.ranked = true
 	return nil
 }
 
@@ -143,41 +132,6 @@ func forEachCall(e *Expression, match func(*Expression) bool, fn func(*Expressio
 		forEachCall(&e.CaseWhens[i].When, match, fn)
 		forEachCall(&e.CaseWhens[i].Then, match, fn)
 	}
-}
-
-// execRanked runs a query with search functions: it matches like any other
-// query that returns its variables, using the same indexes, and then ranks.
-func (db *DB) execRanked(ctx context.Context, q *CypherQuery) (*CypherResult, error) {
-	if res, handled, err := db.trySearchTopK(ctx, q); handled || err != nil {
-		return res, err
-	}
-	vars, err := collectQueryVars(q)
-	if err != nil {
-		return nil, err
-	}
-	match := q.matchOnly(vars)
-	// Inline properties of further clauses may refer to a variable again, which
-	// analyzeVarUsage does not look at.
-	if len(q.ExtraMatches) == 0 && q.OptionalMatch == nil {
-		match.observedBy = q
-	}
-	res, err := db.executeCypherNormal(ctx, match)
-	if err != nil {
-		return nil, err
-	}
-	return db.projectQueryRows(q, res.Rows)
-}
-
-// matchOnly returns a query with the MATCH part of q that returns vars.
-func (q *CypherQuery) matchOnly(vars []string) *CypherQuery {
-	m := &CypherQuery{
-		Match: q.Match, Where: q.Where, ExtraMatches: q.ExtraMatches,
-		OptionalMatch: q.OptionalMatch, OptionalWhere: q.OptionalWhere,
-	}
-	for _, v := range vars {
-		m.Return.Items = append(m.Return.Items, ReturnItem{Expr: varRefExpr(v)})
-	}
-	return m
 }
 
 // rankRows computes the search functions of RETURN and ORDER BY for all rows.

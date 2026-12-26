@@ -303,7 +303,7 @@ func TestRouter_ForwardsWritesWithoutReturn(t *testing.T) {
 		{`MERGE (n:Person {name: "A"}) ON MATCH SET n.age = 4`, `MATCH (n:Person) WHERE n.age = 4 RETURN n.name`},
 		{`MATCH (a:Person) CREATE (a)-[:X]->(b:Person {name: "B"})`, `MATCH (a:Person {name: "A"})-[:X]->(b) RETURN b.name`},
 		{`MATCH (a:Person {name: "A"}) MATCH (b:Person {name: "B"}) MERGE (b)-[:Y]->(a)`, `MATCH (b:Person {name: "B"})-[:Y]->(a) RETURN a.name`},
-		{`MATCH (a:Person {name: "A"}) DELETE a`, `MATCH (n:Person {name: "B"}) RETURN count(n)`},
+		{`MATCH (a:Person {name: "A"}) DETACH DELETE a`, `MATCH (n:Person {name: "B"}) RETURN count(n)`},
 	} {
 		res, err := router.Query(ctx, c.query)
 		if err != nil {

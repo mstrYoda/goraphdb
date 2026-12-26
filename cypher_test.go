@@ -360,7 +360,7 @@ func TestCypherLexer(t *testing.T) {
 }
 
 func TestCypherParser_SimpleNode(t *testing.T) {
-	parsed, err := parseCypher(`MATCH (n) RETURN n`)
+	parsed, err := parseRead(`MATCH (n) RETURN n`)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -375,7 +375,7 @@ func TestCypherParser_SimpleNode(t *testing.T) {
 }
 
 func TestCypherParser_RelPattern(t *testing.T) {
-	parsed, err := parseCypher(`MATCH (a)-[:FOLLOWS]->(b) RETURN a, b`)
+	parsed, err := parseRead(`MATCH (a)-[:FOLLOWS]->(b) RETURN a, b`)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -397,7 +397,7 @@ func TestCypherParser_RelPattern(t *testing.T) {
 }
 
 func TestCypherParser_VarLength(t *testing.T) {
-	parsed, err := parseCypher(`MATCH (a)-[:FOLLOWS*1..3]->(b) RETURN b`)
+	parsed, err := parseRead(`MATCH (a)-[:FOLLOWS*1..3]->(b) RETURN b`)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -416,7 +416,7 @@ func TestCypherParser_VarLength(t *testing.T) {
 }
 
 func TestCypherParser_Where(t *testing.T) {
-	parsed, err := parseCypher(`MATCH (n) WHERE n.age > 25 RETURN n`)
+	parsed, err := parseRead(`MATCH (n) WHERE n.age > 25 RETURN n`)
 	if err != nil {
 		t.Fatal(err)
 	}

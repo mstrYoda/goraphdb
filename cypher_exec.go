@@ -1,19 +1,14 @@
 package graphdb
 
 import (
-	"bytes"
 	"container/heap"
 	"context"
 	"errors"
 	"fmt"
-	"maps"
-	"slices"
 	"sort"
 	"strings"
 	"time"
 	"unicode/utf8"
-
-	bolt "github.com/mstrYoda/goraphdb/internal/bbolt"
 )
 
 // errLimitReached is a sentinel used to stop ForEachNode early when LIMIT is satisfied.
@@ -65,247 +60,49 @@ func (db *DB) runParsed(ctx context.Context, query string, parsed *parsedCypher,
 }
 
 func (db *DB) dispatchParsed(ctx context.Context, parsed *parsedCypher, params map[string]any) (*CypherResult, error) {
+	if !parsed.fast(db, params) {
+		if parsed.isWrite() && !parsed.explainOnly() && IsReadOnly(ctx) {
+			return nil, ErrWriteNotAllowed
+		}
+		if parsed.topK && !db.noFastReads && parsed.full.explain == ExplainNone {
+			bound, err := parsed.bind(db, params)
+			if err != nil {
+				return nil, err
+			}
+			if res, handled, err := db.tryTopK(ctx, bound.read); handled || err != nil {
+				return plainRows(res), err
+			}
+		}
+		return db.runStatement(ctx, parsed.full, params)
+	}
 	parsed, err := parsed.bind(db, params)
 	if err != nil {
 		return nil, err
 	}
-	if parsed.isWrite() && !parsed.explainOnly() && IsReadOnly(ctx) {
-		return nil, ErrWriteNotAllowed
-	}
-	switch {
-	case parsed.write != nil:
-		return db.executeCypherWrite(ctx, parsed.write)
-	case parsed.merge != nil:
-		if parsed.explainOnly() {
-			return explainWrite("MERGE"), nil
-		}
-		return db.executeMerge(ctx, parsed.merge)
-	case parsed.isWrite() && !parsed.explainOnly():
-		// MATCH ... SET / REMOVE / DELETE
-		if err := db.writeGuard(); err != nil {
-			return nil, err
-		}
-		return db.executeCypherMutating(ctx, parsed.read)
-	}
-	return db.executeCypher(ctx, parsed.read)
+	res, err := db.executeCypher(ctx, parsed.read)
+	return plainRows(res), err
 }
 
-// explainWrite is the EXPLAIN result of a CREATE or MERGE statement.
-func explainWrite(clause string) *CypherResult {
-	return &CypherResult{Plan: &QueryPlan{
-		Root: &PlanNode{Operator: OpProduceResult, Details: clause},
-	}}
+// plainRows gives stored numbers in a result the types that compiled statements
+// return: int64 and float64, whatever size they are stored with.
+func plainRows(res *CypherResult) *CypherResult {
+	if res != nil {
+		for _, row := range res.Rows {
+			plainRow(row)
+		}
+	}
+	return res
 }
 
-// executeCypherWrite runs a parsed CREATE query.
-func (db *DB) executeCypherWrite(ctx context.Context, w *CypherWrite) (*CypherResult, error) {
-	if w.Explain == ExplainOnly {
-		return explainWrite("CREATE"), nil
-	}
-	cr, err := db.executeCreate(ctx, w)
-	if err != nil {
-		return nil, err
-	}
-	// Convert CypherCreateResult to CypherResult for unified API.
-	return &CypherResult{
-		Columns: cr.Columns,
-		Rows:    cr.Rows,
-	}, nil
-}
-
-// collectPatternVars records the variable names bound by a pattern.
-func collectPatternVars(pat Pattern, seen map[string]bool, out *[]string) {
-	add := func(v string) {
-		if v != "" && !seen[v] {
-			seen[v] = true
-			*out = append(*out, v)
+func plainRow(row map[string]any) map[string]any {
+	for k, v := range row {
+		switch v.(type) {
+		case nil, string, int64, float64, bool, *Node, *Edge:
+		default:
+			row[k] = plainValue(v)
 		}
 	}
-	for _, np := range pat.Nodes {
-		add(np.Variable)
-	}
-	for _, rp := range pat.Rels {
-		add(rp.Variable)
-	}
-}
-
-func collectMatchClauseVars(mc MatchClause, seen map[string]bool, out *[]string) {
-	add := func(v string) {
-		if v != "" && !seen[v] {
-			seen[v] = true
-			*out = append(*out, v)
-		}
-	}
-	if len(mc.Parts) > 0 {
-		for _, part := range mc.Parts {
-			add(part.PathVar)
-			collectPatternVars(part.Pattern, seen, out)
-		}
-		return
-	}
-	collectPatternVars(mc.Pattern, seen, out)
-}
-
-// collectQueryVars returns every variable needed to apply SET/REMOVE/DELETE and
-// evaluate the final projection of a mutating query. It is an error if SET,
-// REMOVE or DELETE names a variable that the query does not match.
-func collectQueryVars(q *CypherQuery) ([]string, error) {
-	seen := make(map[string]bool)
-	var vars []string
-	collectMatchClauseVars(q.Match, seen, &vars)
-	for _, stage := range q.ExtraMatches {
-		collectMatchClauseVars(stage.Match, seen, &vars)
-	}
-	if q.OptionalMatch != nil {
-		collectMatchClauseVars(*q.OptionalMatch, seen, &vars)
-	}
-	for _, si := range q.Set {
-		if !seen[si.Variable] {
-			return nil, fmt.Errorf("cypher exec: SET/REMOVE variable %q is not defined", si.Variable)
-		}
-	}
-	for _, v := range q.Delete {
-		if !seen[v] {
-			return nil, fmt.Errorf("cypher exec: DELETE variable %q is not defined", v)
-		}
-	}
-	return vars, nil
-}
-
-// applySetItem writes one SET or REMOVE item to cw and to the row's own copy
-// of the node or relationship.
-func applySetItem(cw cypherWriter, si *SetItem, row map[string]any) error {
-	target, err := setTarget(row, si.Variable)
-	if err != nil || target == nil {
-		return err
-	}
-	if len(si.RemoveLabels) > 0 {
-		n, ok := target.(*Node)
-		if !ok {
-			return fmt.Errorf("cypher exec: REMOVE %s:%s: a relationship has no labels", si.Variable, si.RemoveLabels[0])
-		}
-		if err := cw.removeLabels(n.ID, si.RemoveLabels); err != nil {
-			return fmt.Errorf("cypher exec: REMOVE labels of %s failed: %w", si.Variable, err)
-		}
-		n.Labels = slices.DeleteFunc(n.Labels, func(l string) bool { return slices.Contains(si.RemoveLabels, l) })
-		return nil
-	}
-	val, err := evalExpr(&si.Value, row)
-	if err != nil {
-		return fmt.Errorf("cypher exec: SET value eval: %w", err)
-	}
-	if err := writeSet(cw, target, Props{si.Property: val}); err != nil {
-		return fmt.Errorf("cypher exec: SET %s.%s failed: %w", si.Variable, si.Property, err)
-	}
-	return nil
-}
-
-// executeCypherMutating handles MATCH ... SET / REMOVE / DELETE — queries that read
-// first, then mutate. Matching is collected as full variable bindings rather
-// than projected RETURN rows, so mutations work even when RETURN does not
-// include the mutated variable (e.g. RETURN 1 or RETURN p.name).
-func (db *DB) executeCypherMutating(ctx context.Context, q *CypherQuery) (*CypherResult, error) {
-	vars, err := collectQueryVars(q)
-	if err != nil {
-		return nil, err
-	}
-
-	// LIMIT 0 and WITH apply to the returned rows, they do not stop the write.
-	bindingQ := q.matchOnly(vars)
-
-	var bindings []map[string]any
-	if len(vars) > 0 {
-		res, err := db.executeCypher(ctx, bindingQ)
-		if err != nil {
-			return nil, err
-		}
-		bindings = res.Rows
-	}
-
-	// Rows may hold node objects shared with the node cache: replace them with
-	// private copies so a failed write leaves no trace and RETURN reflects SET.
-	copies := map[*Node]*Node{}
-	edges := map[EdgeID]*Edge{} // one object per edge, so every row sees a SET
-	for _, row := range bindings {
-		for k, v := range row {
-			if n, ok := v.(*Node); ok && n != nil {
-				c, seen := copies[n]
-				if !seen {
-					c = cloneNode(n)
-					copies[n] = c
-				}
-				row[k] = c
-			}
-			if e, ok := v.(*Edge); ok && e != nil {
-				c, seen := edges[e.ID]
-				if !seen {
-					copied := *e
-					c = &copied
-					if c.Props = maps.Clone(e.Props); c.Props == nil {
-						c.Props = Props{}
-					}
-					edges[e.ID] = c
-				}
-				row[k] = c
-			}
-		}
-	}
-
-	// All mutations of the query go through one writer; in Raft mode they
-	// are proposed together at the end (all or nothing).
-	cw := db.newCypherWriter(ctx)
-
-	// Apply SET and REMOVE. A clause finishes for every row before the next
-	// one starts: rows may share nodes.
-	for items := q.Set; len(items) > 0; {
-		n := 1
-		for n < len(items) && items[n].Clause == items[0].Clause {
-			n++
-		}
-		for _, row := range bindings {
-			for i := range items[:n] {
-				if err := applySetItem(cw, &items[i], row); err != nil {
-					return nil, err
-				}
-			}
-		}
-		items = items[n:]
-	}
-
-	// Apply DELETE mutations.
-	for _, row := range bindings {
-		for _, varName := range q.Delete {
-			val, ok := row[varName]
-			if !ok {
-				continue
-			}
-			switch v := val.(type) {
-			case *Node:
-				if v == nil {
-					continue
-				}
-				if err := cw.deleteNode(v.ID); err != nil {
-					return nil, fmt.Errorf("cypher exec: DELETE node %d failed: %w", v.ID, err)
-				}
-			case *Edge:
-				if v == nil {
-					continue
-				}
-				if err := cw.deleteEdge(v.ID); err != nil {
-					return nil, fmt.Errorf("cypher exec: DELETE edge %d failed: %w", v.ID, err)
-				}
-			}
-		}
-	}
-	if err := cw.commit(); err != nil {
-		return nil, err
-	}
-
-	if len(q.Return.Items) == 0 { // no RETURN clause
-		return &CypherResult{Columns: []string{}, Rows: []map[string]any{}}, nil
-	}
-	// Project the original RETURN/ORDER BY/SKIP/LIMIT over the mutated bindings.
-	return db.projectQueryRows(q, bindings)
+	return row
 }
 
 // CypherWithParams parses and executes a parameterized Cypher query.
@@ -339,104 +136,15 @@ func (db *DB) CypherWithParams(ctx context.Context, query string, params map[str
 	})
 }
 
-// executeCypher runs a parsed AST against the database.
-// Handles EXPLAIN (plan only) and PROFILE (plan + execution with stats).
+// executeCypher runs a read that fastRead accepted. All other statements are
+// compiled, see cypher_compile.go.
 func (db *DB) executeCypher(ctx context.Context, q *CypherQuery) (*CypherResult, error) {
-	// EXPLAIN: return the plan without executing.
-	if q.Explain == ExplainOnly {
-		plan := buildPlan(q, db)
-		return &CypherResult{
-			Plan: &QueryPlan{Root: plan, Profile: false},
-		}, nil
-	}
-
-	// PROFILE: build plan, execute with timing, attach stats.
-	if q.Explain == ExplainProfile {
-		plan := buildPlan(q, db)
-		start := time.Now()
-
-		// Execute normally (strip explain mode so we don't recurse).
-		normalQ := *q
-		normalQ.Explain = ExplainNone
-		result, err := db.executeCypherNormal(ctx, &normalQ)
-		if err != nil {
-			return nil, err
-		}
-
-		elapsed := time.Since(start)
-		annotateProfileStats(plan, len(result.Rows), elapsed)
-
-		result.Plan = &QueryPlan{Root: plan, Profile: true, Result: result}
-		return result, nil
-	}
-
-	return db.executeCypherNormal(ctx, q)
-}
-
-// executeCypherNormal is the actual execution engine (no EXPLAIN/PROFILE handling).
-func (db *DB) executeCypherNormal(ctx context.Context, q *CypherQuery) (*CypherResult, error) {
-	// UNION / UNION ALL combines the rows of two or more query branches.
-	if q.UnionNext != nil {
-		return db.executeCypherUnion(ctx, q)
-	}
-
 	// LIMIT 0: nothing to read. Handled here once, before any fast path.
 	if q.ZeroLimit {
 		return q.noRows(), nil
 	}
 
-	// Standalone UNWIND row source: UNWIND [...] AS x RETURN ...
-	if q.Unwind != nil && q.With == nil && len(q.Match.Pattern.Nodes) == 0 {
-		return db.projectQueryRows(q, []map[string]any{{}})
-	}
-
-	// If there is an OPTIONAL MATCH, handle it with the left-outer-join path.
-	if q.OptionalMatch != nil {
-		return db.execWithOptionalMatch(ctx, q)
-	}
-
-	// Search functions score all matched rows together.
-	if q.ranked {
-		return db.execRanked(ctx, q)
-	}
-
-	// Multi-part and/or multi-stage MATCH: comma-separated patterns,
-	// shortestPath assignments and multiple MATCH clauses sharing variables.
-	if len(q.Match.Parts) > 0 || len(q.ExtraMatches) > 0 {
-		return db.execMultiStageMatch(ctx, q)
-	}
-
-	pat := q.Match.Pattern
-
-	if res, handled, err := db.tryExecGroupedSingleHopLimit(ctx, q); handled {
-		return res, err
-	}
-	if res, handled, err := db.tryVectorTopK(ctx, q); handled {
-		return res, err
-	}
-
-	// Determine the execution strategy based on pattern shape.
-	switch {
-	case len(pat.Nodes) == 1 && len(pat.Rels) == 0:
-		// Simple node match: MATCH (n) or MATCH (n {prop: val})
-		return db.execNodeMatch(ctx, q)
-
-	case len(pat.Nodes) == 2 && len(pat.Rels) == 1:
-		// Single-hop pattern: MATCH (a)-[r:LABEL]->(b)
-		rel := pat.Rels[0]
-		if rel.VarLength {
-			return db.execVarLengthMatch(ctx, q)
-		}
-		return db.execSingleHopMatch(ctx, q)
-
-	case len(pat.Nodes) >= 2 && len(pat.Rels) == len(pat.Nodes)-1:
-		// Fixed multi-hop chain: MATCH (a)-[:R]->(b)-[:R]->(c)
-		return db.execChainMatch(ctx, q)
-
-	default:
-		return nil, fmt.Errorf("cypher exec: unsupported pattern with %d nodes and %d relationships",
-			len(pat.Nodes), len(pat.Rels))
-	}
+	return db.execNodeMatch(ctx, q)
 }
 
 // annotateProfileStats fills in actual row counts and timing on a plan tree.
@@ -506,7 +214,9 @@ func (db *DB) execNodeMatch(ctx context.Context, q *CypherQuery) (*CypherResult,
 	// in the requested direction (stopping early when LIMIT is present).
 	// ------------------------------------------------------------------
 	if prop, desc, ok := db.orderByIndexProp(q, varName); ok {
-		return db.execNodeMatchByOrderedIndex(ctx, q, nodePat, varName, prop, desc)
+		if res, handled, err := db.execNodeMatchByOrderedIndex(ctx, q, nodePat, varName, prop, desc); handled {
+			return res, err
+		}
 	}
 
 	// ------------------------------------------------------------------
@@ -568,20 +278,10 @@ func (db *DB) execNodeMatch(ctx context.Context, q *CypherQuery) (*CypherResult,
 			whereQ := *q
 			whereQ.Return = ReturnClause{}
 			whereQ.OrderBy = nil
-			whereQ.With = nil
-			whereQ.ExtraWiths = nil
-			whereQ.Unwind = nil
-			whereQ.OptionalWhere = nil
-			whereQ.Set = nil
 			filterPropsSet = projectedPropsFor(analyzeVarUsage(&whereQ, varName), nodePat.Props)
 			returnQ := *q
 			returnQ.Where = nil
-			returnQ.OptionalWhere = nil
-			returnQ.With = nil
-			returnQ.ExtraWiths = nil
-			returnQ.Unwind = nil
 			returnQ.OrderBy = nil
-			returnQ.Set = nil
 			matchPropsSet = projectedPropsFor(analyzeVarUsage(&returnQ, varName), nil)
 		}
 		matched := 0
@@ -756,7 +456,7 @@ func (db *DB) execNodeMatch(ctx context.Context, q *CypherQuery) (*CypherResult,
 // MATCH (n:Label) RETURN count(*) / count(n) by counting label-index keys
 // without decoding node properties or materializing nodes.
 func (db *DB) tryFastLabelCount(ctx context.Context, q *CypherQuery, nodePat NodePattern, varName string) (*CypherResult, bool, error) {
-	if q.With != nil || q.Unwind != nil || q.Return.Distinct ||
+	if q.Return.Distinct ||
 		len(q.Return.Items) != 1 || len(q.OrderBy) != 0 || q.Where != nil ||
 		len(nodePat.Props) != 0 || len(nodePat.Labels) != 1 || q.Limit != 0 || q.Skip != 0 {
 		return nil, false, nil
@@ -947,66 +647,6 @@ func (db *DB) indexedNodeCandidatesMode(np NodePattern, where *Expression, varNa
 	return filtered, true, nil
 }
 
-// execNodeMatchWithIndex uses a secondary index to resolve inline property filters.
-// Example: MATCH (n {name: "Alice"}) — if "name" is indexed, avoids full scan.
-func (db *DB) execNodeMatchWithIndex(q *CypherQuery, indexKey string, indexVal any, nodePat NodePattern, varName string) (*CypherResult, error) {
-	candidates, err := db.FindByProperty(indexKey, indexVal)
-	if err != nil {
-		return nil, err
-	}
-
-	// Apply remaining inline property filters and WHERE clause.
-	var nodes []*Node
-	for _, n := range candidates {
-		if !matchProps(n.Props, nodePat.Props) {
-			continue
-		}
-		if q.Where != nil {
-			bindings := map[string]any{varName: n}
-			ok, err := evalBool(q.Where, bindings)
-			if err != nil {
-				return nil, err
-			}
-			if !ok {
-				continue
-			}
-		}
-		nodes = append(nodes, n)
-	}
-
-	return db.projectResults(q, nodes, nil, varName, "")
-}
-
-// execNodeMatchWhereIndexed uses a secondary index to resolve a simple WHERE equality.
-// Example: MATCH (n) WHERE n.city = "Istanbul" — if "city" is indexed, avoids full scan.
-func (db *DB) execNodeMatchWhereIndexed(q *CypherQuery, prop string, val any, nodePat NodePattern, varName string) (*CypherResult, error) {
-	candidates, err := db.FindByProperty(prop, val)
-	if err != nil {
-		return nil, err
-	}
-
-	// The indexed equality is already satisfied; apply remaining WHERE conditions.
-	var nodes []*Node
-	for _, n := range candidates {
-		if !matchProps(n.Props, nodePat.Props) {
-			continue
-		}
-		if q.Where != nil {
-			bindings := map[string]any{varName: n}
-			ok, err := evalBool(q.Where, bindings)
-			if err != nil {
-				return nil, err
-			}
-			if !ok {
-				continue
-			}
-		}
-		nodes = append(nodes, n)
-	}
-
-	return db.projectResults(q, nodes, nil, varName, "")
-}
-
 // extractWhereEquality checks if a WHERE expression is a simple equality comparison
 // (e.g. n.city = "Istanbul") that can be resolved via index lookup.
 // Returns (propertyName, literalValue, true) if extractable, or ("", nil, false).
@@ -1044,871 +684,13 @@ func extractWhereEquality(where *Expression, nodeVar string) (string, any, bool)
 // Strategy 2: Single-hop pattern — MATCH (a)-[r:LABEL]->(b)
 // ---------------------------------------------------------------------------
 
-func (db *DB) execSingleHopMatch(ctx context.Context, q *CypherQuery) (*CypherResult, error) {
-	pat := q.Match.Pattern
-	aPat := pat.Nodes[0]
-	rel := pat.Rels[0]
-	bPat := pat.Nodes[1]
-
-	aVar := aPat.Variable
-	if aVar == "" {
-		aVar = "_a"
-	}
-	bVar := bPat.Variable
-	if bVar == "" {
-		bVar = "_b"
-	}
-	rVar := rel.Variable // may be ""
-
-	// ------------------------------------------------------------------
-	// Optimization: Edge-type direct scan.
-	// When the start node has no inline property filter, scanning the
-	// idx_edge_type index directly is faster than loading ALL nodes and
-	// then checking each node's adjacency list.  Everything runs inside
-	// a single View transaction per shard (great for locality).
-	// ------------------------------------------------------------------
-	if len(aPat.Props) == 0 && rel.Label != "" && rel.Dir == Outgoing {
-		return db.execSingleHopByEdgeType(ctx, q, aPat, rel, bPat, aVar, rVar, bVar)
-	}
-
-	// LIMIT push-down: stop early when there is no ORDER BY.
-	earlyLimit := 0
-	if q.Limit > 0 && len(q.OrderBy) == 0 && !q.hasRowPipeline() {
-		earlyLimit = q.Limit + q.Skip
-	}
-
-	// Step 1: Find all candidate "a" nodes.
-	aCandidates, err := db.findCandidatesMode(aPat, !varNeedsWholeNode(q, aVar))
-	if err != nil {
-		return nil, err
-	}
-
-	// Step 2: For each "a", traverse edges and find matching "b" nodes.
-	var rows []resultRow
-	projector, streamPattern := db.newPatternStreamProjector(q, aVar, rVar, bVar)
-	bUsage := analyzeVarUsage(q, bVar)
-	needBProps := len(bPat.Props) > 0 || bUsage.needsProps
-	needBLabels := len(bPat.Labels) > 0 || bUsage.needsLabels
-	var bProjectProps map[string]bool
-	if needBProps {
-		bProjectProps = projectedPropsFor(bUsage, bPat.Props)
-	}
-	rUsage := analyzeVarUsage(q, rVar)
-	needEdgeProps := len(rel.Props) > 0 || (rVar != "" && rUsage.needsProps)
-
-	// The no-edge-variable adjacency fast path can stream scalar RETURN
-	// values directly and reuse one decoded target Node/Props pair per edge.
-	// With an edge variable whose properties are not observed (e.g. type(r)),
-	// the same streaming applies while reusing one Edge header per row.
-	directAdj := len(db.shards) == 1 && len(rel.Props) == 0 && (rVar == "" || !needEdgeProps)
-	streamScalar := directAdj && !streamPattern && !q.hasRowPipeline() && len(q.OrderBy) == 0 &&
-		!varNeedsWholeNode(q, aVar) && !varNeedsWholeNode(q, bVar) && !varNeedsWholeNode(q, rVar)
-	var streamCols []string
-	var streamRows []map[string]any
-	if streamScalar {
-		streamCols = make([]string, len(q.Return.Items))
-		for i := range q.Return.Items {
-			streamCols[i] = returnItemName(q.Return.Items[i])
-		}
-		streamRows = make([]map[string]any, 0, 16)
-	}
-	streamBindings := make(map[string]any, 3)
-	projectStreamRow := func(a, bNode *Node, edge *Edge) (map[string]any, error) {
-		streamBindings[aVar] = a
-		streamBindings[bVar] = bNode
-		if rVar != "" {
-			if edge != nil {
-				streamBindings[rVar] = edge
-			} else {
-				delete(streamBindings, rVar)
-			}
-		}
-		row := make(map[string]any, len(streamCols))
-		for i := range q.Return.Items {
-			val, err := evalExpr(&q.Return.Items[i].Expr, streamBindings)
-			if err != nil {
-				return nil, err
-			}
-			row[streamCols[i]] = val
-		}
-		return row, nil
-	}
-
-	processEdges := func(a *Node, edges []*Edge, getNode func(NodeID) (*Node, error)) error {
-		for _, e := range edges {
-			// Filter by edge label if specified.
-			if rel.Label != "" && !strings.EqualFold(e.Label, rel.Label) {
-				continue
-			}
-			if len(rel.Props) > 0 && !matchProps(e.Props, rel.Props) {
-				continue
-			}
-
-			// Determine the target node.
-			targetID := e.To
-			if rel.Dir == Incoming {
-				targetID = e.From
-			}
-
-			bNode, err := getNode(targetID)
-			if err != nil {
-				continue
-			}
-
-			// Apply the labels and the inline property filter of "b".
-			if !matchLabels(bNode.Labels, bPat.Labels) {
-				continue
-			}
-			if needBProps && !matchProps(bNode.Props, bPat.Props) {
-				continue
-			}
-
-			// Apply WHERE clause.
-			if q.Where != nil {
-				bindings := map[string]any{
-					aVar: a,
-					bVar: bNode,
-				}
-				if rVar != "" {
-					bindings[rVar] = e
-				}
-				ok, err := evalBool(q.Where, bindings)
-				if err != nil {
-					return err
-				}
-				if !ok {
-					continue
-				}
-			}
-
-			if streamPattern {
-				if err := projector.add(resultRow{a: a, r: e, b: bNode}); err != nil {
-					return err
-				}
-				if err := db.governor.checkRowCount(projector.count); err != nil {
-					return ErrResultTooLarge
-				}
-				continue
-			}
-			rows = append(rows, resultRow{a: a, r: e, b: bNode})
-
-			// LIMIT push-down: stop scanning edges when we have enough rows.
-			if earlyLimit > 0 && len(rows) >= earlyLimit {
-				return errLimitReached
-			}
-
-			// Governor: prevent unbounded result accumulation.
-			if err := db.governor.checkRowCount(len(rows)); err != nil {
-				return ErrResultTooLarge
-			}
-		}
-		return nil
-	}
-
-	if len(db.shards) == 1 {
-		s := db.shards[0]
-		if rVar == "" && len(rel.Props) == 0 {
-			// Fast path: iterate adjacency values directly. With no edge
-			// variable or relationship properties, edge data does not need to
-			// be read or an Edge slice built per source node.
-			err := s.view(func(tx *bolt.Tx) error {
-				reader := newTxReader(tx)
-				var cbErr error
-				limitHit := false
-				var reuseNode Node
-				var reuseProps Props
-				for _, a := range aCandidates {
-					if err := ctx.Err(); err != nil {
-						return errContextDone
-					}
-					n := len(rows)
-					if streamScalar {
-						n = len(streamRows)
-					}
-					if earlyLimit > 0 && n >= earlyLimit {
-						return errLimitReached
-					}
-					reader.forEachAdj(a.ID, rel.Dir, func(_ EdgeID, from, to NodeID, label []byte) bool {
-						if rel.Label != "" && !labelBytesEqualFold(label, rel.Label) {
-							return true
-						}
-						targetID := to
-						if rel.Dir == Incoming {
-							targetID = from
-						}
-						var bNode *Node
-						var err error
-						if streamScalar {
-							bNode, reuseProps, err = reader.nodeInto(targetID, needBProps, needBLabels, bProjectProps, &reuseNode, reuseProps)
-						} else {
-							bNode, err = reader.node(targetID, needBProps, needBLabels, bProjectProps)
-						}
-						if err != nil {
-							return true
-						}
-						if !matchLabels(bNode.Labels, bPat.Labels) {
-							return true
-						}
-						if needBProps && !matchProps(bNode.Props, bPat.Props) {
-							return true
-						}
-						if q.Where != nil {
-							streamBindings[aVar] = a
-							streamBindings[bVar] = bNode
-							ok, err := evalBool(q.Where, streamBindings)
-							if err != nil {
-								cbErr = err
-								return false
-							}
-							if !ok {
-								return true
-							}
-						}
-						if streamScalar {
-							row, err := projectStreamRow(a, bNode, nil)
-							if err != nil {
-								cbErr = err
-								return false
-							}
-							streamRows = append(streamRows, row)
-							if earlyLimit > 0 && len(streamRows) >= earlyLimit {
-								limitHit = true
-								return false
-							}
-							if err := db.governor.checkRowCount(len(streamRows)); err != nil {
-								cbErr = ErrResultTooLarge
-								return false
-							}
-							return true
-						}
-						if streamPattern {
-							if err := projector.add(resultRow{a: a, b: bNode}); err != nil {
-								cbErr = err
-								return false
-							}
-							if err := db.governor.checkRowCount(projector.count); err != nil {
-								cbErr = ErrResultTooLarge
-								return false
-							}
-							return true
-						}
-						rows = append(rows, resultRow{a: a, b: bNode})
-						if earlyLimit > 0 && len(rows) >= earlyLimit {
-							limitHit = true
-							return false
-						}
-						if err := db.governor.checkRowCount(len(rows)); err != nil {
-							cbErr = ErrResultTooLarge
-							return false
-						}
-						return true
-					})
-					if cbErr != nil {
-						return cbErr
-					}
-					if limitHit {
-						return errLimitReached
-					}
-				}
-				return nil
-			})
-			if errors.Is(err, errContextDone) {
-				return nil, ctx.Err()
-			}
-			if err != nil && !errors.Is(err, errLimitReached) {
-				return nil, err
-			}
-		} else if streamScalar {
-			// Edge variable is present but only scalar/type projections are
-			// observed. Iterate adjacency directly and reuse one Edge header
-			// plus one target Node/Props pair instead of materializing edges.
-			err := s.view(func(tx *bolt.Tx) error {
-				reader := newTxReader(tx)
-				var cbErr error
-				limitHit := false
-				var reuseNode Node
-				var reuseProps Props
-				var reuseEdge Edge
-				for _, a := range aCandidates {
-					if err := ctx.Err(); err != nil {
-						return errContextDone
-					}
-					if earlyLimit > 0 && len(streamRows) >= earlyLimit {
-						return errLimitReached
-					}
-					reader.forEachAdj(a.ID, rel.Dir, func(edgeID EdgeID, from, to NodeID, label []byte) bool {
-						if rel.Label != "" && !labelBytesEqualFold(label, rel.Label) {
-							return true
-						}
-						reuseEdge = Edge{ID: edgeID, From: from, To: to, Label: string(label)}
-						targetID := to
-						if rel.Dir == Incoming {
-							targetID = from
-						}
-						bNode, nextReuseProps, err := reader.nodeInto(targetID, needBProps, needBLabels, bProjectProps, &reuseNode, reuseProps)
-						reuseProps = nextReuseProps
-						if err != nil {
-							return true
-						}
-						if !matchLabels(bNode.Labels, bPat.Labels) {
-							return true
-						}
-						if needBProps && !matchProps(bNode.Props, bPat.Props) {
-							return true
-						}
-						if q.Where != nil {
-							streamBindings[aVar] = a
-							streamBindings[bVar] = bNode
-							streamBindings[rVar] = &reuseEdge
-							ok, err := evalBool(q.Where, streamBindings)
-							if err != nil {
-								cbErr = err
-								return false
-							}
-							if !ok {
-								return true
-							}
-						}
-						row, err := projectStreamRow(a, bNode, &reuseEdge)
-						if err != nil {
-							cbErr = err
-							return false
-						}
-						streamRows = append(streamRows, row)
-						if earlyLimit > 0 && len(streamRows) >= earlyLimit {
-							limitHit = true
-							return false
-						}
-						if err := db.governor.checkRowCount(len(streamRows)); err != nil {
-							cbErr = ErrResultTooLarge
-							return false
-						}
-						return true
-					})
-					if cbErr != nil {
-						return cbErr
-					}
-					if limitHit {
-						return errLimitReached
-					}
-				}
-				return nil
-			})
-			if errors.Is(err, errContextDone) {
-				return nil, ctx.Err()
-			}
-			if err != nil && !errors.Is(err, errLimitReached) {
-				return nil, err
-			}
-		} else {
-			err := s.view(func(tx *bolt.Tx) error {
-				reader := newTxReader(tx)
-				for _, a := range aCandidates {
-					if err := ctx.Err(); err != nil {
-						return errContextDone
-					}
-					if earlyLimit > 0 && len(rows) >= earlyLimit {
-						return errLimitReached
-					}
-					var edges []*Edge
-					if needEdgeProps {
-						edges = reader.edgesForNode(a.ID, rel.Dir)
-					} else {
-						edges = reader.lightEdges(a.ID, rel.Dir)
-					}
-					if err := processEdges(a, edges, func(id NodeID) (*Node, error) {
-						return reader.node(id, needBProps, needBLabels, bProjectProps)
-					}); err != nil {
-						return err
-					}
-				}
-				return nil
-			})
-			if errors.Is(err, errContextDone) {
-				return nil, ctx.Err()
-			}
-			if err != nil && !errors.Is(err, errLimitReached) {
-				return nil, err
-			}
-		}
-	} else {
-		for _, a := range aCandidates {
-			if err := ctx.Err(); err != nil {
-				return nil, err
-			}
-
-			// Early exit across candidates: already have enough rows.
-			if earlyLimit > 0 && len(rows) >= earlyLimit {
-				break
-			}
-
-			edges, err := db.getEdgesForNode(a.ID, rel.Dir)
-			if err != nil {
-				return nil, err
-			}
-			err = processEdges(a, edges, db.getNode)
-			if errors.Is(err, errLimitReached) {
-				break
-			}
-			if err != nil {
-				return nil, err
-			}
-		}
-	}
-
-	// Step 3: Project RETURN items.
-	if streamScalar {
-		if q.Skip > 0 {
-			if q.Skip >= len(streamRows) {
-				streamRows = nil
-			} else {
-				streamRows = streamRows[q.Skip:]
-			}
-		}
-		if q.Limit > 0 && len(streamRows) > q.Limit {
-			streamRows = streamRows[:q.Limit]
-		}
-		return &CypherResult{Columns: streamCols, Rows: streamRows}, nil
-	}
-	if streamPattern {
-		return projector.finish()
-	}
-	return db.projectPatternResults(q, rows, aVar, rVar, bVar)
-}
-
-// execSingleHopByEdgeType uses the idx_edge_type index to directly scan all
-// edges of a given type, avoiding the need to load all nodes first.
-// Runs in a single View transaction per shard for maximum efficiency.
-//
-// Applies to: MATCH (a)-[:LABEL]->(b) with no inline filter on "a".
-func (db *DB) execSingleHopByEdgeType(ctx context.Context, q *CypherQuery, aPat NodePattern, rel RelPattern, bPat NodePattern, aVar, rVar, bVar string) (*CypherResult, error) {
-	prefix := encodeIndexPrefix(rel.Label)
-	var rows []resultRow
-	projector, streamPattern := db.newPatternStreamProjector(q, aVar, rVar, bVar)
-	aUsage := analyzeVarUsage(q, aVar)
-	bUsage := analyzeVarUsage(q, bVar)
-	rUsage := analyzeVarUsage(q, rVar)
-	needAProps := len(aPat.Props) > 0 || aUsage.needsProps
-	needALabels := len(aPat.Labels) > 0 || aUsage.needsLabels
-	needBProps := len(bPat.Props) > 0 || bUsage.needsProps
-	needBLabels := len(bPat.Labels) > 0 || bUsage.needsLabels
-	needEdgeProps := len(rel.Props) > 0 || (rVar != "" && rUsage.needsProps)
-	var aProjectProps, bProjectProps map[string]bool
-	if needAProps {
-		aProjectProps = projectedPropsFor(aUsage, aPat.Props)
-	}
-	if needBProps {
-		bProjectProps = projectedPropsFor(bUsage, bPat.Props)
-	}
-
-	// LIMIT push-down: when there is no ORDER BY, we can stop scanning
-	// as soon as we have collected enough rows — avoids reading millions
-	// of edges only to discard all but LIMIT.
-	earlyLimit := 0
-	if q.Limit > 0 && len(q.OrderBy) == 0 && !q.hasRowPipeline() {
-		earlyLimit = q.Limit + q.Skip
-	}
-
-	for _, s := range db.shards {
-		// Early exit across shards: already have enough rows.
-		if earlyLimit > 0 && len(rows) >= earlyLimit {
-			break
-		}
-
-		err := s.view(func(tx *bolt.Tx) error {
-			idxBucket := tx.Bucket(bucketIdxEdgeTyp)
-			edgeBucket := tx.Bucket(bucketEdges)
-			nodeBucket := tx.Bucket(bucketNodes)
-			type sourceEntry struct {
-				node    *Node
-				matched bool
-			}
-			sourceCache := make(map[NodeID]sourceEntry, 64)
-			var reusableEdge Edge
-			var lightBNode Node
-			var edgeKey, nodeKey [8]byte
-			var iterations uint64
-
-			c := idxBucket.Cursor()
-			for k, _ := c.Seek(prefix); k != nil && bytes.HasPrefix(k, prefix); k, _ = c.Next() {
-				if ctx != nil && iterations&0x3ff == 0 {
-					if err := ctx.Err(); err != nil {
-						return errContextDone
-					}
-				}
-				iterations++
-				edgeIDBytes := k[len(prefix):]
-				if len(edgeIDBytes) < 8 {
-					continue
-				}
-				edgeID := decodeEdgeID(edgeIDBytes)
-
-				// Read edge data.
-				edgeData := edgeBucket.Get(putEdgeID(edgeKey[:], edgeID))
-				if edgeData == nil {
-					continue
-				}
-				var edge *Edge
-				var err error
-				if needEdgeProps {
-					edge, err = decodeEdge(edgeData)
-					if err != nil {
-						continue
-					}
-					if len(rel.Props) > 0 && !matchProps(edge.Props, rel.Props) {
-						continue
-					}
-				} else if rVar == "" {
-					if err := decodeEdgeHeaderInto(edgeData, &reusableEdge); err != nil {
-						continue
-					}
-					edge = &reusableEdge
-				} else {
-					edge, err = decodeEdgeHeader(edgeData)
-					if err != nil {
-						continue
-					}
-				}
-
-				// Read "a" node (source) — within the same shard tx. Source
-				// nodes repeat across their outgoing edges; cache decoded values
-				// within this scan (including non-matching sources).
-				src, cached := sourceCache[edge.From]
-				if !cached {
-					aData := nodeBucket.Get(putNodeID(nodeKey[:], edge.From))
-					if aData == nil {
-						continue // source node deleted; skip
-					}
-					var aProps Props
-					if needAProps {
-						if aProjectProps != nil {
-							aProps, err = decodePropsSelective(aData, aProjectProps)
-						} else {
-							aProps, err = decodeProps(aData)
-						}
-						if err != nil {
-							continue
-						}
-					}
-					var aLabels []string
-					if needALabels {
-						aLabels = loadLabels(tx, edge.From)
-					}
-					aNode := &Node{ID: edge.From, Labels: aLabels, Props: aProps}
-					src = sourceEntry{node: aNode, matched: matchLabels(aLabels, aPat.Labels)}
-					if len(sourceCache) < 131072 {
-						sourceCache[edge.From] = src
-					}
-				}
-				if !src.matched {
-					continue
-				}
-				aNode := src.node
-
-				// Read "b" node (target).
-				// For single-shard mode, target is in the same tx.
-				// For multi-shard, the target may be in another shard.
-				var bNode *Node
-				bData := nodeBucket.Get(putNodeID(nodeKey[:], edge.To))
-				if bData != nil {
-					if !needBProps && !needBLabels && streamPattern {
-						lightBNode.ID = edge.To
-						bNode = &lightBNode
-					} else {
-						var bProps Props
-						ok := true
-						if needBProps {
-							if bProjectProps != nil {
-								bProps, err = decodePropsSelective(bData, bProjectProps)
-							} else {
-								bProps, err = decodeProps(bData)
-							}
-							if err != nil {
-								ok = false
-							}
-						}
-						if ok {
-							var bLabels []string
-							if needBLabels {
-								bLabels = loadLabels(tx, edge.To)
-							}
-							bNode = &Node{ID: edge.To, Labels: bLabels, Props: bProps}
-						}
-					}
-				}
-
-				if bNode == nil {
-					// Target node is on a different shard — fetch externally.
-					bNode, err = db.getNode(edge.To)
-					if err != nil {
-						continue
-					}
-				}
-
-				// Apply "b" label filter.
-				if len(bPat.Labels) > 0 && !matchLabels(bNode.Labels, bPat.Labels) {
-					continue
-				}
-
-				// Apply "b" inline property filter.
-				if needBProps && !matchProps(bNode.Props, bPat.Props) {
-					continue
-				}
-
-				// Apply WHERE clause.
-				if q.Where != nil {
-					bindings := map[string]any{
-						aVar: aNode,
-						bVar: bNode,
-					}
-					if rVar != "" {
-						bindings[rVar] = edge
-					}
-					ok, err := evalBool(q.Where, bindings)
-					if err != nil {
-						return err
-					}
-					if !ok {
-						continue
-					}
-				}
-
-				if streamPattern {
-					if err := projector.add(resultRow{a: aNode, r: edge, b: bNode}); err != nil {
-						return err
-					}
-					if db.governor.checkRowCount(projector.count) != nil {
-						return errRowLimitReached
-					}
-					continue
-				}
-				rows = append(rows, resultRow{a: aNode, r: edge, b: bNode})
-
-				// LIMIT push-down: stop scanning when we have enough rows.
-				if earlyLimit > 0 && len(rows) >= earlyLimit {
-					return errLimitReached
-				}
-
-				// Governor: prevent unbounded result accumulation in edge scans.
-				if db.governor.checkRowCount(len(rows)) != nil {
-					return errRowLimitReached
-				}
-			}
-			return nil
-		})
-		if errors.Is(err, errLimitReached) {
-			break // LIMIT satisfied — stop scanning further shards.
-		}
-		if errors.Is(err, errContextDone) {
-			return nil, ctx.Err()
-		}
-		if errors.Is(err, errRowLimitReached) {
-			return nil, ErrResultTooLarge
-		}
-		if err != nil {
-			return nil, err
-		}
-	}
-
-	if streamPattern {
-		return projector.finish()
-	}
-	return db.projectPatternResults(q, rows, aVar, rVar, bVar)
-}
-
 // ---------------------------------------------------------------------------
 // Strategy 3: Variable-length path — MATCH (a)-[:LABEL*min..max]->(b)
 // ---------------------------------------------------------------------------
 
-func (db *DB) execVarLengthMatch(ctx context.Context, q *CypherQuery) (*CypherResult, error) {
-	pat := q.Match.Pattern
-	aPat := pat.Nodes[0]
-	rel := pat.Rels[0]
-	bPat := pat.Nodes[1]
-
-	aVar := aPat.Variable
-	if aVar == "" {
-		aVar = "_a"
-	}
-	bVar := bPat.Variable
-	if bVar == "" {
-		bVar = "_b"
-	}
-
-	// LIMIT push-down: stop early when there is no ORDER BY.
-	earlyLimit := 0
-	if q.Limit > 0 && len(q.OrderBy) == 0 && !q.hasRowPipeline() {
-		earlyLimit = q.Limit + q.Skip
-	}
-
-	// Find starting nodes.
-	aCandidates, err := db.findCandidatesMode(aPat, !varNeedsWholeNode(q, aVar))
-	if err != nil {
-		return nil, err
-	}
-
-	maxDepth := rel.MaxHops
-	if maxDepth < 0 {
-		maxDepth = 50 // safety cap
-	}
-	minDepth := rel.MinHops
-
-	var rows []resultRow
-	bUsage := analyzeVarUsage(q, bVar)
-	needBProps := len(bPat.Props) > 0 || bUsage.needsProps
-	needBLabels := len(bPat.Labels) > 0 || bUsage.needsLabels
-	var bProjectProps map[string]bool
-	if needBProps {
-		bProjectProps = projectedPropsFor(bUsage, bPat.Props)
-	}
-
-	// Scalar projection can be streamed straight from the BFS visitor: only
-	// scalar values are stored in result rows, so the traversal can reuse one
-	// Node/Props pair instead of allocating a node per reachable vertex.
-	streamRows := !q.hasRowPipeline() && len(q.OrderBy) == 0 &&
-		!varNeedsWholeNode(q, aVar) && !varNeedsWholeNode(q, bVar)
-	var streamCols []string
-	var streamResultRows []map[string]any
-	if streamRows {
-		streamCols = make([]string, len(q.Return.Items))
-		for i := range q.Return.Items {
-			streamCols[i] = returnItemName(q.Return.Items[i])
-		}
-		streamResultRows = make([]map[string]any, 0, 16)
-	}
-	streamBindings := make(map[string]any, 2)
-	var streamErr error
-	projectStreamRow := func(a, bNode *Node) (map[string]any, error) {
-		streamBindings[aVar] = a
-		streamBindings[bVar] = bNode
-		row := make(map[string]any, len(streamCols))
-		for i := range q.Return.Items {
-			val, err := evalExpr(&q.Return.Items[i].Expr, streamBindings)
-			if err != nil {
-				return nil, err
-			}
-			row[streamCols[i]] = val
-		}
-		return row, nil
-	}
-
-	for _, a := range aCandidates {
-		// Early exit across candidates: already have enough rows.
-		if earlyLimit > 0 {
-			n := len(rows)
-			if streamRows {
-				n = len(streamResultRows)
-			}
-			if n >= earlyLimit {
-				break
-			}
-		}
-
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
-
-		// Use BFS to find all reachable nodes within hop range.
-		err := db.bfsNoPaths(a.ID, maxDepth, minDepth, rel.Dir, rel.Label, rel.Props, needBProps, needBLabels, bProjectProps, streamRows, func(bNode *Node, depth int) bool {
-			if depth < minDepth {
-				return true // continue, not deep enough yet
-			}
-
-			// Apply "b" label filter.
-			if len(bPat.Labels) > 0 && !matchLabels(bNode.Labels, bPat.Labels) {
-				return true
-			}
-
-			// Apply "b" inline property filter.
-			if !matchProps(bNode.Props, bPat.Props) {
-				return true
-			}
-
-			// Apply WHERE clause.
-			if q.Where != nil {
-				streamBindings[aVar] = a
-				streamBindings[bVar] = bNode
-				ok, err := evalBool(q.Where, streamBindings)
-				if err != nil {
-					streamErr = err
-					return false
-				}
-				if !ok {
-					return true
-				}
-			}
-
-			if streamRows {
-				row, err := projectStreamRow(a, bNode)
-				if err != nil {
-					streamErr = err
-					return false
-				}
-				streamResultRows = append(streamResultRows, row)
-				if earlyLimit > 0 && len(streamResultRows) >= earlyLimit {
-					return false // stop BFS
-				}
-				if db.governor.checkRowCount(len(streamResultRows)) != nil {
-					return false // stop BFS
-				}
-				return true
-			}
-
-			rows = append(rows, resultRow{a: a, b: bNode})
-
-			// LIMIT push-down: stop BFS traversal when we have enough rows.
-			if earlyLimit > 0 && len(rows) >= earlyLimit {
-				return false // stop BFS
-			}
-
-			// Governor: stop BFS traversal if row limit exceeded.
-			if db.governor.checkRowCount(len(rows)) != nil {
-				return false // stop BFS
-			}
-			return true
-		})
-		if streamErr != nil {
-			return nil, streamErr
-		}
-		if err != nil {
-			return nil, err
-		}
-		// Check after each starting node's BFS completes.
-		n := len(rows)
-		if streamRows {
-			n = len(streamResultRows)
-		}
-		if db.governor.checkRowCount(n) != nil {
-			return nil, ErrResultTooLarge
-		}
-	}
-
-	if streamRows {
-		if q.Skip > 0 {
-			if q.Skip >= len(streamResultRows) {
-				streamResultRows = nil
-			} else {
-				streamResultRows = streamResultRows[q.Skip:]
-			}
-		}
-		if q.Limit > 0 && len(streamResultRows) > q.Limit {
-			streamResultRows = streamResultRows[:q.Limit]
-		}
-		return &CypherResult{Columns: streamCols, Rows: streamResultRows}, nil
-	}
-	return db.projectPatternResults(q, rows, aVar, "", bVar)
-}
-
 // ---------------------------------------------------------------------------
 // Candidate finding — index-aware
 // ---------------------------------------------------------------------------
-
-// findCandidates finds all nodes matching a NodePattern's labels and inline properties.
-// Indexed equalities are resolved before any label scan, so an anchored
-// traversal never materializes the whole label.
-func (db *DB) findCandidates(np NodePattern) ([]*Node, error) {
-	return db.findCandidatesMode(np, false)
-}
 
 func (db *DB) findCandidatesMode(np NodePattern, shared bool) ([]*Node, error) {
 	if nodes, handled, err := db.indexedNodeCandidatesMode(np, nil, "", shared); handled {
@@ -2086,140 +868,6 @@ func (db *DB) projectResults(q *CypherQuery, nodes []*Node, edges []*Edge, nodeV
 	return result, nil
 }
 
-// projectPatternResults handles RETURN for pattern matches (a)-[r]->(b).
-type resultRow struct {
-	a *Node
-	r *Edge // may be nil (var-length paths)
-	b *Node
-}
-
-func (db *DB) projectPatternResults(q *CypherQuery, rows []resultRow, aVar, rVar, bVar string) (*CypherResult, error) {
-	if q.hasRowPipeline() {
-		if projector, ok := db.newPatternStreamProjector(q, aVar, rVar, bVar); ok {
-			for _, rr := range rows {
-				if err := projector.add(rr); err != nil {
-					return nil, err
-				}
-			}
-			return projector.finish()
-		}
-
-		bindings := make([]map[string]any, len(rows))
-		for i, rr := range rows {
-			b := map[string]any{aVar: rr.a, bVar: rr.b}
-			if rVar != "" && rr.r != nil {
-				b[rVar] = rr.r
-			}
-			bindings[i] = b
-		}
-		return db.projectQueryRows(q, bindings)
-	}
-
-	result := &CypherResult{}
-	result.Columns = make([]string, len(q.Return.Items))
-	for i := range q.Return.Items {
-		result.Columns[i] = returnItemName(q.Return.Items[i])
-	}
-
-	// ------------------------------------------------------------------
-	// ORDER BY + LIMIT → heap-based top-K.
-	// ------------------------------------------------------------------
-	if len(q.OrderBy) > 0 && q.Limit > 0 {
-		k := q.Limit + q.Skip
-		h := newTopKHeap(q.OrderBy, k)
-		var bindings map[string]any
-
-		for _, rr := range rows {
-			bindings = fillPatternBindings(bindings, rr, aVar, bVar, rVar)
-			sortKey := evalSortKey(q.OrderBy, bindings)
-			h.offer(topKItem{sortKey: sortKey, source: rr})
-		}
-
-		sorted := h.sorted()
-		if q.Skip > 0 {
-			if q.Skip >= len(sorted) {
-				sorted = nil
-			} else {
-				sorted = sorted[q.Skip:]
-			}
-		}
-		if len(sorted) > 0 {
-			result.Rows = make([]map[string]any, 0, len(sorted))
-		}
-		for _, item := range sorted {
-			rr := item.source.(resultRow)
-			bindings = fillPatternBindings(bindings, rr, aVar, bVar, rVar)
-			row := make(map[string]any, len(q.Return.Items))
-			for _, ri := range q.Return.Items {
-				colName := returnItemName(ri)
-				val, err := evalExpr(&ri.Expr, bindings)
-				if err != nil {
-					return nil, err
-				}
-				row[colName] = val
-			}
-			result.Rows = append(result.Rows, row)
-		}
-		return result, nil
-	}
-
-	if len(rows) > 0 {
-		result.Rows = make([]map[string]any, 0, len(rows))
-	}
-	var bindings map[string]any
-	for _, rr := range rows {
-		bindings = fillPatternBindings(bindings, rr, aVar, bVar, rVar)
-
-		row := make(map[string]any, len(q.Return.Items))
-		for _, item := range q.Return.Items {
-			colName := returnItemName(item)
-			val, err := evalExpr(&item.Expr, bindings)
-			if err != nil {
-				return nil, err
-			}
-			row[colName] = val
-		}
-		result.Rows = append(result.Rows, row)
-	}
-
-	if len(q.OrderBy) > 0 {
-		sortRows(result.Rows, q.OrderBy)
-	}
-
-	if q.Skip > 0 {
-		if q.Skip >= len(result.Rows) {
-			result.Rows = nil
-		} else {
-			result.Rows = result.Rows[q.Skip:]
-		}
-	}
-
-	if q.Limit > 0 && len(result.Rows) > q.Limit {
-		result.Rows = result.Rows[:q.Limit]
-	}
-
-	return result, nil
-}
-
-// fillPatternBindings updates a reusable binding map for one pattern row.
-// Reusing the map across projection rows avoids one map allocation per row;
-// evalExpr/evalSortKey consume the bindings synchronously and never retain it.
-func fillPatternBindings(dst map[string]any, rr resultRow, aVar, bVar, rVar string) map[string]any {
-	if dst == nil {
-		dst = make(map[string]any, 3)
-	}
-	dst[aVar] = rr.a
-	dst[bVar] = rr.b
-	if rVar != "" {
-		if rr.r != nil {
-			dst[rVar] = rr.r
-		} else {
-			delete(dst, rVar)
-		}
-	}
-	return dst
-}
-
 // ---------------------------------------------------------------------------
 // Top-K Heap — selects the K best items from a stream using O(N log K) time.
 // ---------------------------------------------------------------------------
@@ -2254,7 +902,7 @@ func (h *topKHeap) Len() int { return len(h.items) }
 // For ASC: largest value is worst → max-heap on sort key.
 func (h *topKHeap) Less(i, j int) bool {
 	for idx, oi := range h.orderBy {
-		cmp := compareValues(h.items[i].sortKey[idx], h.items[j].sortKey[idx])
+		cmp := orderValues(h.items[i].sortKey[idx], h.items[j].sortKey[idx])
 		if cmp == 0 {
 			continue
 		}
@@ -2294,7 +942,7 @@ func (h *topKHeap) offer(item topKItem) {
 // in the final result ordering.
 func (h *topKHeap) isBetter(a, b []any) bool {
 	for idx, oi := range h.orderBy {
-		cmp := compareValues(a[idx], b[idx])
+		cmp := orderValues(a[idx], b[idx])
 		if cmp == 0 {
 			continue
 		}
@@ -2847,7 +1495,7 @@ func sortRows(rows []map[string]any, orderItems []OrderItem) {
 		for _, oi := range orderItems {
 			vi := evalRowExpr(&oi.Expr, rows[i])
 			vj := evalRowExpr(&oi.Expr, rows[j])
-			cmp := compareValues(vi, vj)
+			cmp := orderValues(vi, vj)
 			if cmp == 0 {
 				continue
 			}

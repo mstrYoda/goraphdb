@@ -205,8 +205,12 @@ func (db *DB) ResetQueryStats() { db.qstats.reset() }
 // literals becomes [?], so vectors and IN lists of any length share a shape.
 func queryShape(input string, tokens []Token) string {
 	b := make([]byte, 0, min(len(input), maxShapeLen)+8)
-	for i := 0; i < len(tokens) && len(b) < maxShapeLen; i++ {
+	cut := false
+	for i := 0; i < len(tokens); i++ {
 		t := tokens[i]
+		if cut = len(b) >= maxShapeLen && t.Kind != tokEOF; cut {
+			break
+		}
 		if t.Kind == tokEOF {
 			break
 		}
@@ -236,7 +240,7 @@ func queryShape(input string, tokens []Token) string {
 		i = last
 	}
 	s := strings.TrimSpace(string(b))
-	if len(s) > maxShapeLen {
+	if len(s) > maxShapeLen || cut {
 		s = cutUTF8(s, maxShapeLen) + "…"
 	}
 	return s

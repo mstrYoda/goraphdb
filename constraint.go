@@ -312,45 +312,6 @@ func (db *DB) ListUniqueConstraints() []UniqueConstraint {
 // Internal enforcement helpers
 // ---------------------------------------------------------------------------
 
-// checkUniqueConstraints verifies that creating a node with the given labels
-// and properties would not violate any unique constraints. If excludeID is
-// non-zero, that node ID is excluded from the check (used for updates).
-//
-// Returns ErrUniqueConstraintViolation if a duplicate is found.
-func (db *DB) checkUniqueConstraints(labels []string, props Props, excludeID NodeID) error {
-	if len(labels) == 0 || len(props) == 0 {
-		return nil
-	}
-
-	for _, label := range labels {
-		var checkErr error
-		db.uniqueConstraints.Range(func(_, value any) bool {
-			uc := value.(UniqueConstraint)
-			if uc.Label != label {
-				return true // different label
-			}
-
-			val, ok := props[uc.Property]
-			if !ok {
-				return true // property not present
-			}
-
-			valStr := valueString(val)
-			existingID, found := db.lookupUniqueIndex(label, uc.Property, valStr)
-			if found && existingID != excludeID {
-				checkErr = fmt.Errorf("%w: label=%s property=%s value=%q already exists (node %d)",
-					ErrUniqueConstraintViolation, label, uc.Property, valStr, existingID)
-				return false // stop iteration
-			}
-			return true
-		})
-		if checkErr != nil {
-			return checkErr
-		}
-	}
-	return nil
-}
-
 // checkUniqueConstraintsInTx is like checkUniqueConstraints but also checks
 // within the given bolt transaction (for the current shard). This provides
 // stronger consistency for single-shard databases where the check and insert
@@ -510,9 +471,8 @@ func (db *DB) findByUniqueConstraint(label, property string, value any, shared b
 		return nil, fmt.Errorf("graphdb: database is closed")
 	}
 
-	valStr := valueString(value)
 	cache, _ := db.lookupCacheForRead()
-	key := lookupCacheKey{kind: 0, label: label, prop: property, value: valStr}
+	key := lookupCacheKey{kind: 0, label: label, prop: property, value: lookupValue(value)}
 	if entry, ok := cache.get(key); ok {
 		if entry.single == 0 {
 			return nil, nil
@@ -522,7 +482,13 @@ func (db *DB) findByUniqueConstraint(label, property string, value any, shared b
 		}
 		return db.getNode(entry.single)
 	}
-	nodeID, found := db.lookupUniqueIndex(label, property, valStr)
+	var nodeID NodeID
+	found := false
+	for _, text := range uniqueTexts(value) {
+		if nodeID, found = db.lookupUniqueIndex(label, property, text); found {
+			break
+		}
+	}
 	if cache.epoch == db.readEpoch.Load() {
 		var single NodeID
 		if found {

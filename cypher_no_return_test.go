@@ -34,7 +34,7 @@ var noReturnCases = []struct {
 	{"set", `MATCH (n:Person {name: "Alice"}) SET n.age = 3`, nil, `MATCH (n:Person) WHERE n.age = 3 RETURN count(n) AS c`, 0, 1},
 	{"set param", `MATCH (n:Person) WHERE n.name = $n SET n.age = $a, n.x = $a`, map[string]any{"n": "Alice", "a": 3}, `MATCH (n:Person) WHERE n.age = 3 AND n.x = 3 RETURN count(n) AS c`, 0, 1},
 	{"set via hop", `MATCH (a:Person)-[:FOLLOWS]->(b) SET b.age = 3`, nil, `MATCH (n:Person {name: "Bob"}) WHERE n.age = 3 RETURN count(n) AS c`, 0, 1},
-	{"delete node", `MATCH (n:Person {name: "Alice"}) DELETE n`, nil, `MATCH (n:Person) RETURN count(n) AS c`, 2, 1},
+	{"delete node", `MATCH (n:Person {name: "Alice"}) DETACH DELETE n`, nil, `MATCH (n:Person) RETURN count(n) AS c`, 2, 1},
 	{"delete edge", `MATCH (a:Person)-[r:FOLLOWS]->(b) DELETE r`, nil, `MATCH (a:Person)-[r:FOLLOWS]->(b) RETURN count(r) AS c`, 1, 0},
 	{"set and delete", `MATCH (a:Person)-[r:FOLLOWS]->(b) SET a.age = 3 DELETE r`, nil, `MATCH (n:Person) WHERE n.age = 3 RETURN count(n) AS c`, 0, 1},
 	{"merge create", `MERGE (n:Person {name: "Eve"}) ON CREATE SET n.age = 3`, nil, `MATCH (n:Person {name: "Eve"}) WHERE n.age = 3 RETURN count(n) AS c`, 0, 1},
@@ -92,7 +92,7 @@ func TestWriteWithoutReturn_MixedBatch(t *testing.T) {
 	res, err := db.CypherBatch(context.Background(), []string{
 		`MATCH (n:Person {name: "Alice"}) SET n.age = 3`,
 		`MATCH (n:Person) RETURN count(n) AS c`,
-		`MATCH (n:Person {name: "Bob"}) DELETE n`,
+		`MATCH (n:Person {name: "Bob"}) DETACH DELETE n`,
 	})
 	if err != nil || len(res) != 3 {
 		t.Fatalf("batch: %v %v", res, err)

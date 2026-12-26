@@ -10,38 +10,6 @@ func cloneCypherQuery(q *CypherQuery) *CypherQuery {
 	out := *q
 	out.Match = cloneMatchClause(q.Match)
 	out.Where = cloneExprPtr(q.Where)
-	if q.OptionalMatch != nil {
-		mc := cloneMatchClause(*q.OptionalMatch)
-		out.OptionalMatch = &mc
-	}
-	out.OptionalWhere = cloneExprPtr(q.OptionalWhere)
-	out.Set = cloneSetItems(q.Set)
-	if q.Delete != nil {
-		out.Delete = append([]string(nil), q.Delete...)
-	}
-	if q.With != nil {
-		out.With = cloneWithClause(q.With)
-	}
-	if len(q.ExtraWiths) > 0 {
-		out.ExtraWiths = make([]*WithClause, len(q.ExtraWiths))
-		for i, w := range q.ExtraWiths {
-			out.ExtraWiths[i] = cloneWithClause(w)
-		}
-	}
-	if q.UnionNext != nil {
-		out.UnionNext = cloneCypherQuery(q.UnionNext)
-	}
-	if q.Unwind != nil {
-		u := *q.Unwind
-		u.Expr = cloneExpr(q.Unwind.Expr)
-		out.Unwind = &u
-	}
-	if q.ExtraMatches != nil {
-		out.ExtraMatches = make([]MatchStage, len(q.ExtraMatches))
-		for i, st := range q.ExtraMatches {
-			out.ExtraMatches[i] = MatchStage{Match: cloneMatchClause(st.Match), Where: cloneExprPtr(st.Where)}
-		}
-	}
 	out.Return = cloneReturnClause(q.Return)
 	if q.OrderBy != nil {
 		out.OrderBy = make([]OrderItem, len(q.OrderBy))
@@ -52,85 +20,8 @@ func cloneCypherQuery(q *CypherQuery) *CypherQuery {
 	return &out
 }
 
-func cloneCypherWrite(w *CypherWrite) *CypherWrite {
-	out := *w
-	out.Match = cloneCypherQuery(w.Match)
-	out.Creates = make([]CreatePattern, len(w.Creates))
-	for i, cp := range w.Creates {
-		out.Creates[i] = CreatePattern(clonePattern(Pattern(cp)))
-	}
-	out.Return = cloneReturnPtr(w.Return)
-	return &out
-}
-
-func cloneCypherMerge(m *CypherMerge) *CypherMerge {
-	out := *m
-	out.Match = cloneCypherQuery(m.Match)
-	out.Pattern.Props = clonePropsMap(m.Pattern.Props)
-	if m.Relationship != nil {
-		r := *m.Relationship
-		r.From.Props = clonePropsMap(r.From.Props)
-		r.Rel.Props = clonePropsMap(r.Rel.Props)
-		r.To.Props = clonePropsMap(r.To.Props)
-		out.Relationship = &r
-	}
-	out.OnCreateSet = cloneSetItems(m.OnCreateSet)
-	out.OnMatchSet = cloneSetItems(m.OnMatchSet)
-	out.Return = cloneReturnPtr(m.Return)
-	return &out
-}
-
-func cloneSetItems(items []SetItem) []SetItem {
-	if items == nil {
-		return nil
-	}
-	out := make([]SetItem, len(items))
-	for i, si := range items {
-		out[i] = si
-		out[i].Value = cloneExpr(si.Value)
-	}
-	return out
-}
-
-func cloneReturnPtr(rc *ReturnClause) *ReturnClause {
-	if rc == nil {
-		return nil
-	}
-	out := cloneReturnClause(*rc)
-	return &out
-}
-
-func cloneWithClause(src *WithClause) *WithClause {
-	if src == nil {
-		return nil
-	}
-	w := *src
-	w.Items = make([]ReturnItem, len(src.Items))
-	for i, ri := range src.Items {
-		w.Items[i] = ReturnItem{Expr: cloneExpr(ri.Expr), Alias: ri.Alias, columnName: ri.columnName}
-	}
-	w.Where = cloneExprPtr(src.Where)
-	if src.OrderBy != nil {
-		w.OrderBy = make([]OrderItem, len(src.OrderBy))
-		for i, oi := range src.OrderBy {
-			w.OrderBy[i] = OrderItem{Expr: cloneExpr(oi.Expr), Desc: oi.Desc}
-		}
-	}
-	return &w
-}
-
 func cloneMatchClause(mc MatchClause) MatchClause {
 	out := MatchClause{Pattern: clonePattern(mc.Pattern)}
-	if mc.Parts != nil {
-		out.Parts = make([]MatchPart, len(mc.Parts))
-		for i, part := range mc.Parts {
-			out.Parts[i] = MatchPart{
-				Pattern:        clonePattern(part.Pattern),
-				PathVar:        part.PathVar,
-				IsShortestPath: part.IsShortestPath,
-			}
-		}
-	}
 	return out
 }
 

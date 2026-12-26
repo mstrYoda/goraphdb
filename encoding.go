@@ -844,11 +844,6 @@ func appendEdge(dst []byte, e *Edge) ([]byte, error) {
 	return dst, nil
 }
 
-// encodeEdgeInto encodes an edge into dst[:0] and returns the used slice.
-func encodeEdgeInto(dst []byte, e *Edge) ([]byte, error) {
-	return appendEdge(dst[:0], e)
-}
-
 // decodeEdge deserializes a binary edge and verifies the CRC32 checksum.
 // Backward compatible: if the CRC32 check fails, falls back to legacy decoding
 // (data written before checksums were introduced).
@@ -951,4 +946,9 @@ func mergeProps(old, set Props) Props {
 		}
 	}
 	return out
+}
+
+// encodeEdgeInto encodes an edge into dst[:0] and returns the used slice.
+func encodeEdgeInto(dst []byte, e *Edge) ([]byte, error) {
+	return appendEdge(dst[:0], e)
 }

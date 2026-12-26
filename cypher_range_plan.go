@@ -1,8 +1,13 @@
 package graphdb
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"slices"
+
+	bolt "github.com/mstrYoda/goraphdb/internal/bbolt"
+	"github.com/vmihailenco/msgpack/v5"
 )
 
 // whereRange holds conjunctive range bounds extracted from a WHERE clause for
@@ -220,40 +225,110 @@ func (db *DB) execNodeMatchByRange(ctx context.Context, q *CypherQuery, nodePat 
 // order. Each shard yields at most limit matching nodes; projectResults then
 // applies the final top-k across shards. On a single shard this stops after
 // limit rows without materializing the label.
-func (db *DB) execNodeMatchByOrderedIndex(ctx context.Context, q *CypherQuery, nodePat NodePattern, varName, prop string, desc bool) (*CypherResult, error) {
-	forward := !desc
+func (db *DB) execNodeMatchByOrderedIndex(ctx context.Context, q *CypherQuery, nodePat NodePattern, varName, prop string, desc bool) (res *CypherResult, handled bool, err error) {
 	scanLimit := 0
 	if q.Limit > 0 {
 		scanLimit = q.Limit + q.Skip
 	}
 	var nodes []*Node
-
 	for _, s := range db.shards {
 		shardCount := 0
-		err := db.scanRangeIndexShards(ctx, []*shard{s}, prop, nil, nil, true, true, forward, true, func(n *Node) error {
+		complete, err := s.scanOrdered(ctx, prop, desc, func(n *Node) error {
 			ok, err := nodeMatchesFilters(n, nodePat, q.Where, varName)
-			if err != nil {
+			if err != nil || !ok {
 				return err
-			}
-			if !ok {
-				return nil
 			}
 			nodes = append(nodes, n)
 			shardCount++
 			if scanLimit > 0 && shardCount >= scanLimit {
 				return errLimitReached
 			}
-			if err := db.governor.checkRowCount(len(nodes)); err != nil {
-				return errRowLimitReached
-			}
-			return nil
+			return db.governor.checkRowCount(len(nodes))
 		})
-		if errors.Is(err, errRowLimitReached) {
-			return nil, ErrResultTooLarge
+		if err != nil {
+			return nil, true, err
 		}
-		if err != nil && !errors.Is(err, errLimitReached) {
-			return nil, err
+		if !complete {
+			return nil, false, nil
 		}
 	}
-	return db.projectResults(q, nodes, nil, varName, "")
+	res, err = db.projectResults(q, nodes, nil, varName, "")
+	return res, true, err
+}
+
+// scanOrdered calls fn for the nodes of the shard in the order of a property
+// with an ordered index: strings, booleans, numbers and then nodes without it,
+// or the reverse. It reports false, before calling fn, if the property has
+// values whose order the index does not know. fn ends the scan with
+// errLimitReached.
+func (s *shard) scanOrdered(ctx context.Context, prop string, desc bool, fn func(*Node) error) (bool, error) {
+	tags := []byte{rangeTypeString, rangeTypeBool, rangeTypeNumber, rangeTypeNil}
+	if desc {
+		slices.Reverse(tags)
+	}
+	complete := true
+	err := s.view(func(tx *bolt.Tx) error {
+		idx := tx.Bucket(bucketIdxRange)
+		if idx == nil {
+			complete = false
+			return nil
+		}
+		nodes, labelsOf := tx.Bucket(bucketNodes), tx.Bucket(bucketNodeLabels)
+		c := idx.Cursor()
+		prefix := append(rangeKeyPrefix(prop), 0)
+		last := len(prefix) - 1
+		prefix[last] = rangeTypeOther
+		if k, _ := c.Seek(prefix); k != nil && bytes.HasPrefix(k, prefix) {
+			complete = false
+			return nil
+		}
+		for _, tag := range tags {
+			prefix[last] = tag
+			var k []byte
+			if desc {
+				prefix[last]++
+				if k, _ = c.Seek(prefix); k == nil {
+					k, _ = c.Last()
+				} else {
+					k, _ = c.Prev()
+				}
+				prefix[last]--
+			} else {
+				k, _ = c.Seek(prefix)
+			}
+			for k != nil && bytes.HasPrefix(k, prefix) {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+				if len(k) >= len(prefix)+8 {
+					id := decodeNodeID(k[len(k)-8:])
+					if data := nodes.Get(encodeNodeID(id)); data != nil {
+						props, err := decodeProps(data)
+						if err != nil {
+							return err
+						}
+						var labels []string
+						if l := labelsOf.Get(encodeNodeID(id)); l != nil {
+							if err := msgpack.Unmarshal(l, &labels); err != nil {
+								return err
+							}
+						}
+						if err := fn(&Node{ID: id, Labels: labels, Props: props}); err != nil {
+							return err
+						}
+					}
+				}
+				if desc {
+					k, _ = c.Prev()
+				} else {
+					k, _ = c.Next()
+				}
+			}
+		}
+		return nil
+	})
+	if errors.Is(err, errLimitReached) {
+		err = nil
+	}
+	return complete, err
 }

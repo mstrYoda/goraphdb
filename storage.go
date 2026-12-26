@@ -878,31 +878,3 @@ func (s *shard) fileSize() (int64, error) {
 	}
 	return info.Size(), nil
 }
-
-// forEachInBucket iterates over all key-value pairs in a bucket using a read transaction.
-func (s *shard) forEachInBucket(bucketName []byte, fn func(k, v []byte) error) error {
-	return s.view(func(tx *bolt.Tx) error {
-		b := tx.Bucket(bucketName)
-		if b == nil {
-			return nil
-		}
-		return b.ForEach(fn)
-	})
-}
-
-// forEachWithPrefix iterates over keys with a given prefix in a bucket.
-func (s *shard) forEachWithPrefix(bucketName, prefix []byte, fn func(k, v []byte) error) error {
-	return s.view(func(tx *bolt.Tx) error {
-		b := tx.Bucket(bucketName)
-		if b == nil {
-			return nil
-		}
-		c := b.Cursor()
-		for k, v := c.Seek(prefix); k != nil && bytes.HasPrefix(k, prefix); k, v = c.Next() {
-			if err := fn(k, v); err != nil {
-				return err
-			}
-		}
-		return nil
-	})
-}

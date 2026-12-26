@@ -36,7 +36,7 @@ func (h *scalarTopKHeap) Swap(i, j int) {
 // Less puts the worst item at the heap root (min-heap semantics via Less):
 // for DESC the smallest key is worst; for ASC the largest key is worst.
 func (h *scalarTopKHeap) Less(i, j int) bool {
-	cmp := compareValues(h.items[i].key, h.items[j].key)
+	cmp := orderValues(h.items[i].key, h.items[j].key)
 	if cmp == 0 {
 		// Larger node ID is worse (keep earliest IDs on ties).
 		return h.items[i].node.ID > h.items[j].node.ID
@@ -59,7 +59,7 @@ func (h *scalarTopKHeap) Pop() any {
 }
 
 func (h *scalarTopKHeap) isBetter(newKey any, newID NodeID, rootKey any, rootID NodeID) bool {
-	cmp := compareValues(newKey, rootKey)
+	cmp := orderValues(newKey, rootKey)
 	if cmp == 0 {
 		return newID < rootID
 	}
@@ -126,7 +126,7 @@ func (h *scalarTopKHeap) offerOwned(key any, node *Node) {
 func (h *scalarTopKHeap) sortedNodes() []*Node {
 	items := append([]scalarTopKItem(nil), h.items...)
 	sort.Slice(items, func(i, j int) bool {
-		cmp := compareValues(items[i].key, items[j].key)
+		cmp := orderValues(items[i].key, items[j].key)
 		if cmp != 0 {
 			if h.desc {
 				return cmp > 0

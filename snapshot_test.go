@@ -125,7 +125,7 @@ func changeSnapshotGraph(t *testing.T, db *DB) {
 		`MATCH (a:Person {idx: 1}), (b:Person {idx: 100001}) CREATE (a)-[:LIKES]->(b)`,
 		`MATCH (n:Person {idx: 1}) SET n.age = 777, n.name = "renamed"`,
 		`MATCH (n:Person {idx: 4}) SET n.idx = 100004, n.city = "c9"`,
-		`MATCH (n:Person {idx: 3}) DELETE n`,
+		`MATCH (n:Person {idx: 3}) DETACH DELETE n`,
 		`MATCH (a:Person {idx: 5})-[r:KNOWS]->(b) DELETE r`,
 	} {
 		mustCypher(t, db, q)

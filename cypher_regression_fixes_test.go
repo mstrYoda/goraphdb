@@ -206,11 +206,11 @@ func TestOrderedIndexOrderByIncludesMissingProperty(t *testing.T) {
 	if len(res.Rows) != 3 {
 		t.Fatalf("ORDER BY ASC rows = %d, want 3: %v", len(res.Rows), res.Rows)
 	}
-	if res.Rows[0]["p.name"] != "Missing" || res.Rows[1]["p.name"] != "Low" || res.Rows[2]["p.name"] != "High" {
+	if res.Rows[0]["p.name"] != "Low" || res.Rows[1]["p.name"] != "High" || res.Rows[2]["p.name"] != "Missing" {
 		t.Fatalf("ORDER BY ASC order = %v", res.Rows)
 	}
 	res = runCypher(t, db, `MATCH (p:Person) RETURN p.name, p.age ORDER BY p.age DESC`)
-	if len(res.Rows) != 3 || res.Rows[0]["p.name"] != "High" || res.Rows[2]["p.name"] != "Missing" {
+	if len(res.Rows) != 3 || res.Rows[0]["p.name"] != "Missing" || res.Rows[2]["p.name"] != "Low" {
 		t.Fatalf("ORDER BY DESC order = %v", res.Rows)
 	}
 

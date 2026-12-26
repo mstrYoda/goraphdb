@@ -175,16 +175,16 @@ func TestCypherUnionOrderLimitAndAliases(t *testing.T) {
 	res, err := db.Cypher(context.Background(), `
 		MATCH (p:Person {city: "Istanbul"}) RETURN p.name AS person
 		UNION ALL
-		MATCH (p:Person {city: "Ankara"}) RETURN p.name AS other
-		ORDER BY person LIMIT 2`)
+		MATCH (p:Person {city: "Ankara"}) RETURN p.name AS person
+		ORDER BY person LIMIT 1`)
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Combined rows: A (Istanbul), C (Istanbul), B (Ankara) -> ordered A,B (limit 2).
+	// ORDER BY and LIMIT belong to the last part only: A, C (Istanbul) and B (Ankara).
 	if len(res.Columns) != 1 || res.Columns[0] != "person" {
 		t.Fatalf("columns=%v", res.Columns)
 	}
-	if len(res.Rows) != 2 || res.Rows[0]["person"] != "A" || res.Rows[1]["person"] != "B" {
+	if len(res.Rows) != 3 || res.Rows[2]["person"] != "B" {
 		t.Fatalf("union order/limit rows=%v", res.Rows)
 	}
 	// Malformed/mismatched column counts are rejected.
@@ -207,7 +207,7 @@ func TestCypherCaseInWhereAndParams(t *testing.T) {
 	}
 	// CASE evaluation is lazy: the untaken branch is not evaluated.
 	res, err = db.CypherWithParams(context.Background(),
-		`MATCH (p:Person {name: "A"}) RETURN CASE WHEN $flag THEN "yes" ELSE missingVar END AS answer`,
+		`MATCH (p:Person {name: "A"}) RETURN CASE WHEN $flag THEN "yes" ELSE 1 / 0 END AS answer`,
 		map[string]any{"flag": true})
 	if err != nil {
 		t.Fatal(err)

@@ -111,7 +111,7 @@ func TestParams_WritesPersist(t *testing.T) {
 			}
 
 			// DELETE.
-			do(`MATCH (p:Person {name: $n}) DELETE p RETURN 1`, map[string]any{"n": "Alice"})
+			do(`MATCH (p:Person {name: $n}) DETACH DELETE p RETURN 1`, map[string]any{"n": "Alice"})
 			if res := mustCypher(t, db, `MATCH (p:Person {name: "Alice"}) RETURN p.name`); len(res.Rows) != 0 {
 				t.Fatalf("Alice still present after DELETE")
 			}

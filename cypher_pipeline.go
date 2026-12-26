@@ -3,7 +3,6 @@ package graphdb
 import (
 	"fmt"
 	"math"
-	"reflect"
 	"slices"
 	"sort"
 	"strconv"
@@ -100,7 +99,7 @@ func (q *CypherQuery) orderByUsesReturnAlias() bool {
 // (aggregation, DISTINCT, WITH or UNWIND). Such queries must not apply
 // LIMIT early-exit pushdown before projection and grouping.
 func (q *CypherQuery) hasRowPipeline() bool {
-	if q.With != nil || len(q.ExtraWiths) > 0 || q.Unwind != nil || q.Return.Distinct || q.UnionNext != nil || q.ranked {
+	if q.Return.Distinct || q.ranked {
 		return true
 	}
 	if itemsHaveAggregate(q.Return.Items) || orderItemsHaveAggregate(q.OrderBy) {
@@ -267,7 +266,7 @@ func topRows(rows []map[string]any, items []ReturnItem, cols []string, orderBy [
 	}
 	before := func(a, b *sortRow) bool {
 		for j := range orderBy {
-			if c := compareValues(a.keys[j], b.keys[j]); c != 0 {
+			if c := orderValues(a.keys[j], b.keys[j]); c != 0 {
 				return (c < 0) != orderBy[j].Desc
 			}
 		}
@@ -463,7 +462,7 @@ func finalizeProjectedRows(proj []projectedRow, cols []string, distinct bool, wh
 		}
 		sort.SliceStable(proj, func(i, j int) bool {
 			for k, oi := range orderBy {
-				cmp := compareValues(proj[i].sortKeys[k], proj[j].sortKeys[k])
+				cmp := orderValues(proj[i].sortKeys[k], proj[j].sortKeys[k])
 				if cmp == 0 {
 					continue
 				}
@@ -585,8 +584,8 @@ func (a *aggAccumulator) update(def *aggDef, row map[string]any) error {
 		}
 		switch def.name {
 		case "min", "max":
-			if !a.any || (def.name == "min" && compareValues(v, a.best) < 0) ||
-				(def.name == "max" && compareValues(v, a.best) > 0) {
+			if !a.any || (def.name == "min" && orderValues(v, a.best) < 0) ||
+				(def.name == "max" && orderValues(v, a.best) > 0) {
 				a.best = v
 			}
 			a.any = true
@@ -620,9 +619,9 @@ func (a *aggAccumulator) merge(o *aggAccumulator, def *aggDef) {
 		if !a.any {
 			a.best = o.best
 			a.any = true
-		} else if def.name == "min" && compareValues(o.best, a.best) < 0 {
+		} else if def.name == "min" && orderValues(o.best, a.best) < 0 {
 			a.best = o.best
-		} else if def.name == "max" && compareValues(o.best, a.best) > 0 {
+		} else if def.name == "max" && orderValues(o.best, a.best) > 0 {
 			a.best = o.best
 		}
 	}
@@ -1379,8 +1378,8 @@ func evalAggregateCall(name string, args []Expression, distinct bool, group []ma
 			}
 			switch lower {
 			case "min", "max":
-				if !hasAny || (lower == "min" && compareValues(v, best) < 0) ||
-					(lower == "max" && compareValues(v, best) > 0) {
+				if !hasAny || (lower == "min" && orderValues(v, best) < 0) ||
+					(lower == "max" && orderValues(v, best) > 0) {
 					best = v
 				}
 				hasAny = true
@@ -1422,81 +1421,9 @@ func evalAggregateCall(name string, args []Expression, distinct bool, group []ma
 	return nil, fmt.Errorf("cypher exec: unknown function %q", name)
 }
 
-// toList converts UNWIND operand values into a slice of elements.
-func toList(v any) ([]any, error) {
-	if list, ok := v.([]any); ok {
-		return list, nil
-	}
-	rv := reflect.ValueOf(v)
-	if rv.Kind() == reflect.Slice || rv.Kind() == reflect.Array {
-		out := make([]any, rv.Len())
-		for i := 0; i < rv.Len(); i++ {
-			out[i] = rv.Index(i).Interface()
-		}
-		return out, nil
-	}
-	return nil, fmt.Errorf("cypher exec: UNWIND requires a list, got %T", v)
-}
-
-// expandUnwindRows expands each binding row into one row per list element.
-func expandUnwindRows(un *UnwindClause, rows []map[string]any) ([]map[string]any, error) {
-	var out []map[string]any
-	for _, b := range rows {
-		v, err := evalExpr(&un.Expr, b)
-		if err != nil {
-			return nil, err
-		}
-		if v == nil {
-			continue
-		}
-		elems, err := toList(v)
-		if err != nil {
-			return nil, err
-		}
-		for _, el := range elems {
-			nb := make(map[string]any, len(b)+1)
-			for k, val := range b {
-				nb[k] = val
-			}
-			nb[un.Variable] = el
-			out = append(out, nb)
-		}
-	}
-	return out, nil
-}
-
-// projectQueryRows runs the post-MATCH row pipeline: optional WITH, optional
-// UNWIND, then RETURN with grouping/DISTINCT/ORDER BY/SKIP/LIMIT.
-func (db *DB) projectQueryRows(q *CypherQuery, bindings []map[string]any) (*CypherResult, error) {
-	if q.ZeroLimit { // only writes get here with LIMIT 0
-		return q.noRows(), nil
-	}
-	rows := bindings
-	applyWith := func(w *WithClause) error {
-		_, out, err := projectRows(rows, w.Items, w.Distinct, w.Where, w.OrderBy, w.Skip, w.Limit)
-		if err != nil {
-			return err
-		}
-		rows = out
-		return nil
-	}
-	if q.With != nil {
-		if err := applyWith(q.With); err != nil {
-			return nil, err
-		}
-	}
-	for _, w := range q.ExtraWiths {
-		if err := applyWith(w); err != nil {
-			return nil, err
-		}
-	}
-	if q.Unwind != nil {
-		var err error
-		rows, err = expandUnwindRows(q.Unwind, rows)
-		if err != nil {
-			return nil, err
-		}
-	}
+// projectQueryRows runs RETURN with grouping/DISTINCT/ORDER BY/SKIP/LIMIT over
+// the matched rows.
+func (db *DB) projectQueryRows(q *CypherQuery, rows []map[string]any) (*CypherResult, error) {
 	if q.ranked {
 		var err error
 		if q, err = db.rankRows(q, rows); err != nil {
@@ -1508,4 +1435,12 @@ func (db *DB) projectQueryRows(q *CypherQuery, bindings []map[string]any) (*Cyph
 		return nil, err
 	}
 	return &CypherResult{Columns: cols, Rows: out}, nil
+}
+
+func copyBindings(b map[string]any) map[string]any {
+	nb := make(map[string]any, len(b)+1)
+	for k, v := range b {
+		nb[k] = v
+	}
+	return nb
 }

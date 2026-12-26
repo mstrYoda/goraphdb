@@ -198,32 +198,3 @@ func (r *txReader) forEachAdj(id NodeID, dir Direction, fn func(edgeID EdgeID, f
 		scan(bucketAdjIn, &r.adjIn, &r.adjInCursor, true)
 	}
 }
-
-// lightEdges builds Edge values from adjacency entries without reading edge
-// data; Props are nil.
-func (r *txReader) lightEdges(id NodeID, dir Direction) []*Edge {
-	var edges []*Edge
-	r.forEachAdj(id, dir, func(edgeID EdgeID, from, to NodeID, label []byte) bool {
-		edges = append(edges, &Edge{ID: edgeID, From: from, To: to, Label: string(label)})
-		return true
-	})
-	return edges
-}
-
-// edgesForNode decodes full Edge values for a node using cached cursors.
-func (r *txReader) edgesForNode(id NodeID, dir Direction) []*Edge {
-	var edges []*Edge
-	r.forEachAdj(id, dir, func(edgeID EdgeID, from, to NodeID, _ []byte) bool {
-		data := r.edgeData(edgeID)
-		if data == nil {
-			return true
-		}
-		edge, err := decodeEdge(data)
-		if err != nil {
-			return true
-		}
-		edges = append(edges, edge)
-		return true
-	})
-	return edges
-}

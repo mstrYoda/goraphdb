@@ -676,3 +676,44 @@ func BenchmarkVectorSearch(b *testing.B) {
 		db.Close()
 	}
 }
+
+// With ORDER BY, the vectors of all rows are compared together, in parallel.
+// The scores and the order must be those of comparing them one by one.
+func TestVectorOrderEqualsRows(t *testing.T) {
+	db := testDB(t)
+	searchFixture(t, db, 700)
+	ctx := context.Background()
+	mustCypher(t, db, `CREATE (:M {n: 9001, e: vector([-1, 0, 0])})`) // exactly opposite: 0, not missing
+	for _, f := range []string{"cosine", "euclidean"} {
+		params := map[string]any{"q": []any{1.0, 0.0, 0.0}}
+		call := "vector.similarity." + f + "(m.e, $q)"
+		one, err := db.CypherWithParams(ctx, `MATCH (m:M) WHERE m.n >= 0 WITH m.n AS n, `+call+` AS s RETURN n, s`, params)
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := map[any]any{}
+		for _, r := range one.Rows {
+			want[r["n"]] = r["s"]
+		}
+		for _, q := range []string{
+			`MATCH (m:M) WHERE m.n >= 0 RETURN m.n AS n, ` + call + ` AS s ORDER BY s DESC`,
+			`MATCH (m:M) WHERE m.n >= 0 RETURN m.n AS n, ` + call + ` AS s ORDER BY ` + call + ` DESC, n`,
+		} {
+			all, err := db.CypherWithParams(ctx, q, params)
+			if err != nil || len(all.Rows) != len(want) {
+				t.Fatal(q, len(all.Rows), len(want), err)
+			}
+			for i, r := range all.Rows {
+				if r["s"] != want[r["n"]] {
+					t.Fatalf("%s: node %v: %v, alone %v", q, r["n"], r["s"], want[r["n"]])
+				}
+				if i > 0 && orderScores(all.Rows[i-1]["s"], r["s"]) < 0 {
+					t.Fatalf("%s: row %d is %v after %v", q, i, r["s"], all.Rows[i-1]["s"])
+				}
+			}
+		}
+		if want[int64(9001)] != 0.0 && f == "cosine" {
+			t.Errorf("opposite vector: %v, want 0", want[int64(9001)])
+		}
+	}
+}

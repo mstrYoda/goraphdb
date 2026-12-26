@@ -49,7 +49,7 @@ func TestMergeConcurrently(t *testing.T) {
 			// Another caller has committed, but not yet reset the lookup cache.
 			mustCypher(t, db, `CREATE (n:U {k: "late"})`)
 			cache, _ := db.lookupCacheForRead()
-			cache.put(lookupCacheKey{kind: 0, label: "U", prop: "k", value: "late"}, lookupCacheEntry{})
+			cache.put(lookupCacheKey{kind: 0, label: "U", prop: "k", value: lookupValue("late")}, lookupCacheEntry{})
 			mustCypher(t, db, `MERGE (n:U {k: "late"}) RETURN n`)
 			mustCypher(t, db, `MATCH (n:U {k: "late"}) DELETE n`)
 
@@ -177,7 +177,7 @@ func TestMergeConcurrentlyWithoutConstraint(t *testing.T) {
 				p := map[string]any{"k": round}
 				switch caller % 3 {
 				case 0:
-					_, err := db.CypherWithParams(ctx, `MERGE (h:Side {k: $k})-[:T]->(v:V {k: $k})`, p)
+					_, err := db.CypherWithParams(ctx, `MERGE (h:Side {k: $k}) MERGE (v:V {k: $k}) MERGE (h)-[:T]->(v)`, p)
 					return err
 				case 1:
 					_, err := db.CypherBatchWithParams(ctx, []string{`MERGE (v:V {k: $k}) RETURN v`}, []map[string]any{p})

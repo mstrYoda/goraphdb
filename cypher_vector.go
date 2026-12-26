@@ -262,38 +262,6 @@ func writeVectors(cw cypherWriter, id NodeID, vectors map[string]Vector) error {
 	return nil
 }
 
-// writeSet applies assignments to a *Node or *Edge: in cw, and in the object
-// itself for the rest of the query.
-func writeSet(cw cypherWriter, target any, set Props) error {
-	plain, vectors := splitVectors(set)
-	switch v := target.(type) {
-	case *Node:
-		for name := range vectors {
-			// A vector replaces a plain property of the same name, such as an
-			// embedding that used to be stored as a list.
-			if _, ok := v.Props[name]; ok {
-				plain[name] = nil
-			}
-		}
-		if len(plain) > 0 {
-			if err := cw.updateNode(v.ID, plain); err != nil {
-				return err
-			}
-			v.Props = mergeProps(v.Props, plain)
-		}
-		return writeVectors(cw, v.ID, vectors)
-	case *Edge:
-		if len(vectors) > 0 {
-			return errEdgeVector
-		}
-		if err := cw.updateEdge(v.ID, plain); err != nil {
-			return err
-		}
-		v.Props = mergeProps(v.Props, plain)
-	}
-	return nil
-}
-
 // ---------------------------------------------------------------------------
 // Many rows at once
 // ---------------------------------------------------------------------------
@@ -432,7 +400,7 @@ func (db *DB) tryVectorTopK(ctx context.Context, q *CypherQuery) (*CypherResult,
 	if len(q.OrderBy) != 1 || !q.OrderBy[0].Desc || q.Limit <= 0 ||
 		len(pat.Nodes) != 1 || len(pat.Rels) != 0 || len(pat.Nodes[0].Labels) > 1 ||
 		pat.Nodes[0].Variable == "" ||
-		q.With != nil || len(q.ExtraWiths) > 0 || q.Unwind != nil || q.Return.Distinct ||
+		q.Return.Distinct ||
 		itemsHaveAggregate(q.Return.Items) {
 		return nil, false, nil
 	}

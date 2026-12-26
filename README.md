@@ -17,7 +17,7 @@ A high-performance, embeddable graph database written in Go. Built on top of [bb
 - **Composite indexes** — multi-property indexes for fast compound lookups (`CreateCompositeIndex("city", "age")`)
 - **Unique constraints** — `CreateUniqueConstraint(label, property)` enforces value uniqueness across nodes with the same label; O(1) lookup via dedicated `idx_unique` bucket; replicated to every node
 - **Bloom filter for HasEdge()** — in-memory probabilistic filter (~1.5 % false positive rate, zero false negatives) avoids disk I/O when edges definitely don't exist; filled from `adj_out` after startup, in the background for large graphs; `graphdb_bloom_negatives_total` Prometheus counter tracks savings
-- **Cypher query language** — read and write support with index-aware/range-indexed execution, streaming label scans and LIMIT push-down, fixed multi-hop chains, multiple `MATCH` stages, `shortestPath`, string predicates (`CONTAINS`, `STARTS WITH`, `ENDS WITH`), aggregations/grouping (`count`, `collect`, `sum`, `min`, `max`, `avg`), `DISTINCT`, `WITH`, `UNWIND`, `ORDER BY` + LIMIT heap, query plan caching, `OPTIONAL MATCH`, `EXPLAIN`/`PROFILE`, parameterized queries, `CREATE` (including multi-`MATCH` edges and relationship properties), `MERGE` upsert with `ON CREATE SET` / `ON MATCH SET`, `MATCH...SET`, `MATCH...REMOVE`, `MATCH...[DETACH] DELETE`, and `SKIP` pagination
+- **Cypher query language** — reads and writes with the clauses, expressions and functions most applications use, compared with Neo4j on 1,580 statements; index-aware plans, streaming, query plan caching, `EXPLAIN`/`PROFILE` and parameters. See [Cypher Query Language](#cypher-query-language)
 - **Vector search** — one embedding per node and property, exact similarity ranking in Cypher (`vector.similarity.cosine`), combined with traversals and filters
 - **Text and hybrid search** — rank nodes by words (`search.text`, BM25) or by words and meaning together (`search.hybrid`), in the same query as a traversal; no index to maintain
 - **MCP server for AI agents** — long-term memory (`remember`, `recall`, `forget`) and Cypher as tools, over HTTP or as a local process
@@ -398,6 +398,16 @@ res, _ = db.Cypher(ctx, `MERGE (n:Person {name: "Alice"}) ON MATCH SET n.updated
 res, _ = db.Cypher(ctx, `MERGE (n:Person {name: "Eve"}) ON CREATE SET n.role = "admin" RETURN n`)
 ```
 
+`MERGE` matches or creates its whole pattern. If only a part exists, it creates
+everything that is not bound yet, including nodes that already exist. So merge the
+nodes first, then the relationship:
+
+```cypher
+MERGE (a:Person {name: "Alice"})
+MERGE (b:Person {name: "Bob"})
+MERGE (a)-[:KNOWS]->(b)
+```
+
 > **Tip**: Combine `MERGE` with a unique constraint on the same `(label, property)` for efficient O(1) upsert instead of a full label scan.
 
 **Concurrent callers:** when several `MERGE` the same node or relationship at once,
@@ -583,23 +593,43 @@ values, errs := db.ExecuteFunc(ctx,
 
 ### Cypher Query Language
 
-GraphDB supports a broad read/write subset of the [Cypher](https://neo4j.com/docs/cypher-manual/current/) query language with index-aware execution, LIMIT push-down, and query plan caching. The compatibility matrix below is exercised by the feature suite in `bench/cmd/bench/main.go` and the regression tests (`cypher_*_test.go`, `planner_regression_test.go`).
+GraphDB supports most of the [Cypher](https://neo4j.com/docs/cypher-manual/current/) query language for reading and writing, with index-aware execution and query plan caching.
 
 | Area | Supported | Notes |
 | --- | --- | --- |
-| Node matching | `MATCH (n)`, labels `(n:Person:Actor)`, inline props `{name: "Alice"}`, comma-separated parts, multiple `MATCH` stages | Indexed equality/range lookups and unique constraints are checked before label scans |
-| Relationships | Single-hop fixed patterns, fixed chains of any length `(a)-[:R]->(b)-[:R]->(c)`, variable-length `*min..max`, any type `-[r]->`, incoming/bidirectional, inline rel props, bound rel variables | Variable-length relationships inside multi-stage/fixed-chain joins are not supported |
-| Paths | `p = shortestPath((a)-[:R*..N]->(b))`, `length(p)` | Endpoints can be indexed/bound; direction, label, and hop bounds respected |
-| Filtering | `WHERE`, `AND`/`OR`/`NOT`, parentheses, `=`, `<>`, `<`, `<=`, `>`, `>=`, `CONTAINS`, `STARTS WITH`, `ENDS WITH`, `IS NULL`, `IS NOT NULL` | A comparison with a missing value, or `<` between a number and a string, is null, and `WHERE` drops the row; use `IS NULL` to find missing values. String predicates are case-sensitive |
-| Projection | Property access, `type(r)`, `id(n)`, `length(...)`, aliases (`AS`), literals/lists, `DISTINCT`, `CASE [expr] WHEN ... THEN ... [ELSE ...] END` | |
-| Aggregation/grouping | `count(*)`, `count(expr)`, `count(DISTINCT expr)`, `collect`, `sum`, `min`, `max`, `avg`, grouping by non-aggregate return items, aggregate aliases in `ORDER BY` | `count(expr)` skips nil; empty pure aggregate returns one row |
-| Set operations | `UNION`, `UNION ALL`; final-branch `ORDER BY`/`SKIP`/`LIMIT` applies to the combined result | Column names come from the first branch; branches must return the same column count |
-| Row pipeline | `WITH ... [WHERE/ORDER BY/SKIP/LIMIT]`, chained multiple `WITH` stages, `UNWIND expr AS x`, `ORDER BY`, `SKIP`, `LIMIT` | One `UNWIND` clause per query |
-| Reads/writes | `CREATE` nodes/paths/batches, relationship props, `MATCH ... CREATE` edges between bound endpoints, `MERGE` nodes and relationships (`MATCH ... MERGE (a)-[r:R]->(b)`), `ON CREATE SET`/`ON MATCH SET`, `MATCH ... SET`, `REMOVE n.prop` / `REMOVE n:Label`, `MATCH ... [DETACH] DELETE`, `OPTIONAL MATCH` with single/multi-hop chains and `WHERE` | `DELETE` on a node always removes its relationships too, with or without `DETACH`. `SET n.prop = null` removes the property. `MERGE` with a null property is an error. `SET n:Label` and `CREATE` after `WITH`/`UNWIND`/`SET`/`REMOVE`/`DELETE`/`OPTIONAL MATCH` are not supported |
+| Matching | Any number of nodes, relationships, patterns and `MATCH` clauses; `OPTIONAL MATCH`; labels `(n:Person:Actor)`, `(n:Person\|Company)`; properties in the pattern; relationships in either or both directions, `[:A\|B]`, `*min..max` | The search starts at the node that an index or label finds fastest, wherever it stands in the pattern |
+| Paths | `p = (a)-[*1..3]->(b)`, `shortestPath`, `allShortestPaths`, `length(p)`, `nodes(p)`, `relationships(p)` | |
+| Filtering | `AND`/`OR`/`XOR`/`NOT`, `=`, `<>`, `<`, `<=`, `>`, `>=`, `IN`, `CONTAINS`, `STARTS WITH`, `ENDS WITH`, `=~`, `IS NULL`, `IS NOT NULL`, `n:Label`, patterns, `EXISTS { ... }`, `COUNT { ... }` | A comparison with a missing value, or `<` between a number and a string, is null, and `WHERE` drops the row; use `IS NULL` to find missing values |
+| Expressions | Arithmetic, lists and maps, `list[i]`, `list[a..b]`, `[x IN list WHERE ... \| ...]`, `[(a)-->(b) \| b.name]`, `n {.name, .age}`, `CASE`, `reduce`, `all`/`any`/`none`/`single` | |
+| Functions | `id`, `elementId`, `labels`, `type`, `keys`, `properties`, `startNode`, `endNode`, `size`, `head`, `last`, `tail`, `range`, `coalesce`, `nullIf`, `isEmpty`, `toInteger`, `toFloat`, `toString`, `toBoolean`, `toLower`, `toUpper`, `trim`, `split`, `replace`, `substring`, `left`, `right`, `reverse`, `abs`, `round`, `floor`, `ceil`, `sign`, `sqrt`, `exp`, `log`, `log10`, trigonometry, `rand`, `randomUUID`, `timestamp` | |
+| Aggregation | `count`, `sum`, `avg`, `min`, `max`, `collect`, `stDev`, `stDevP`, `percentileCont`, `percentileDisc`, each also with `DISTINCT` | Grouped by the other returned items |
+| Row pipeline | `WITH`, `UNWIND`, `RETURN`, in any order and number, with `DISTINCT`, `WHERE`, `ORDER BY`, `SKIP`, `LIMIT`; `UNION`, `UNION ALL` | `ORDER BY` sorts null last, and first with `DESC`; a missing search or similarity score is always last with `DESC`. In a `UNION`, `ORDER BY` and `LIMIT` belong to the part they are written in |
+| Writes | `CREATE`, `MERGE` with `ON CREATE SET`/`ON MATCH SET`, `SET n.p = v`, `SET n = map`, `SET n += map`, `SET n:Label`, `REMOVE`, `DELETE`, `DETACH DELETE`, `FOREACH`, after any reading clause | A statement is stored completely or not at all, except with several shards and in WAL replication mode. `SET n.prop = null` removes the property. `MERGE` with a null property is an error |
 | Vectors | `vector(list)`, `vector(n.prop)`, `vector.similarity.cosine(a, b)`, `vector.similarity.euclidean(a, b)` | See [Vector Search](#vector-search) |
 | Search | `search.text(n.prop, $words)`, `search.hybrid(n.text, $words, n.embedding, $vector)` | Only in `RETURN` and `ORDER BY`. See [Text and Hybrid Search](#text-and-hybrid-search) |
 | Tooling | Parameters `$param`, prepared statements, `EXPLAIN`, `PROFILE`, streaming `CypherStream`, `DB.CypherBatch`, query cache | |
-| Not supported yet | Subqueries/`CALL`, procedure calls, arbitrary mutation clauses, `CREATE` after `WITH`/`UNWIND` | Unsupported syntax returns a parse/exec error |
+| Not supported | `CALL` (procedures and subqueries), `LOAD CSV`, date, time and point values, writes in a `UNION` | These return an error |
+
+#### Deleting nodes
+
+`DELETE n` is an error if `n` still has relationships after the statement, as in
+Neo4j. `DETACH DELETE n` deletes them too.
+
+#### Tested against Neo4j
+
+The test `TestNeo4jAnswers` runs 1,580 statements and compares the columns, rows,
+errors and changed data with answers recorded from Neo4j 5.26: with and without
+indexes, with one and three shards, and streamed. More than half of them are generated at random.
+Known differences:
+
+- `SET n.a = 1, n.b = n.a` works from left to right, so `n.b` becomes 1.
+- A property can hold a map.
+- The order of `labels(n)` and `keys(n)` differs. It has no meaning in either.
+- An aggregate may stand in `ORDER BY` without being returned.
+- Column names contain no backticks.
+- A statement finds all its matches before it deletes anything.
+- Nodes without a search or similarity score come last with `ORDER BY score DESC`.
+- Unique constraints treat the number `1` and the text `"1"` as the same value.
 
 #### Supported Patterns
 
@@ -1129,7 +1159,7 @@ machine applies committed entries in order, with the applied log index
 stored in the same bbolt transaction. Validation (missing nodes, unique
 constraints) happens inside the state machine, so every node reaches the
 same decision. **Every request is atomic**: a transaction (`db.Begin()`) or
-a Cypher write query (`CREATE`, `MERGE`, `MATCH … SET/REMOVE/DELETE`) is buffered
+a Cypher write query (`CREATE`, `MERGE`, `SET`, `REMOVE`, `DELETE`) is buffered
 and proposed as one command, so if any part fails nothing is applied on any
 node. Transactions read their own writes; if a concurrent write invalidated
 one (deleted endpoint, unique value taken), `Commit` returns an error
@@ -1774,6 +1804,9 @@ go test -v ./...
 go test -race ./...        # race detector
 go test -bench=. -benchmem # benchmarks
 ```
+
+`TestNeo4jAnswers` needs no Neo4j: its answers are recorded in `testdata/neo4j`.
+`bench/cmd/neo4j-answers` records them again after a change to `queries.json`.
 
 ## Roadmap
 

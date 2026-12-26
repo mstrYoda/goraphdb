@@ -35,7 +35,7 @@ func TestStreamingAggBuilderFastGroupKeyNoAlloc(t *testing.T) {
 	if raceEnabled {
 		t.Skip("allocation threshold not meaningful under -race")
 	}
-	parsed, err := parseCypher(`MATCH (p:Person) RETURN p, count(*) AS deg`)
+	parsed, err := parseRead(`MATCH (p:Person) RETURN p, count(*) AS deg`)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -65,7 +65,7 @@ func TestStreamingAggBuilderFastStringKeyNoAlloc(t *testing.T) {
 	if raceEnabled {
 		t.Skip("allocation threshold not meaningful under -race")
 	}
-	parsed, err := parseCypher(`MATCH (p:Person) RETURN p.city, count(*)`)
+	parsed, err := parseRead(`MATCH (p:Person) RETURN p.city, count(*)`)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -411,7 +411,7 @@ func TestNodeStreamDistinctFastKeyNoAlloc(t *testing.T) {
 	if raceEnabled {
 		t.Skip("allocation threshold not meaningful under -race")
 	}
-	parsed, err := parseCypher(`MATCH (p:Person) RETURN DISTINCT p.city`)
+	parsed, err := parseRead(`MATCH (p:Person) RETURN DISTINCT p.city`)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -435,7 +435,7 @@ func TestNodeStreamDistinctFastKeyNoAlloc(t *testing.T) {
 }
 
 func TestProjectRowsLimitSkipsUnusedInput(t *testing.T) {
-	parsed, err := parseCypher(`MATCH (p:Person) RETURN p.name`)
+	parsed, err := parseRead(`MATCH (p:Person) RETURN p.name`)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -107,7 +107,7 @@ func TestRemoveAndDetachDeleteErrors(t *testing.T) {
 		`MATCH (n:Person) DETACH n`,
 		`MATCH (n:Person) DETACH DELETE`,
 		`MATCH (n:Person) DETACH DELETE z`,
-		`MATCH (n:Person) REMOVE n.age CREATE (m:X)`,
+		`MATCH (n:Person) REMOVE n.age MATCH (m:X)`,
 		`MATCH (n:Person) REMOVE n.age RETURN n.name UNION MATCH (n:Person) RETURN n.name`,
 	} {
 		if _, err := db.Cypher(context.Background(), q); err == nil {

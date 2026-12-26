@@ -30,12 +30,12 @@ const theme = createTheme({
   ],
 })
 
-const KEYWORDS = 'MATCH OPTIONAL WHERE RETURN CREATE MERGE SET REMOVE DELETE DETACH ORDER BY ASC DESC LIMIT SKIP DISTINCT AS AND OR NOT IN IS NULL WITH UNWIND UNION ALL ON CONTAINS STARTS ENDS EXPLAIN PROFILE EXISTS'.split(' ')
-const FUNCTIONS = 'count sum avg min max collect id type labels coalesce size vector vector.similarity.cosine vector.similarity.euclidean search.text search.hybrid'.split(' ')
+const KEYWORDS = 'MATCH OPTIONAL WHERE RETURN CREATE MERGE SET REMOVE DELETE DETACH ORDER BY ASC DESC LIMIT SKIP DISTINCT AS AND OR XOR NOT IN IS NULL WITH UNWIND UNION ALL ON CONTAINS STARTS ENDS EXPLAIN PROFILE EXISTS FOREACH CASE WHEN THEN ELSE END'.split(' ')
+const FUNCTIONS = 'count sum avg min max collect stDev percentileCont id type labels keys properties startNode endNode nodes relationships length shortestPath coalesce size head last tail range reduce toInteger toFloat toString toLower toUpper trim split replace substring abs round floor ceil sqrt rand timestamp vector vector.similarity.cosine vector.similarity.euclidean search.text search.hybrid'.split(' ')
 
 const cypher = SQLDialect.define({
   keywords: KEYWORDS.join(' ').toLowerCase(),
-  builtin: 'count sum avg min max collect id type labels coalesce size vector similarity cosine euclidean search hybrid',
+  builtin: 'count sum avg min max collect stdev percentilecont id type labels keys properties startnode endnode nodes relationships length shortestpath coalesce size head last tail range reduce tointeger tofloat tostring tolower toupper trim split replace substring abs round floor ceil sqrt rand timestamp vector similarity cosine euclidean search hybrid',
   types: '',
   specialVar: '$',
   slashComments: true,

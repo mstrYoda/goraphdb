@@ -26,13 +26,6 @@ func (s *nodeWriteScratch) reset() {
 	s.labelKey = s.labelKey[:0]
 }
 
-// writeLabeledNodeInTx inserts a node with labels and keeps every index up to
-// date (secondary equality, ordered/range, composite, label and unique
-// constraint indexes). Must be called within a bbolt write transaction.
-func (db *DB) writeLabeledNodeInTx(tx *bolt.Tx, id NodeID, labels []string, labelData []byte, props Props) error {
-	return db.writeLabeledNodeInTxScratch(tx, id, labels, labelData, props, nil, true)
-}
-
 // writeLabeledNodeInTxScratch is writeLabeledNodeInTx with reusable buffers
 // and an optional fast path that skips per-node index bookkeeping when the
 // database has no indexes/constraints (bulk load). It must be called within a

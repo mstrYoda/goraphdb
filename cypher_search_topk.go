@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"fmt"
+	"math"
 	"slices"
 
 	bolt "github.com/mstrYoda/goraphdb/internal/bbolt"
@@ -17,7 +18,8 @@ import (
 //	ORDER BY s DESC [SKIP x] LIMIT y
 //
 // or MATCH (:Scope {name: $scope})-[:HAS]->(n[:Label] [{...}]), if the rest of
-// the query uses only n.
+// the query uses only n. In the second form, s can also be a vector similarity;
+// for the first, tryVectorTopK is faster.
 //
 // A text is dropped as soon as its words are counted, so a search over many
 // nodes needs a few bytes for each instead of the node.
@@ -37,6 +39,8 @@ type labelSearch struct {
 
 	vectorProp string
 	vector     *boundVector // nil: only words
+	metric     VectorMetric
+	onlyVector bool // the score is the similarity
 
 	wanted     map[string]bool // properties to read; nil: all
 	needLabels bool
@@ -53,9 +57,8 @@ type searchDoc struct {
 func (db *DB) newLabelSearch(q *CypherQuery) (ls *labelSearch, call *Expression, err error) {
 	pat := q.Match.Pattern
 	if len(q.OrderBy) != 1 || !q.OrderBy[0].Desc || q.Limit <= 0 ||
-		len(q.Match.Parts) > 1 || len(pat.Nodes) == 0 || len(pat.Nodes) > 2 || len(pat.Rels) != len(pat.Nodes)-1 ||
-		q.OptionalMatch != nil || len(q.ExtraMatches) > 0 || q.UnionNext != nil ||
-		q.With != nil || len(q.ExtraWiths) > 0 || q.Unwind != nil || q.Return.Distinct ||
+		len(pat.Nodes) == 0 || len(pat.Nodes) > 2 || len(pat.Rels) != len(pat.Nodes)-1 ||
+		q.Return.Distinct ||
 		itemsHaveAggregate(q.Return.Items) || orderItemsHaveAggregate(q.OrderBy) {
 		return nil, nil, nil
 	}
@@ -81,11 +84,24 @@ func (db *DB) newLabelSearch(q *CypherQuery) (ls *labelSearch, call *Expression,
 			}
 		}
 	}
-	if calls != 1 || call.Kind != ExprFuncCall || !isSearchFunc(call.FuncName) {
+	if call.Kind != ExprFuncCall {
 		return nil, nil, nil
 	}
-
 	ls = &labelSearch{hybrid: call.FuncName == searchFuncHybrid}
+	switch call.FuncName {
+	case vectorFuncCosine, vectorFuncEuclidean:
+		if calls != 0 || len(pat.Rels) == 0 {
+			return nil, nil, nil
+		}
+		ls.onlyVector = true
+		if call.FuncName == vectorFuncEuclidean {
+			ls.metric = EuclideanSimilarity
+		}
+	default:
+		if calls != 1 || !isSearchFunc(call.FuncName) {
+			return nil, nil, nil
+		}
+	}
 	if len(np.Labels) == 1 {
 		ls.label = np.Labels[0]
 	}
@@ -97,8 +113,14 @@ func (db *DB) newLabelSearch(q *CypherQuery) (ls *labelSearch, call *Expression,
 			return evalBoolNode(q.Where, np.Variable, n)
 		}
 	}
-	texts := []Expression{call.Args[0]}
-	if texts[0].Kind == ExprList {
+	texts, vector := []Expression{call.Args[0]}, []Expression(nil)
+	switch {
+	case ls.onlyVector:
+		texts, vector = nil, call.Args
+	case ls.hybrid:
+		vector = call.Args[2:]
+	}
+	if len(texts) > 0 && texts[0].Kind == ExprList {
 		texts = texts[0].Operands
 	}
 	for i := range texts {
@@ -107,21 +129,23 @@ func (db *DB) newLabelSearch(q *CypherQuery) (ls *labelSearch, call *Expression,
 		}
 		ls.textProps = append(ls.textProps, texts[i].Property)
 	}
-	words, err := evalExpr(&call.Args[1], nil)
-	if err != nil {
-		return nil, nil, err
+	if !ls.onlyVector {
+		words, err := evalExpr(&call.Args[1], nil)
+		if err != nil {
+			return nil, nil, err
+		}
+		query, ok := words.(string)
+		if !ok && words != nil {
+			return nil, nil, nil // the general way reports it
+		}
+		ls.terms = queryTerms(query)
 	}
-	query, ok := words.(string)
-	if !ok && words != nil {
-		return nil, nil, nil // the general way reports it
-	}
-	ls.terms = queryTerms(query)
-	if ls.hybrid {
-		if call.Args[2].Kind != ExprPropAccess || call.Args[2].Object != np.Variable {
+	if vector != nil {
+		if vector[0].Kind != ExprPropAccess || vector[0].Object != np.Variable {
 			return nil, nil, nil
 		}
-		ls.vectorProp = call.Args[2].Property
-		val, err := evalExpr(&call.Args[3], nil)
+		ls.vectorProp = vector[0].Property
+		val, err := evalExpr(&vector[1], nil)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -179,7 +203,7 @@ func (db *DB) hopCandidates(ctx context.Context, q *CypherQuery) (ids []NodeID, 
 		}
 		err := db.shardFor(a.ID).view(func(tx *bolt.Tx) error {
 			newTxReader(tx).forEachAdj(a.ID, rel.Dir, func(_ EdgeID, from, to NodeID, label []byte) bool {
-				if rel.Label != "" && !labelBytesEqualFold(label, rel.Label) {
+				if rel.Label != "" && string(label) != rel.Label {
 					return true
 				}
 				id := to
@@ -229,7 +253,9 @@ func (db *DB) trySearchTopK(ctx context.Context, q *CypherQuery) (res *CypherRes
 	var rows []map[string]any
 	err = db.searchNodes(ctx, ls, q.Skip+q.Limit, func(n *Node, score float64) {
 		row := map[string]any{np.Variable: n, name: nil}
-		if score > 0 {
+		if score == math.SmallestNonzeroFloat64 { // exactly opposite vectors
+			row[name] = 0.0
+		} else if score > 0 {
 			row[name] = score
 		}
 		rows = append(rows, row)
@@ -249,7 +275,7 @@ func (db *DB) trySearchTopK(ctx context.Context, q *CypherQuery) (res *CypherRes
 			item.Expr = varRefExpr(name)
 		}
 	}
-	out.OrderBy = []OrderItem{{Expr: varRefExpr(name), Desc: true}}
+	out.OrderBy = nil // they are in order
 	res, err = db.projectQueryRows(&out, rows)
 	return res, true, err
 }
@@ -351,7 +377,7 @@ func (ls *labelSearch) scan(ctx context.Context, db *DB, s *shard, tx *bolt.Tx) 
 			var err error
 			if ls.fresh {
 				n, err = reader.node(ids[i], true, true, nil)
-			} else {
+			} else if ls.keep != nil || !ls.onlyVector {
 				n, props, err = reader.nodeInto(ids[i], true, ls.needLabels, ls.wanted, &node, props)
 			}
 			if err != nil {
@@ -379,7 +405,7 @@ func (ls *labelSearch) scan(ctx context.Context, db *DB, s *shard, tx *bolt.Tx) 
 				if err != nil {
 					return fmt.Errorf("node %d, vector %q: %w", ids[i], ls.vectorProp, err)
 				}
-				if doc.similarity, err = ls.vector.similarity(CosineSimilarity, v, norm); err != nil {
+				if doc.similarity, err = ls.vector.similarity(ls.metric, v, norm); err != nil {
 					return err
 				}
 			}
@@ -398,6 +424,13 @@ func (ls *labelSearch) scan(ctx context.Context, db *DB, s *shard, tx *bolt.Tx) 
 }
 
 func (ls *labelSearch) scores(docs []searchDoc) []float64 {
+	if ls.onlyVector {
+		similarity := make([]float64, len(docs))
+		for i := range docs {
+			similarity[i] = docs[i].similarity
+		}
+		return similarity
+	}
 	texts := make([]textCounts, len(docs))
 	for i := range docs {
 		texts[i] = docs[i].text

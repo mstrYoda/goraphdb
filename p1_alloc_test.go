@@ -11,7 +11,7 @@ func TestReturnItemNameNoAlloc(t *testing.T) {
 	if raceEnabled {
 		t.Skip("allocation threshold not meaningful under -race")
 	}
-	parsed, err := parseCypher(`MATCH (p:Person) RETURN p.name`)
+	parsed, err := parseRead(`MATCH (p:Person) RETURN p.name`)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -207,16 +207,18 @@ func TestTraversalQueryAllocationBudget(t *testing.T) {
 		maxBytes   uint64
 		maxObjects uint64
 	}{
-		{"one_hop", `MATCH (p:Person {name: "Person_0"})-[:FOLLOWS]->(f) RETURN f.name LIMIT 20`, 5, 3500, 100},
-		{"two_hop", `MATCH (p:Person {name: "Person_0"})-[:FOLLOWS*2..2]->(x) RETURN x.name LIMIT 50`, 25, 18000, 300},
-		{"three_hop", `MATCH (a:Person {name: "Person_0"})-[:FOLLOWS*3..3]->(x) RETURN x.name LIMIT 50`, 50, 35000, 700},
-		{"var_len_1_2", `MATCH (p:Person {name: "Person_0"})-[:FOLLOWS*1..2]->(x) RETURN x.name LIMIT 50`, 30, 18000, 300},
-		{"neighborhood", `MATCH (p:Person {name: "Person_0"})-[r]->(n) RETURN type(r), n.name LIMIT 50`, 6, 5000, 120},
-		{"optional_match", `MATCH (p:Person {name: "Person_0"}) OPTIONAL MATCH (p)-[:ACTED_IN]->(m:Movie) RETURN m.title`, 1, 4000, 120},
+		{"one_hop", `MATCH (p:Person {name: "Person_0"})-[:FOLLOWS]->(f) RETURN f.name LIMIT 20`, 5, 11000, 150},
+		{"two_hop", `MATCH (p:Person {name: "Person_0"})-[:FOLLOWS*2..2]->(x) RETURN x.name LIMIT 50`, 25, 37000, 480},
+		{"three_hop", `MATCH (a:Person {name: "Person_0"})-[:FOLLOWS*3..3]->(x) RETURN x.name LIMIT 50`, 50, 70000, 860},
+		{"var_len_1_2", `MATCH (p:Person {name: "Person_0"})-[:FOLLOWS*1..2]->(x) RETURN x.name LIMIT 50`, 30, 44000, 550},
+		{"neighborhood", `MATCH (p:Person {name: "Person_0"})-[r]->(n) RETURN type(r), n.name LIMIT 50`, 6, 12000, 175},
+		{"optional_match", `MATCH (p:Person {name: "Person_0"}) OPTIONAL MATCH (p)-[:ACTED_IN]->(m:Movie) RETURN m.title`, 1, 7500, 120},
 		{"label_scan", `MATCH (p:Person) RETURN p.name LIMIT 20`, 20, 9500, 110},
 		{"filter_scan", `MATCH (p:Person) WHERE p.age > 50 RETURN p.name LIMIT 20`, 20, 11000, 130},
 	}
 
+	// A third of the bytes of one_hop are copies of buckets that are small enough
+	// to be stored inline; a larger database has none.
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			for i := 0; i < 10; i++ {

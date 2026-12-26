@@ -445,21 +445,20 @@ func TestSearchCypher(t *testing.T) {
 	}
 
 	for q, want := range map[string]string{
-		`MATCH (m:M) WHERE search.text(m.text, "a") > 0 RETURN m`:                                         "RETURN and ORDER BY",
-		`MATCH (m:M) WITH m, search.text(m.text, "a") AS s RETURN s`:                                      "RETURN and ORDER BY",
-		`MATCH (m:M) SET m.s = search.text(m.text, "a")`:                                                  "RETURN and ORDER BY",
-		`MATCH (m:M) RETURN search.text(m.text, search.text(m.text, "a"))`:                                "must be a parameter",
-		`MATCH (m:M) RETURN search.text(search.text(m.text, "a"), "a")`:                                   "RETURN and ORDER BY",
-		`MATCH (m:M) RETURN search.text(m.text, m.text)`:                                                  "must be a parameter",
-		`MATCH (m:M) RETURN search.text(m.text)`:                                                          "takes 2 arguments",
-		`MATCH (m:M) RETURN search.hybrid(m.text, "a")`:                                                   "takes 4 arguments",
-		`MATCH (m:M) RETURN search.nothing(m.text, "a")`:                                                  "unknown function",
-		`MATCH (m:M) RETURN search.text(m.text, 5)`:                                                       "must be a string",
-		`MATCH (m:M) RETURN search.text(m.text, $missing)`:                                                "missing",
-		`MATCH (m:M) RETURN search.text(x.text, "a")`:                                                     "unbound variable",
-		`MATCH (m:M) RETURN search.hybrid(m.text, "a", m.e, [1, 2, 3])`:                                   "dimensions",
-		`MATCH (m:M) RETURN search.hybrid(m.text, "a", m.e, "x")`:                                         "list of numbers",
-		`MATCH (m:M) RETURN m.k AS k UNION MATCH (m:M) RETURN m.k AS k ORDER BY search.text(m.text, "a")`: "RETURN and ORDER BY",
+		`MATCH (m:M) WHERE search.text(m.text, "a") > 0 RETURN m`:          "RETURN and ORDER BY",
+		`MATCH (m:M) WITH m, search.text(m.text, "a") AS s RETURN s`:       "RETURN and ORDER BY",
+		`MATCH (m:M) SET m.s = search.text(m.text, "a")`:                   "RETURN and ORDER BY",
+		`MATCH (m:M) RETURN search.text(m.text, search.text(m.text, "a"))`: "must be a parameter",
+		`MATCH (m:M) RETURN search.text(search.text(m.text, "a"), "a")`:    "RETURN and ORDER BY",
+		`MATCH (m:M) RETURN search.text(m.text, m.text)`:                   "must be a parameter",
+		`MATCH (m:M) RETURN search.text(m.text)`:                           "takes 2 arguments",
+		`MATCH (m:M) RETURN search.hybrid(m.text, "a")`:                    "takes 4 arguments",
+		`MATCH (m:M) RETURN search.nothing(m.text, "a")`:                   "unknown function",
+		`MATCH (m:M) RETURN search.text(m.text, 5)`:                        "must be a string",
+		`MATCH (m:M) RETURN search.text(m.text, $missing)`:                 "missing",
+		`MATCH (m:M) RETURN search.text(x.text, "a")`:                      "is not defined",
+		`MATCH (m:M) RETURN search.hybrid(m.text, "a", m.e, [1, 2, 3])`:    "dimensions",
+		`MATCH (m:M) RETURN search.hybrid(m.text, "a", m.e, "x")`:          "list of numbers",
 	} {
 		if _, err := db.Cypher(ctx, q); err == nil || !strings.Contains(err.Error(), want) {
 			t.Errorf("%s: error %v, want %q", q, err, want)

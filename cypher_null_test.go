@@ -219,7 +219,7 @@ func TestNullInOtherPlaces(t *testing.T) {
 		`MATCH (n:P) RETURN n.name AS n, CASE WHEN n.age < 5 THEN 1 ELSE 2 END AS v ORDER BY n`:         "1 2",
 		`MATCH (n:P) RETURN n.name AS n, CASE n.age WHEN null THEN 1 ELSE 2 END AS v ORDER BY n`:        "2 2",
 		`MATCH (n:P) RETURN n.name AS n, max(n.age) IS NULL AS v ORDER BY n`:                            "false true",
-		`MATCH (n:P) RETURN n.name AS n, count(n.age) < 1 OR n.age > 7 AS v ORDER BY n`:                 "false true",
+		`MATCH (n:P) RETURN n.name AS n, count(n.age) < 1 OR max(n.age) > 7 AS v ORDER BY n`:            "false true",
 		`MATCH (n:P) OPTIONAL MATCH (n)-[:R]->(m:P) RETURN n.name AS n, m IS NULL AS v ORDER BY n`:      "false true",
 		`MATCH (n:P) OPTIONAL MATCH (n)-[r:R]->(m:P) RETURN n.name AS n, r IS NOT NULL AS v ORDER BY n`: "true false",
 		`MATCH (n:P) OPTIONAL MATCH (n)-[:R]->(m:P) RETURN n.name AS n, m.name = "b" AS v ORDER BY n`:   "true <nil>",
@@ -234,7 +234,7 @@ func TestNullInOtherPlaces(t *testing.T) {
 		}
 	}
 
-	if v := run(`MATCH (n:P) RETURN n.name AS n, count(*) > 0 AND n.age > 1 AS v ORDER BY n`, nil)[1]["v"]; v != nil {
+	if v := run(`MATCH (n:P) RETURN n.name AS n, count(*) > 0 AND max(n.age) > 1 AS v ORDER BY n`, nil)[1]["v"]; v != nil {
 		t.Errorf("true AND null in an aggregate = %v, want null", v)
 	}
 

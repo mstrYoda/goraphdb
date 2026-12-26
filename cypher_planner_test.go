@@ -86,7 +86,7 @@ func TestFindCandidates_IndexBeforeLabel(t *testing.T) {
 	seedPeopleWithIndex(t, db, 300)
 
 	before := db.labelScans.Load()
-	nodes, err := db.findCandidates(NodePattern{Labels: []string{"Person"}, Props: map[string]any{"name": "Person_42"}})
+	nodes, err := db.findCandidatesMode(NodePattern{Labels: []string{"Person"}, Props: map[string]any{"name": "Person_42"}}, false)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -38,8 +38,6 @@ var limitQueries = []string{
 	`MATCH (a:Person)-[:KNOWS]->(b) WITH a, count(b) AS c RETURN a.name, c LIMIT %s`,
 	`MATCH (a:Person)-[:KNOWS]->(b) WITH a, count(b) AS c WHERE c > 0 RETURN a.name, c ORDER BY c LIMIT %s`,
 	`UNWIND [1, 2, 3] AS x RETURN x LIMIT %s`,
-	`MATCH (n:Person) RETURN n.name AS x UNION MATCH (n:Person) RETURN n.city AS x LIMIT %s`,
-	`MATCH (n:Person) RETURN n.name AS x UNION ALL MATCH (n:Person) RETURN n.city AS x ORDER BY x SKIP 1 LIMIT %s`,
 }
 
 func limitGraph(t *testing.T, opts ...Options) *DB {
@@ -146,9 +144,14 @@ func TestLimitZero_InWith(t *testing.T) {
 // LIMIT 0 on one UNION branch only removes that branch's rows.
 func TestLimitZero_UnionBranch(t *testing.T) {
 	db := limitGraph(t)
-	res := mustCypher(t, db, `MATCH (n:Person) RETURN n.name AS x LIMIT 0 UNION ALL MATCH (n:Person) RETURN n.city AS y`)
+	res := mustCypher(t, db, `MATCH (n:Person) RETURN n.name AS x LIMIT 0 UNION ALL MATCH (n:Person) RETURN n.city AS x`)
 	if len(res.Rows) != 6 || !reflect.DeepEqual(res.Columns, []string{"x"}) || res.Rows[0]["x"] == nil {
 		t.Fatalf("columns %v rows %v", res.Columns, res.Rows)
+	}
+	// LIMIT at the end belongs to the last part.
+	res = mustCypher(t, db, `MATCH (n:Person) RETURN n.name AS x UNION ALL MATCH (n:Person) RETURN n.city AS x ORDER BY x SKIP 1 LIMIT 0`)
+	if len(res.Rows) != 6 {
+		t.Fatalf("rows %v", res.Rows)
 	}
 	if _, err := db.Cypher(context.Background(), `MATCH (n) RETURN n.name AS x UNION MATCH (n) RETURN n.name, n.age LIMIT 0`); err == nil {
 		t.Error("UNION with different column counts accepted")
@@ -172,7 +175,7 @@ func TestLimitZero_StillWrites(t *testing.T) {
 		if c := countOf(t, db, `MATCH (n:Person) WHERE n.age = 3 RETURN count(n) AS c`); c != 2 {
 			t.Errorf("SET ... LIMIT %s changed %d nodes, want 2", l, c)
 		}
-		do(`MATCH (n:Person {name: "Bob"}) DELETE n RETURN 1`)
+		do(`MATCH (n:Person {name: "Bob"}) DETACH DELETE n RETURN 1`)
 		if c := countOf(t, db, `MATCH (n:Person) RETURN count(n) AS c`); c != 1 {
 			t.Errorf("DELETE ... LIMIT %s left %d nodes, want 1", l, c)
 		}

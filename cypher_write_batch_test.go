@@ -48,7 +48,7 @@ func TestStandaloneCypherDeleteBatchesSingleTransaction(t *testing.T) {
 	}
 	db.primaryShard().writeTxnCount.Store(0)
 
-	res, err := db.Cypher(context.Background(), `MATCH (n:Del) DELETE n RETURN 1`)
+	res, err := db.Cypher(context.Background(), `MATCH (n:Del) DETACH DELETE n RETURN 1`)
 	if err != nil {
 		t.Fatalf("DELETE failed: %v", err)
 	}
@@ -115,7 +115,7 @@ func TestStandaloneCypherDeleteNodeAndEdgeSameQuery(t *testing.T) {
 	}
 	db.primaryShard().writeTxnCount.Store(0)
 	if _, err := db.Cypher(context.Background(),
-		`MATCH (a:T)-[r:R]->(b:T) DELETE a, r, b RETURN 1`); err != nil {
+		`MATCH (a:T)-[r:R]->(b:T) DETACH DELETE a, r, b RETURN 1`); err != nil {
 		t.Fatalf("DELETE node+edge failed: %v", err)
 	}
 	if txns := db.primaryShard().writeTxnCount.Load(); txns != 1 {

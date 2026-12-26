@@ -86,6 +86,47 @@ func (db *DB) AddNodeWithLabels(labels []string, props Props) (NodeID, error) {
 	return id, nil
 }
 
+// addLabelsInTx adds labels to a node with their index entries, and reports
+// whether the node did not have all of them.
+func (db *DB) addLabelsInTx(tx *bolt.Tx, id NodeID, labels []string) (bool, error) {
+	nodeData := tx.Bucket(bucketNodes).Get(encodeNodeID(id))
+	if nodeData == nil {
+		return false, fmt.Errorf("graphdb: node %d not found", id)
+	}
+	existing := loadLabels(tx, id)
+	var added []string
+	for _, l := range labels {
+		if !slices.Contains(existing, l) {
+			existing = append(existing, l)
+			added = append(added, l)
+		}
+	}
+	if len(added) == 0 {
+		return false, nil
+	}
+	props, err := decodeProps(nodeData)
+	if err != nil {
+		return false, err
+	}
+	if err := db.checkUniqueConstraintsInTx(tx, added, props, id); err != nil {
+		return false, err
+	}
+	data, err := msgpack.Marshal(existing)
+	if err != nil {
+		return false, err
+	}
+	if err := tx.Bucket(bucketNodeLabels).Put(encodeNodeID(id), data); err != nil {
+		return false, err
+	}
+	idx := tx.Bucket(bucketIdxNodeLabel)
+	for _, l := range added {
+		if err := idx.Put(encodeLabelIndexKey(l, id), nil); err != nil {
+			return false, err
+		}
+	}
+	return true, db.indexUniqueConstraints(tx, id, added, props)
+}
+
 // AddLabel adds one or more labels to an existing node.
 func (db *DB) AddLabel(id NodeID, labels ...string) error {
 	if db.isClosed() {
@@ -107,68 +148,8 @@ func (db *DB) AddLabel(id NodeID, labels ...string) error {
 
 	s := db.shardFor(id)
 	err := s.writeUpdate(context.Background(), func(tx *bolt.Tx) error {
-		// Verify node exists and load its properties.
-		nodeData := tx.Bucket(bucketNodes).Get(encodeNodeID(id))
-		if nodeData == nil {
-			return fmt.Errorf("graphdb: node %d not found", id)
-		}
-
-		// Load existing labels.
-		existing := loadLabels(tx, id)
-
-		// Merge: add only new labels.
-		labelSet := make(map[string]bool, len(existing))
-		for _, l := range existing {
-			labelSet[l] = true
-		}
-		var added []string
-		for _, l := range labels {
-			if !labelSet[l] {
-				existing = append(existing, l)
-				added = append(added, l)
-			}
-		}
-		if len(added) == 0 {
-			return nil // nothing new
-		}
-
-		// Enforce unique constraints for the newly added labels.
-		if len(added) > 0 {
-			props, err := decodeProps(nodeData)
-			if err == nil && len(props) > 0 {
-				if err := db.checkUniqueConstraintsInTx(tx, added, props, id); err != nil {
-					return err
-				}
-			}
-		}
-
-		// Persist labels.
-		data, err := msgpack.Marshal(existing)
-		if err != nil {
-			return err
-		}
-		if err := tx.Bucket(bucketNodeLabels).Put(encodeNodeID(id), data); err != nil {
-			return err
-		}
-
-		// Add index entries for new labels.
-		idxBucket := tx.Bucket(bucketIdxNodeLabel)
-		for _, l := range added {
-			if err := idxBucket.Put(encodeLabelIndexKey(l, id), nil); err != nil {
-				return err
-			}
-		}
-
-		// Update unique constraint index for the new labels.
-		if len(added) > 0 {
-			props, _ := decodeProps(nodeData)
-			if len(props) > 0 {
-				if err := db.indexUniqueConstraints(tx, id, added, props); err != nil {
-					return err
-				}
-			}
-		}
-		return nil
+		_, err := db.addLabelsInTx(tx, id, labels)
+		return err
 	})
 	if err != nil {
 		db.log.Error("failed to add labels", "id", id, "labels", labels, "error", err)
@@ -372,21 +353,6 @@ func (db *DB) FindByLabel(label string) ([]*Node, error) {
 	}
 
 	return nodes, nil
-}
-
-// forEachByLabel streams all nodes that have the given label through fn,
-// decoding one node at a time. Unlike FindByLabel it does not materialize
-// the whole label, so callers can stop early (LIMIT push-down) by returning
-// a non-nil error from fn such as errLimitReached.
-func (db *DB) forEachByLabel(ctx context.Context, label string, fn func(*Node) error) error {
-	return db.forEachByLabelSelective(ctx, label, true, true, fn)
-}
-
-// forEachByLabelSelective streams label members and only decodes the fields
-// the caller needs (e.g. aggregation/projection over scalar properties skips
-// decoding the per-node label list).
-func (db *DB) forEachByLabelSelective(ctx context.Context, label string, needProps, needLabels bool, fn func(*Node) error) error {
-	return db.forEachByLabelProjected(ctx, label, needProps, needLabels, nil, fn)
 }
 
 // forEachByLabelProjected is forEachByLabelSelective with an optional property

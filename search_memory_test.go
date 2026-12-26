@@ -202,7 +202,7 @@ func TestScopedSearchShortcut(t *testing.T) {
 		`MATCH (s:Scope)-[:HAS]->(m:M)`:                                    false,
 		`MATCH (s:Scope {name: "in"})<-[:IN]-(m:M)<-[:HAS]-(x:Scope)`:      false,
 	} {
-		ast, err := parseCypher(match + rest)
+		ast, err := parseRead(match + rest)
 		if err != nil {
 			t.Fatalf("%s: %v", match, err)
 		}

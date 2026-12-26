@@ -2,8 +2,9 @@ package graphdb
 
 import (
 	"fmt"
+	"strconv"
 	"strings"
-	"unicode"
+	"unicode/utf8"
 )
 
 // --------------------------------------------------------------------------
@@ -89,6 +90,16 @@ const (
 	tokArrow    // ->
 	tokLArrow   // <-  (for incoming edges: <-[...]-  )
 	tokParam    // $paramName
+	tokPlus     // +
+	tokSlash    // /
+	tokPercent  // %
+	tokCaret    // ^
+	tokPipe     // |
+	tokAmp      // &
+	tokBang     // !
+	tokRegex    // =~
+	tokPlusEq   // +=
+	tokSemi     // ;
 )
 
 // Token is a single lexer token with its kind, literal text, and position.
@@ -96,6 +107,9 @@ type Token struct {
 	Kind TokenKind
 	Text string // raw text of the token
 	Pos  int    // byte offset in the input
+	End  int    // byte offset after the token
+	// Quoted is set for `names`, which are never keywords.
+	Quoted bool
 }
 
 func (t Token) String() string {
@@ -237,6 +251,26 @@ func tokenKindName(k TokenKind) string {
 		return "<-"
 	case tokParam:
 		return "PARAM"
+	case tokPlus:
+		return "+"
+	case tokSlash:
+		return "/"
+	case tokPercent:
+		return "%"
+	case tokCaret:
+		return "^"
+	case tokPipe:
+		return "|"
+	case tokAmp:
+		return "&"
+	case tokBang:
+		return "!"
+	case tokRegex:
+		return "=~"
+	case tokPlusEq:
+		return "+="
+	case tokSemi:
+		return ";"
 	default:
 		return "???"
 	}
@@ -303,6 +337,9 @@ func tokenize(input string) ([]Token, error) {
 
 func (l *lexer) scan() error {
 	for l.pos < len(l.input) {
+		if n := len(l.tokens); n > 0 && l.tokens[n-1].End == 0 {
+			l.tokens[n-1].End = l.pos
+		}
 		l.skipWhitespace()
 		if l.pos >= len(l.input) {
 			break
@@ -334,6 +371,8 @@ func (l *lexer) scan() error {
 			// .. or .
 			if l.peek(1) == '.' {
 				l.emitN(tokDotDot, "..", 2)
+			} else if n := len(l.tokens); isDigit(l.peek(1)) && (n == 0 || l.tokens[n-1].End != 0 && l.tokens[n-1].End < l.pos || !endsValue(l.tokens[n-1])) {
+				l.scanNumber() // .5, but not a.5
 			} else {
 				l.emit(tokDot, ".")
 			}
@@ -369,7 +408,49 @@ func (l *lexer) scan() error {
 			}
 
 		case ch == '=':
-			l.emit(tokEq, "=")
+			if l.peek(1) == '~' {
+				l.emitN(tokRegex, "=~", 2)
+			} else {
+				l.emit(tokEq, "=")
+			}
+
+		case ch == '+':
+			if l.peek(1) == '=' {
+				l.emitN(tokPlusEq, "+=", 2)
+			} else {
+				l.emit(tokPlus, "+")
+			}
+		case ch == '/':
+			switch l.peek(1) {
+			case '/':
+				for l.pos < len(l.input) && l.input[l.pos] != '\n' {
+					l.pos++
+				}
+			case '*':
+				end := strings.Index(l.input[l.pos+2:], "*/")
+				if end < 0 {
+					return fmt.Errorf("cypher lexer: comment starting at position %d is not closed", l.pos)
+				}
+				l.pos += end + 4
+			default:
+				l.emit(tokSlash, "/")
+			}
+		case ch == '%':
+			l.emit(tokPercent, "%")
+		case ch == '^':
+			l.emit(tokCaret, "^")
+		case ch == '|':
+			l.emit(tokPipe, "|")
+		case ch == '&':
+			l.emit(tokAmp, "&")
+		case ch == '!':
+			l.emit(tokBang, "!")
+		case ch == ';':
+			l.emit(tokSemi, ";")
+		case ch == '`':
+			if err := l.scanQuotedName(); err != nil {
+				return err
+			}
 
 		case ch == '\'' || ch == '"':
 			if err := l.scanString(ch); err != nil {
@@ -390,7 +471,10 @@ func (l *lexer) scan() error {
 		}
 	}
 
-	l.tokens = append(l.tokens, Token{Kind: tokEOF, Text: "", Pos: l.pos})
+	if n := len(l.tokens); n > 0 && l.tokens[n-1].End == 0 {
+		l.tokens[n-1].End = l.pos
+	}
+	l.tokens = append(l.tokens, Token{Kind: tokEOF, Text: "", Pos: l.pos, End: l.pos})
 	return nil
 }
 
@@ -442,6 +526,26 @@ func (l *lexer) scanString(quote byte) error {
 				b.WriteByte('\n')
 			case 't':
 				b.WriteByte('\t')
+			case 'r':
+				b.WriteByte('\r')
+			case 'b':
+				b.WriteByte('\b')
+			case 'f':
+				b.WriteByte('\f')
+			case 'u', 'U':
+				n := 4
+				if l.input[l.pos] == 'U' {
+					n = 8
+				}
+				if l.pos+n >= len(l.input) {
+					return fmt.Errorf("cypher lexer: invalid escape at position %d", l.pos-1)
+				}
+				r, err := strconv.ParseUint(l.input[l.pos+1:l.pos+1+n], 16, 32)
+				if err != nil {
+					return fmt.Errorf("cypher lexer: invalid escape at position %d", l.pos-1)
+				}
+				b.WriteRune(rune(r))
+				l.pos += n
 			default:
 				b.WriteByte('\\')
 				b.WriteByte(l.input[l.pos])
@@ -460,6 +564,15 @@ func (l *lexer) scanString(quote byte) error {
 	return fmt.Errorf("cypher lexer: unterminated string starting at position %d", start)
 }
 
+// endsValue reports whether a dot after t would access a property.
+func endsValue(t Token) bool {
+	switch t.Kind {
+	case tokIdent, tokParam, tokString, tokRParen, tokRBracket, tokRBrace, tokInt, tokFloat:
+		return true
+	}
+	return false
+}
+
 // scanNumber scans an integer or float literal.
 func (l *lexer) scanNumber() {
 	start := l.pos
@@ -473,6 +586,21 @@ func (l *lexer) scanNumber() {
 				isFloat = true
 				l.pos++
 				continue
+			}
+			break
+		}
+		if (ch == 'e' || ch == 'E') && l.pos > start {
+			// 1e3, 1.5e-3
+			next := 1
+			if c := l.peek(1); c == '-' || c == '+' {
+				next = 2
+			}
+			if !isDigit(l.peek(next)) {
+				break
+			}
+			isFloat = true
+			for l.pos += next; l.pos < len(l.input) && isDigit(l.input[l.pos]); {
+				l.pos++
 			}
 			break
 		}
@@ -504,6 +632,27 @@ func (l *lexer) scanIdentOrKeyword() {
 	}
 }
 
+// scanQuotedName scans `any name`; two backticks stand for one.
+func (l *lexer) scanQuotedName() error {
+	start := l.pos
+	var b strings.Builder
+	for l.pos++; l.pos < len(l.input); l.pos++ {
+		if l.input[l.pos] != '`' {
+			b.WriteByte(l.input[l.pos])
+			continue
+		}
+		if l.peek(1) == '`' {
+			b.WriteByte('`')
+			l.pos++
+			continue
+		}
+		l.pos++
+		l.tokens = append(l.tokens, Token{Kind: tokIdent, Text: b.String(), Pos: start, Quoted: true})
+		return nil
+	}
+	return fmt.Errorf("cypher lexer: unterminated name starting at position %d", start)
+}
+
 // scanParam scans a parameter reference: $name
 func (l *lexer) scanParam() {
 	start := l.pos
@@ -528,7 +677,7 @@ func isDigit(ch byte) bool {
 
 func isIdentStart(ch byte) bool {
 	return ch == '_' || (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') ||
-		unicode.IsLetter(rune(ch))
+		ch >= utf8.RuneSelf // part of a character such as ü
 }
 
 func isIdentPart(ch byte) bool {

@@ -15,20 +15,15 @@ import (
 // ---------------------------------------------------------------------------
 
 // isWrite reports whether executing the statement mutates the graph.
-func (p *parsedCypher) isWrite() bool {
-	return p.write != nil || p.merge != nil || p.read.mutates()
-}
+func (p *parsedCypher) isWrite() bool { return p.full != nil && p.full.writes }
 
 func (p *parsedCypher) explainOnly() bool {
-	switch {
-	case p.read != nil:
-		return p.read.Explain == ExplainOnly
-	case p.write != nil:
-		return p.write.Explain == ExplainOnly
-	case p.merge != nil:
-		return p.merge.Explain == ExplainOnly
-	}
-	return false
+	return p.full != nil && p.full.explain == ExplainOnly
+}
+
+// fast reports whether the specialised implementation runs the statement.
+func (p *parsedCypher) fast(db *DB, params map[string]any) bool {
+	return p.read != nil && !p.topK && !db.noFastReads && p.full.explain == ExplainNone && (!p.hasParams || fastParams(params))
 }
 
 // binding is what a statement needs from its execution: parameter values, and
@@ -47,19 +42,8 @@ func (p *parsedCypher) bind(db *DB, values map[string]any) (*parsedCypher, error
 		return p, nil // EXPLAIN can show a plan without values
 	}
 	params := binding{values: values, db: db}
-	out := &parsedCypher{}
-	var err error
-	switch {
-	case p.write != nil:
-		out.write = cloneCypherWrite(p.write)
-		err = resolveWriteParams(out.write, params)
-	case p.merge != nil:
-		out.merge = cloneCypherMerge(p.merge)
-		err = resolveMergeParams(out.merge, params)
-	default:
-		out.read = cloneCypherQuery(p.read)
-		err = resolveParams(out.read, params)
-	}
+	out := &parsedCypher{read: cloneCypherQuery(p.read)}
+	err := resolveParams(out.read, params)
 	if err != nil {
 		return nil, err
 	}
@@ -126,46 +110,6 @@ func normalizeParam(v any) any {
 	return v
 }
 
-func resolveWriteParams(w *CypherWrite, params binding) error {
-	if w.Match != nil {
-		if err := resolveParams(w.Match, params); err != nil {
-			return err
-		}
-	}
-	for i := range w.Creates {
-		pat := Pattern(w.Creates[i])
-		if err := resolvePatternParams(&pat, params); err != nil {
-			return err
-		}
-	}
-	return resolveReturnParams(w.Return, params)
-}
-
-func resolveMergeParams(m *CypherMerge, params binding) error {
-	if m.Match != nil {
-		if err := resolveParams(m.Match, params); err != nil {
-			return err
-		}
-	}
-	if err := resolvePropParams(m.Pattern.Props, params); err != nil {
-		return err
-	}
-	if r := m.Relationship; r != nil {
-		for _, props := range []map[string]any{r.From.Props, r.Rel.Props, r.To.Props} {
-			if err := resolvePropParams(props, params); err != nil {
-				return err
-			}
-		}
-	}
-	if err := resolveSetParams(m.OnCreateSet, params); err != nil {
-		return err
-	}
-	if err := resolveSetParams(m.OnMatchSet, params); err != nil {
-		return err
-	}
-	return resolveReturnParams(m.Return, params)
-}
-
 // resolveParams substitutes $param references in the AST with actual values.
 func resolveParams(q *CypherQuery, params binding) error {
 	if err := resolveMatchClauseParams(&q.Match, params); err != nil {
@@ -176,59 +120,12 @@ func resolveParams(q *CypherQuery, params binding) error {
 			return err
 		}
 	}
-	for i := range q.ExtraMatches {
-		if err := resolveMatchClauseParams(&q.ExtraMatches[i].Match, params); err != nil {
-			return err
-		}
-		if q.ExtraMatches[i].Where != nil {
-			if err := resolveExprParams(q.ExtraMatches[i].Where, params); err != nil {
-				return err
-			}
-		}
-	}
-	if q.OptionalMatch != nil {
-		if err := resolveMatchClauseParams(q.OptionalMatch, params); err != nil {
-			return err
-		}
-	}
-	if q.OptionalWhere != nil {
-		if err := resolveExprParams(q.OptionalWhere, params); err != nil {
-			return err
-		}
-	}
-	if err := resolveSetParams(q.Set, params); err != nil {
-		return err
-	}
 	zeroLimit, err := resolveRowCounts(&q.Skip, &q.SkipParam, &q.Limit, &q.LimitParam, params)
 	if err != nil {
 		return err
 	}
 	if zeroLimit {
 		q.ZeroLimit = true
-	}
-
-	// Resolve params in WITH clause.
-	if err := resolveWithParams(q.With, params); err != nil {
-		return err
-	}
-
-	// Resolve params in additional WITH stages.
-	for _, w := range q.ExtraWiths {
-		if err := resolveWithParams(w, params); err != nil {
-			return err
-		}
-	}
-	if q.UnionNext != nil {
-		if err := resolveParams(q.UnionNext, params); err != nil {
-			return err
-		}
-	}
-
-	// Resolve params in UNWIND.
-	if q.Unwind != nil {
-		if err := resolveExprParams(&q.Unwind.Expr, params); err != nil {
-			return err
-		}
 	}
 
 	// Resolve params in RETURN expressions and ORDER BY.
@@ -244,41 +141,7 @@ func resolveParams(q *CypherQuery, params binding) error {
 	return nil
 }
 
-func resolveWithParams(w *WithClause, params binding) error {
-	if w == nil {
-		return nil
-	}
-	zeroLimit, err := resolveRowCounts(&w.Skip, &w.SkipParam, &w.Limit, &w.LimitParam, params)
-	if err != nil {
-		return err
-	}
-	if zeroLimit {
-		w.dropRows()
-	}
-	for i := range w.Items {
-		if err := resolveExprParams(&w.Items[i].Expr, params); err != nil {
-			return err
-		}
-	}
-	if w.Where != nil {
-		if err := resolveExprParams(w.Where, params); err != nil {
-			return err
-		}
-	}
-	for i := range w.OrderBy {
-		if err := resolveExprParams(&w.OrderBy[i].Expr, params); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
 func resolveMatchClauseParams(mc *MatchClause, params binding) error {
-	for i := range mc.Parts {
-		if err := resolvePatternParams(&mc.Parts[i].Pattern, params); err != nil {
-			return err
-		}
-	}
 	return resolvePatternParams(&mc.Pattern, params)
 }
 
@@ -318,15 +181,6 @@ func resolvePropParams(props map[string]any, params binding) error {
 				return err
 			}
 			props[k] = val
-		}
-	}
-	return nil
-}
-
-func resolveSetParams(items []SetItem, params binding) error {
-	for i := range items {
-		if err := resolveExprParams(&items[i].Value, params); err != nil {
-			return err
 		}
 	}
 	return nil

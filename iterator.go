@@ -3,7 +3,6 @@ package graphdb
 import (
 	"context"
 	"fmt"
-	"sort"
 	"time"
 
 	bolt "github.com/mstrYoda/goraphdb/internal/bbolt"
@@ -67,6 +66,15 @@ func (db *DB) CypherStreamWithParams(ctx context.Context, query string, params m
 			return nil, fmt.Errorf("graphdb: CypherStream does not support write queries")
 		}
 		start := time.Now()
+		if !parsed.fast(db, params) {
+			ctx, cancel := db.governor.wrapContext(ctx)
+			defer cancel()
+			res, err := db.runParsed(ctx, query, parsed, params)
+			if err != nil {
+				return nil, err
+			}
+			return newSliceIterator(res.Columns, res.Rows), nil
+		}
 		bound, err := parsed.bind(db, params)
 		if err != nil {
 			db.observeQuery(ctx, query, parsed, start, 0, err)
@@ -88,52 +96,16 @@ func (db *DB) CypherStreamWithParams(ctx context.Context, query string, params m
 	})
 }
 
-// buildIterator constructs a RowIterator for the given parsed query.
-// For EXPLAIN-only queries, returns nil (caller should use Cypher() instead).
+// buildIterator returns an iterator for a statement that fastRead accepted.
 func (db *DB) buildIterator(ctx context.Context, q *CypherQuery) (RowIterator, error) {
-	// EXPLAIN/PROFILE queries don't stream — fall back to materialized.
-	if q.Explain != ExplainNone {
+	if q.hasRowPipeline() || q.Skip > 0 || q.ZeroLimit {
 		result, err := db.executeCypher(ctx, q)
 		if err != nil {
 			return nil, err
 		}
 		return newSliceIterator(result.Columns, result.Rows), nil
 	}
-
-	// OPTIONAL MATCH, row pipelines, multi-part/multi-stage MATCH, SKIP and
-	// LIMIT 0 fall back to materialized execution so they share full engine semantics.
-	if q.OptionalMatch != nil || q.hasRowPipeline() || q.Skip > 0 || q.ZeroLimit ||
-		len(q.Match.Parts) > 0 || len(q.ExtraMatches) > 0 || q.With != nil || q.Unwind != nil {
-		result, err := db.executeCypherNormal(ctx, q)
-		if err != nil {
-			return nil, err
-		}
-		return newSliceIterator(result.Columns, result.Rows), nil
-	}
-
-	pat := q.Match.Pattern
-
-	switch {
-	case len(pat.Nodes) == 1 && len(pat.Rels) == 0:
-		return db.buildNodeMatchIterator(ctx, q)
-
-	case len(pat.Nodes) == 2 && len(pat.Rels) == 1:
-		// For pattern matches, fall back to materialized for now.
-		// The scan-level streaming is already the biggest win (node match).
-		result, err := db.executeCypherNormal(ctx, q)
-		if err != nil {
-			return nil, err
-		}
-		return newSliceIterator(result.Columns, result.Rows), nil
-
-	default:
-		// Fixed chains and other executor-supported shapes materialize.
-		result, err := db.executeCypherNormal(ctx, q)
-		if err != nil {
-			return nil, err
-		}
-		return newSliceIterator(result.Columns, result.Rows), nil
-	}
+	return db.buildNodeMatchIterator(ctx, q)
 }
 
 // observedIterator records a streamed query when it is closed. The duration
@@ -152,6 +124,8 @@ func (it *observedIterator) Next() bool {
 	}
 	return ok
 }
+
+func (it *observedIterator) Row() map[string]any { return plainRow(it.RowIterator.Row()) }
 
 func (it *observedIterator) Close() {
 	if it.closed {
@@ -183,7 +157,7 @@ func (db *DB) buildNodeMatchIterator(ctx context.Context, q *CypherQuery) (RowIt
 
 	// If ORDER BY or row pipeline is present, materialize through the full engine.
 	if len(q.OrderBy) > 0 || q.hasRowPipeline() || q.Skip > 0 {
-		result, err := db.executeCypherNormal(ctx, q)
+		result, err := db.executeCypher(ctx, q)
 		if err != nil {
 			return nil, err
 		}
@@ -286,10 +260,6 @@ func (db *DB) newNodeScanIterator(ctx context.Context, q *CypherQuery, nodePat N
 
 	return it, nil
 }
-
-// errUseFallback is a sentinel to signal that the scan iterator should not
-// be used; the caller should use a pre-built slice iterator instead.
-var errUseFallback = fmt.Errorf("use fallback")
 
 func (it *nodeScanIterator) advanceShard() {
 	if it.shardIdx >= len(it.txs) {
@@ -463,59 +433,7 @@ func (it *sliceIterator) Close()            {} // no-op for materialized data
 // Must materialize all rows, sort, then iterate.
 // ---------------------------------------------------------------------------
 
-type sortedIterator struct {
-	inner *sliceIterator
-}
-
-func newSortedIterator(columns []string, rows []map[string]any, orderBy []OrderItem, limit int) *sortedIterator {
-	sort.SliceStable(rows, func(i, j int) bool {
-		for _, oi := range orderBy {
-			vi := evalRowExpr(&oi.Expr, rows[i])
-			vj := evalRowExpr(&oi.Expr, rows[j])
-			cmp := compareValues(vi, vj)
-			if oi.Desc {
-				cmp = -cmp
-			}
-			if cmp != 0 {
-				return cmp < 0
-			}
-		}
-		return false
-	})
-	if limit > 0 && len(rows) > limit {
-		rows = rows[:limit]
-	}
-	return &sortedIterator{inner: newSliceIterator(columns, rows)}
-}
-
-func (it *sortedIterator) Next() bool          { return it.inner.Next() }
-func (it *sortedIterator) Row() map[string]any { return it.inner.Row() }
-func (it *sortedIterator) Columns() []string   { return it.inner.Columns() }
-func (it *sortedIterator) Err() error          { return it.inner.Err() }
-func (it *sortedIterator) Close()              { it.inner.Close() }
-
 // ---------------------------------------------------------------------------
 // collectIterator — materializes a RowIterator into a CypherResult.
 // Used internally by Cypher() to maintain backward compatibility.
 // ---------------------------------------------------------------------------
-
-func collectIterator(iter RowIterator) (*CypherResult, error) {
-	defer iter.Close()
-
-	result := &CypherResult{
-		Columns: iter.Columns(),
-	}
-
-	for iter.Next() {
-		result.Rows = append(result.Rows, iter.Row())
-	}
-	if err := iter.Err(); err != nil {
-		return nil, err
-	}
-
-	if result.Rows == nil {
-		result.Rows = []map[string]any{}
-	}
-
-	return result, nil
-}

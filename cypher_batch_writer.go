@@ -29,6 +29,7 @@ const (
 	directOpAddEdge
 	directOpUpdateNode
 	directOpUpdateEdge
+	directOpAddLabels
 	directOpRemoveLabels
 	directOpSetVector
 	directOpDeleteNode
@@ -129,6 +130,11 @@ func (d *batchCypherWriter) updateEdge(id EdgeID, props Props) error {
 		return fmt.Errorf("graphdb: edge %d not found", id)
 	}
 	d.ops = append(d.ops, directWriteOp{kind: directOpUpdateEdge, edgeID: id, props: maps.Clone(props)})
+	return nil
+}
+
+func (d *batchCypherWriter) addLabels(id NodeID, labels []string) error {
+	d.ops = append(d.ops, directWriteOp{kind: directOpAddLabels, nodeID: id, labels: labels})
 	return nil
 }
 
@@ -357,6 +363,13 @@ func (db *DB) applyDirectWriteOp(tx *bolt.Tx, op *directWriteOp, stats *directWr
 
 	case directOpSetVector:
 		return setVectorInTx(tx, op.nodeID, op.label, op.vecData)
+
+	case directOpAddLabels:
+		if _, err := db.addLabelsInTx(tx, op.nodeID, op.labels); err != nil {
+			return err
+		}
+		stats.touched = append(stats.touched, op.nodeID)
+		stats.updatedNodes = append(stats.updatedNodes, op.nodeID)
 
 	case directOpRemoveLabels:
 		if _, err := db.removeLabelsInTx(tx, op.nodeID, op.labels); err != nil {

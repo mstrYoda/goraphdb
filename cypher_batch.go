@@ -24,6 +24,9 @@ func (w sharedBatchCypherWriter) updateNode(id NodeID, props Props) error {
 func (w sharedBatchCypherWriter) updateEdge(id EdgeID, props Props) error {
 	return w.b.updateEdge(id, props)
 }
+func (w sharedBatchCypherWriter) addLabels(id NodeID, labels []string) error {
+	return w.b.addLabels(id, labels)
+}
 func (w sharedBatchCypherWriter) removeLabels(id NodeID, labels []string) error {
 	return w.b.removeLabels(id, labels)
 }
@@ -85,7 +88,7 @@ func (db *DB) CypherBatchWithParams(ctx context.Context, queries []string, param
 		if err != nil {
 			return nil, err
 		}
-		merges = merges || parsed.merge != nil
+		merges = merges || parsed.full != nil && parsed.full.merges
 	}
 	if !merges {
 		return db.cypherBatchOnce(ctx, queries, params)

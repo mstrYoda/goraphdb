@@ -21,11 +21,17 @@ type cypherWriter interface {
 	addEdge(from, to NodeID, label string, props Props) (*Edge, error)
 	updateNode(id NodeID, props Props) error
 	updateEdge(id EdgeID, props Props) error
+	addLabels(id NodeID, labels []string) error
 	removeLabels(id NodeID, labels []string) error
 	setVector(id NodeID, property string, v Vector) error
 	deleteNode(id NodeID) error
 	deleteEdge(id EdgeID) error
 	commit() error
+}
+
+// atomicWrites reports whether a statement is stored in one step.
+func (db *DB) atomicWrites() bool {
+	return db.RaftMode() || len(db.shards) == 1 && db.wal == nil
 }
 
 func (db *DB) newCypherWriter(ctx context.Context) cypherWriter {
@@ -38,7 +44,7 @@ func (db *DB) newCypherWriter(ctx context.Context) cypherWriter {
 	// Single-shard standalone writes are buffered and committed atomically in
 	// one bbolt transaction. Multi-shard and replication-WAL modes retain the
 	// sequential direct writer (WAL ordering and cross-shard routing).
-	if len(db.shards) == 1 && db.wal == nil {
+	if db.atomicWrites() {
 		return db.newBatchCypherWriter(ctx)
 	}
 	return &directCypherWriter{w: db.Writer(ctx), db: db}
@@ -56,6 +62,9 @@ func (w raftCypherWriter) updateNode(id NodeID, props Props) error {
 	return w.b.updateNode(id, props, true)
 }
 func (w raftCypherWriter) updateEdge(id EdgeID, props Props) error { return w.b.updateEdge(id, props) }
+func (w raftCypherWriter) addLabels(id NodeID, labels []string) error {
+	return w.b.addLabels(id, labels)
+}
 func (w raftCypherWriter) removeLabels(id NodeID, labels []string) error {
 	return w.b.removeLabels(id, labels)
 }
@@ -110,6 +119,10 @@ func (d *directCypherWriter) updateNode(id NodeID, props Props) error {
 
 func (d *directCypherWriter) updateEdge(id EdgeID, props Props) error {
 	return d.w.UpdateEdge(id, props)
+}
+
+func (d *directCypherWriter) addLabels(id NodeID, labels []string) error {
+	return d.db.AddLabel(id, labels...)
 }
 
 func (d *directCypherWriter) removeLabels(id NodeID, labels []string) error {

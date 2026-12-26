@@ -87,34 +87,11 @@ func analyzeVarUsage(q *CypherQuery, varName string) cypherVarUsage {
 		}
 	}
 	walk(q.Where)
-	walk(q.OptionalWhere)
-	walkWith := func(w *WithClause) {
-		if w == nil {
-			return
-		}
-		for i := range w.Items {
-			walk(&w.Items[i].Expr)
-		}
-		walk(w.Where)
-		for i := range w.OrderBy {
-			walk(&w.OrderBy[i].Expr)
-		}
-	}
-	walkWith(q.With)
-	for _, w := range q.ExtraWiths {
-		walkWith(w)
-	}
-	if q.Unwind != nil {
-		walk(&q.Unwind.Expr)
-	}
 	for i := range q.Return.Items {
 		walk(&q.Return.Items[i].Expr)
 	}
 	for i := range q.OrderBy {
 		walk(&q.OrderBy[i].Expr)
-	}
-	for i := range q.Set {
-		walk(&q.Set[i].Value)
 	}
 	return u
 }
@@ -179,37 +156,7 @@ func varNeedsWholeNode(q *CypherQuery, varName string) bool {
 		}
 		return false
 	}
-	if walk(q.Where) || walk(q.OptionalWhere) {
-		return true
-	}
-	walkWith := func(w *WithClause) bool {
-		if w == nil {
-			return false
-		}
-		for i := range w.Items {
-			if walk(&w.Items[i].Expr) {
-				return true
-			}
-		}
-		if walk(w.Where) {
-			return true
-		}
-		for i := range w.OrderBy {
-			if walk(&w.OrderBy[i].Expr) {
-				return true
-			}
-		}
-		return false
-	}
-	if walkWith(q.With) {
-		return true
-	}
-	for _, w := range q.ExtraWiths {
-		if walkWith(w) {
-			return true
-		}
-	}
-	if q.Unwind != nil && walk(&q.Unwind.Expr) {
+	if walk(q.Where) {
 		return true
 	}
 	for i := range q.Return.Items {
@@ -219,16 +166,6 @@ func varNeedsWholeNode(q *CypherQuery, varName string) bool {
 	}
 	for i := range q.OrderBy {
 		if walk(&q.OrderBy[i].Expr) {
-			return true
-		}
-	}
-	for i := range q.Set {
-		if walk(&q.Set[i].Value) {
-			return true
-		}
-	}
-	for i := range q.ExtraMatches {
-		if walk(q.ExtraMatches[i].Where) {
 			return true
 		}
 	}

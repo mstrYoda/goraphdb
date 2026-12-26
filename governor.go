@@ -81,6 +81,21 @@ func (g *queryGovernor) checkRowCount(n int) error {
 // Panic Recovery
 // ---------------------------------------------------------------------------
 
+// safeExecuteResult is the generic version of safeExecute for functions that
+// return a value and an error (e.g., Cypher → *CypherResult, error).
+func safeExecuteResult[T any](fn func() (T, error)) (result T, err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			buf := make([]byte, 4096)
+			n := runtime.Stack(buf, false)
+			var zero T
+			result = zero
+			err = fmt.Errorf("%w: %v\n\nstack trace:\n%s", ErrQueryPanic, r, buf[:n])
+		}
+	}()
+	return fn()
+}
+
 // safeExecute runs fn inside a deferred recover() so that panics in query
 // execution are converted to errors instead of crashing the process.
 //
@@ -98,21 +113,6 @@ func safeExecute(fn func() error) (err error) {
 			// 4KB is enough for most stacks; runtime.Stack truncates if needed.
 			buf := make([]byte, 4096)
 			n := runtime.Stack(buf, false)
-			err = fmt.Errorf("%w: %v\n\nstack trace:\n%s", ErrQueryPanic, r, buf[:n])
-		}
-	}()
-	return fn()
-}
-
-// safeExecuteResult is the generic version of safeExecute for functions that
-// return a value and an error (e.g., Cypher → *CypherResult, error).
-func safeExecuteResult[T any](fn func() (T, error)) (result T, err error) {
-	defer func() {
-		if r := recover(); r != nil {
-			buf := make([]byte, 4096)
-			n := runtime.Stack(buf, false)
-			var zero T
-			result = zero
 			err = fmt.Errorf("%w: %v\n\nstack trace:\n%s", ErrQueryPanic, r, buf[:n])
 		}
 	}()

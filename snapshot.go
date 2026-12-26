@@ -239,12 +239,7 @@ func (s *Snapshot) CypherWithParams(ctx context.Context, query string, params ma
 			return nil, fmt.Errorf("graphdb: snapshot does not support write queries")
 		}
 		start := time.Now()
-		bound, err := parsed.bind(s.view, params)
-		if err != nil {
-			s.db.observeQuery(ctx, query, parsed, start, 0, err)
-			return nil, err
-		}
-		result, err := s.view.executeCypher(ctx, bound.read)
+		result, err := s.view.dispatchParsed(ctx, parsed, params)
 		rows := 0
 		if result != nil {
 			rows = len(result.Rows)

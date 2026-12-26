@@ -92,14 +92,14 @@ var mcpTools = []mcpTool{
 	},
 	{
 		Name: "query", Title: "Read with Cypher",
-		Description: "Run a Cypher statement that only reads, such as MATCH (p:Person)-[:KNOWS]->(f) WHERE p.name = $name RETURN f.name LIMIT 20. Return the properties you need and use LIMIT; long results are cut. search.text(n.prop, $words) in RETURN ranks by words. CALL, subqueries and regular expressions are not supported.",
+		Description: "Run a Cypher statement that only reads, such as MATCH (p:Person)-[:KNOWS]->(f) WHERE p.name = $name RETURN f.name LIMIT 20. Return the properties you need and use LIMIT; long results are cut. search.text(n.prop, $words) in RETURN ranks by words. CALL and date functions are not supported.",
 		InputSchema: json.RawMessage(schemaCypher),
 		Annotations: mcpAnnotations{ReadOnly: true, Idempotent: true},
 		role:        RoleRead, run: (*Server).mcpQuery,
 	},
 	{
 		Name: "write", Title: "Change data with Cypher",
-		Description: "Run a Cypher statement that changes data: CREATE, MERGE, SET, REMOVE or DELETE. Deleting a node also deletes its relationships. There is no undo.",
+		Description: "Run a Cypher statement that changes data: CREATE, MERGE, SET, REMOVE or DELETE. A node that has relationships needs DETACH DELETE, which deletes them too. There is no undo.",
 		InputSchema: json.RawMessage(schemaCypher),
 		Annotations: mcpAnnotations{Destructive: true},
 		role:        RoleWrite, run: (*Server).mcpWrite,

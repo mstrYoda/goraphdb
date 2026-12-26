@@ -28,6 +28,7 @@ const (
 	rangeTypeNumber byte = 0x10
 	rangeTypeString byte = 0x20
 	rangeTypeBool   byte = 0x30
+	rangeTypeOther  byte = 0x40 // lists, maps, NaN: only that there is one
 )
 
 // HasRangeIndex reports whether an ordered/range index exists for propName.
@@ -58,7 +59,7 @@ func encodeRangeValue(v any) ([]byte, bool) {
 		}
 		return out, true
 	}
-	if f, ok := toFloat64(v); ok && !math.IsNaN(f) && !math.IsInf(f, 0) {
+	if f, ok := toFloat64(v); ok && !math.IsNaN(f) {
 		bits := math.Float64bits(f)
 		if bits&(1<<63) != 0 {
 			bits = ^bits
@@ -96,7 +97,7 @@ func appendRangeValueBytes(dst []byte, val any) ([]byte, bool) {
 		return append(dst, 0), true
 	default:
 		f, ok := toFloat64(val)
-		if !ok || math.IsNaN(f) || math.IsInf(f, 0) {
+		if !ok || math.IsNaN(f) {
 			return dst, false
 		}
 		bits := math.Float64bits(f)
@@ -128,7 +129,7 @@ func appendRangeKeyValue(dst []byte, prefix []byte, val any, nodeID NodeID) ([]b
 	var ok bool
 	dst, ok = appendRangeValueBytes(dst, val)
 	if !ok {
-		return nil, false
+		dst = append(dst, rangeTypeOther)
 	}
 	var idb [8]byte
 	putNodeID(idb[:], nodeID)
@@ -146,7 +147,7 @@ func makeRangeKey(prefix, enc []byte, nodeID NodeID) []byte {
 func putRangeIndexEntry(tx *bolt.Tx, propName string, nodeID NodeID, val any) error {
 	enc, ok := encodeRangeValue(val)
 	if !ok {
-		return nil
+		enc = []byte{rangeTypeOther}
 	}
 	b := tx.Bucket(bucketIdxRange)
 	if b == nil {
@@ -158,7 +159,7 @@ func putRangeIndexEntry(tx *bolt.Tx, propName string, nodeID NodeID, val any) er
 func deleteRangeIndexEntry(tx *bolt.Tx, propName string, nodeID NodeID, val any) error {
 	enc, ok := encodeRangeValue(val)
 	if !ok {
-		return nil
+		enc = []byte{rangeTypeOther}
 	}
 	b := tx.Bucket(bucketIdxRange)
 	if b == nil {
