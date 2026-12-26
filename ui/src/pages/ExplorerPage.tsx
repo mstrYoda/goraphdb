@@ -108,7 +108,8 @@ function NodeView({ id, onSelect, onChanged }: { id: number; onSelect: (n: numbe
       if (await run(async () => api.cypher(`MATCH (n) WHERE id(n) = $id REMOVE n.${checkName(k, 'Property')}`, { id }), `Removed ${k}`)) done()
   }
   const remove = async () => {
-    const e = hood.data!.total_edges
+    // The page may not have reloaded since the last change; ask for the count now.
+    const e = await api.neighborhood(id).then((h) => h.total_edges, () => hood.data!.total_edges)
     if (await confirm({ title: `Delete ${nameOf(id, n.props)}?`, danger: true, action: 'Delete node', body: `Node ${id} and its ${e === 1 ? 'relationship' : `${count(e)} relationships`} are deleted. This cannot be undone.` }))
       if (await run(() => api.deleteNode(id), `Deleted node ${id}`)) { onSelect(null); onChanged() }
   }
