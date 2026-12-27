@@ -10,13 +10,14 @@ comparison is in
 `2026-12-20-further-optimizations-and-rerun.md`,
 `2026-12-20-competitor-recomparison-and-rerun.md`, `2026-12-19-next-steps-and-rerun.md`).
 
-## Current numbers: `2026-12-27-new-engine/`
+## Current numbers: `2026-12-27-group-commit/`
 
 Median of 3 rounds on the corrected harness (`<backend>.json`), the single
 rounds (`round-N/`) and the log. The report takes AGE's multi-hop reads from the
 longer run in `2026-12-23-params/age-reads-6s.json`.
-See [`the report`](../../docs/benchmarks/2026-12-27-new-engine.md).
-The run before, with the old Cypher engine, is in `2026-12-24-page-log/`.
+See [`the report`](../../docs/benchmarks/2026-12-27-group-commit.md).
+The runs before are in `2026-12-27-new-engine/` (before the change to group
+commit) and `2026-12-24-page-log/` (the old Cypher engine).
 
 ## Last run of the old harness
 

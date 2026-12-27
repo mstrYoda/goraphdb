@@ -1733,8 +1733,10 @@ go run ./examples/integrity/
 
 Latest full three-engine comparison (100k nodes / 550k edges, 4 CPUs / 4 GiB,
 median of 3 rounds, 16 clients, random keys):
-[`docs/benchmarks/2026-12-27-new-engine.md`](docs/benchmarks/2026-12-27-new-engine.md)
-(before the new Cypher engine:
+[`docs/benchmarks/2026-12-27-group-commit.md`](docs/benchmarks/2026-12-27-group-commit.md)
+(before commits waited for returning writers:
+[`2026-12-27-new-engine.md`](docs/benchmarks/2026-12-27-new-engine.md);
+before the new Cypher engine:
 [`2026-12-24-page-log-benchmark.md`](docs/benchmarks/2026-12-24-page-log-benchmark.md);
 before the page log:
 [`2026-12-23-corrected-benchmark.md`](docs/benchmarks/2026-12-23-corrected-benchmark.md);

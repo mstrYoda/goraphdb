@@ -15,14 +15,21 @@ import (
 	bolt "github.com/mstrYoda/goraphdb/internal/bbolt"
 )
 
-// Group commit note: concurrent durable writers are coalesced into one bbolt
-// transaction / fsync. Writers arriving while a commit is in flight queue up
-// naturally and are drained together by the next commit. A single active
-// writer commits immediately (no artificial quiet-window sleep: timer wakeups
-// in containers can overshoot by milliseconds); when several writers are
-// actively queued, a short runtime.Gosched spin lets stragglers join the batch
-// before the transaction opens.
-const groupCommitStragglerWait = 200 * time.Microsecond
+// Group commit: concurrent durable writers share one bbolt transaction and one
+// sync. Writers that arrive during a commit queue up for the next one, and
+// gatherWriters may wait up to this long (and never longer than most of a
+// commit) for the writers of the last commit to come back.
+const groupCommitWait = 500 * time.Microsecond
+
+// maxWriterYield limits yieldToWriters. It yields instead of sleeping because
+// timers in containers can fire milliseconds late.
+const maxWriterYield = 200 * time.Microsecond
+
+// minReturnRate is the share of writers that must come back in time for
+// gatherWriters to wait for them. Measured over HTTP with a 1 ms sync: 65% of
+// the writers that send one write after another do (95% once commits wait for
+// them), but at most 40% of those that pause 5 ms between writes.
+const minReturnRate = 0.55
 
 // ErrWriteQueueFull is returned when the write semaphore is full and the
 // caller's context expires before a slot becomes available. This signals
@@ -149,9 +156,19 @@ type shard struct {
 	commitQueue    []*commitRequest
 	commitQueueLen atomic.Int32
 	commitClosed   bool
+	commitWant     atomic.Int32 // queue length that ends gatherWriters; 0 = not waiting
 	commitWake     chan struct{}
 	commitStop     chan struct{}
 	commitDone     chan struct{}
+
+	// How the writers of the last commit behave, see gatherWriters. Guarded by
+	// commitMu.
+	released                       int           // writers whose commit finished last
+	releasedAt                     time.Time     // when it did
+	returnIn                       time.Duration // a writer that queues again within this time has returned
+	returned                       int           // how many of them have
+	recentReleased, recentReturned float64       // sums in which older commits fade
+	expect                         int           // writers to wait for
 }
 
 // commitRequest is one queued write callback awaiting a shared commit.
@@ -564,11 +581,16 @@ func (s *shard) enqueueCommit(fn func(tx *bolt.Tx) error) error {
 		return fmt.Errorf("graphdb: database is closed")
 	}
 	s.commitQueue = append(s.commitQueue, req)
-	s.commitQueueLen.Add(1)
+	if s.returned < s.released && time.Since(s.releasedAt) < s.returnIn {
+		s.returned++
+	}
+	n := s.commitQueueLen.Add(1)
 	s.commitMu.Unlock()
-	select {
-	case s.commitWake <- struct{}{}:
-	default:
+	if n >= s.commitWant.Load() {
+		select {
+		case s.commitWake <- struct{}{}:
+		default:
+		}
 	}
 	return <-req.done
 }
@@ -579,7 +601,7 @@ func (s *shard) commitLoop() {
 	for {
 		select {
 		case <-s.commitWake:
-			s.waitForStragglers()
+			s.gatherWriters()
 			batch := s.takeCommitQueue()
 			if len(batch) > 0 {
 				s.commitBatch(batch)
@@ -591,29 +613,82 @@ func (s *shard) commitLoop() {
 	}
 }
 
-// waitForStragglers briefly yields the processor so writers already active at
-// the same time can enqueue into this commit batch. It uses runtime.Gosched
-// with a monotonic deadline rather than a timer sleep, avoiding container
-// timer overshoot. With a single active writer it returns immediately, keeping
-// sequential write latency minimal.
-func (s *shard) waitForStragglers() {
+// gatherWriters waits a moment for the writers of the last commit to join the
+// next one. Without it the writers split into two halves: while one half waits
+// for its sync the other half queues, and the first half, whose answers are
+// still on their way, always comes too late for the next commit. Every write
+// then waits for two syncs and every sync carries half of them.
+//
+// Waiting only pays off if the writers do come back at once. noteCommit counts
+// that after every commit, also when nobody waits, so clients that pause
+// between their writes are not held up. A single writer never waits.
+func (s *shard) gatherWriters() {
 	if s.boltOpts != nil && s.boltOpts.NoSync {
+		return // nothing is gained by sharing a commit that does not sync
+	}
+	s.commitMu.Lock()
+	gather, want, until := s.writersReturn(), int32(s.expect), s.releasedAt.Add(s.returnIn)
+	s.commitMu.Unlock()
+	wait := time.Until(until)
+	if !gather || wait <= 0 {
+		s.yieldToWriters()
 		return
 	}
-	if len(s.writeSem) <= 1 || int(s.commitQueueLen.Load()) >= len(s.writeSem) {
+	if want <= 1 || s.commitQueueLen.Load() >= want {
 		return
 	}
-	deadline := time.Now().Add(groupCommitStragglerWait)
-	for {
-		active := len(s.writeSem)
-		if active <= 1 || int(s.commitQueueLen.Load()) >= active {
+	// enqueueCommit wakes us when the queue has reached commitWant.
+	s.commitWant.Store(want)
+	defer s.commitWant.Store(0)
+	timer := time.NewTimer(wait)
+	defer timer.Stop()
+	for s.commitQueueLen.Load() < want {
+		select {
+		case <-s.commitWake:
+			// Possibly a signal from before commitWant was set: check again.
+		case <-timer.C:
+			return
+		case <-s.commitStop:
 			return
 		}
-		if time.Now().After(deadline) {
+	}
+}
+
+// writersReturn reports whether most writers queue again right after their
+// commit. The caller holds commitMu.
+func (s *shard) writersReturn() bool {
+	return s.recentReturned >= minReturnRate*s.recentReleased
+}
+
+// yieldToWriters lets writers that already hold a write slot run, so they can
+// still join the commit that is about to start. It does not wait for clients.
+func (s *shard) yieldToWriters() {
+	deadline := time.Now().Add(maxWriterYield)
+	for {
+		active := len(s.writeSem)
+		if active <= 1 || int(s.commitQueueLen.Load()) >= active || time.Now().After(deadline) {
 			return
 		}
 		runtime.Gosched()
 	}
+}
+
+// noteCommit is called when n writers are about to get their answer after a
+// commit that took d. It decides whether the next commit waits for them.
+func (s *shard) noteCommit(n int, d time.Duration) {
+	s.commitMu.Lock()
+	if s.recentReleased == 0 {
+		s.recentReleased = 16 // do not judge by the first few writes
+	}
+	// One commit says little, because a writer that just happens to arrive now
+	// looks like one that returns. So this is an average of about 32 commits.
+	s.recentReleased += float64(s.released) - s.recentReleased/32
+	s.recentReturned += float64(s.returned) - s.recentReturned/32
+	s.released, s.returned = n, 0
+	s.releasedAt = time.Now()
+	s.returnIn = min(groupCommitWait, d*3/4)
+	s.expect = n + len(s.commitQueue)
+	s.commitMu.Unlock()
 }
 
 func (s *shard) takeCommitQueue() []*commitRequest {
@@ -671,6 +746,7 @@ func (s *shard) commitBatch(batch []*commitRequest) {
 			break
 		}
 		s.observeCommit(start, len(remaining))
+		s.noteCommit(len(remaining), time.Since(start))
 		for _, req := range remaining {
 			req.done <- nil
 		}

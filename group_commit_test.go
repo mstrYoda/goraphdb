@@ -1,9 +1,12 @@
 package graphdb
 
 import (
+	"context"
 	"errors"
 	"fmt"
+	"math/rand/v2"
 	"path/filepath"
+	"runtime"
 	"sync"
 	"testing"
 	"time"
@@ -206,5 +209,83 @@ func TestGroupCommit_ConcurrentDurableWritesPersist(t *testing.T) {
 	defer reopened.Close()
 	if got := reopened.NodeCount(); got != uint64(total) {
 		t.Fatalf("reopened node count = %d, want %d", got, total)
+	}
+}
+
+// runWriters lets several writers write one after another. Every commit takes at
+// least 2 ms, whatever the disk does, and pause runs between two writes of a
+// writer. It returns the writers per commit, without the first half in which
+// the shard still learns how they behave.
+func runWriters(t *testing.T, s *shard, writers, writes int, pause func()) float64 {
+	t.Helper()
+	var last *bolt.Tx // only used inside commits, which never overlap
+	write := func(tx *bolt.Tx) error {
+		if tx != last {
+			last = tx
+			time.Sleep(2 * time.Millisecond)
+		}
+		return nil
+	}
+	var commits uint64
+	for half := range 2 {
+		s.commitBatchCount.Store(0)
+		var wg sync.WaitGroup
+		for range writers {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for range writes / 2 {
+					if err := s.writeUpdate(context.Background(), write); err != nil {
+						t.Error(err)
+						return
+					}
+					pause()
+				}
+			}()
+		}
+		wg.Wait()
+		if half == 1 {
+			commits = s.commitBatchCount.Load()
+		}
+	}
+	return float64(writers*(writes/2)) / float64(commits)
+}
+
+func syncedShard(t *testing.T) *shard {
+	opts := DefaultOptions()
+	opts.ShardCount = 1
+	opts.NoSync = false
+	return testDB(t, opts).primaryShard()
+}
+
+// Clients that write one after another must share their commits. They used to
+// split into two halves that took turns, because a client's next write arrives
+// a network round trip after its last commit.
+func TestGroupCommit_SteadyWritersShareCommits(t *testing.T) {
+	roundTrip := func() {
+		for start := time.Now(); time.Since(start) < 100*time.Microsecond; {
+			runtime.Gosched()
+		}
+	}
+	const writers = 8
+	// The machine may be busy: try again before calling it broken.
+	var got float64
+	for range 3 {
+		s := syncedShard(t)
+		if got = runWriters(t, s, writers, 160, roundTrip); got >= writers*0.75 {
+			return
+		}
+	}
+	t.Fatalf("%.1f of %d writers per commit, want nearly all", got, writers)
+}
+
+// Clients that do something else between their writes must not be waited for.
+func TestGroupCommit_DoesNotWaitForPausingWriters(t *testing.T) {
+	s := syncedShard(t)
+	runWriters(t, s, 4, 80, func() { time.Sleep(time.Duration(5+rand.IntN(10)) * time.Millisecond) })
+	s.commitMu.Lock()
+	defer s.commitMu.Unlock()
+	if s.writersReturn() {
+		t.Fatalf("commits wait for writers that pause: %.1f of %.1f came back in time", s.recentReturned, s.recentReleased)
 	}
 }
