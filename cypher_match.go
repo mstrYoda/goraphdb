@@ -37,6 +37,7 @@ type qRel struct {
 	min, max int
 	props    []qProp // of every relationship of a variable length
 	load     bool
+	unread   bool // variable length: nothing refers to its relationships
 	use      *cyUse
 	shortest bool
 	all      bool
@@ -203,6 +204,7 @@ func (c *cyCompiler) match(paths []cyPath, where *ex, scope *cyScope, merge bool
 			}
 			q := qRel{name: r.name, slot: v.slot, bound: bound, from: ids[i], to: ids[i+1], dir: r.dir, types: r.types,
 				varLen: kind == 'l', min: r.min, max: r.max, load: r.name != "", use: v.use, shortest: p.shortest, all: p.all, path: -1}
+			q.unread = q.varLen && !p.shortest && r.name == "" && p.name == "" && r.props == nil
 			switch {
 			case r.props == nil:
 			case q.varLen:
@@ -240,6 +242,7 @@ func (c *cyCompiler) match(paths []cyPath, where *ex, scope *cyScope, merge bool
 			for _, i := range ids {
 				v.use.parts = append(v.use.parts, m.nodes[i].use)
 				m.nodes[i].load = true
+				m.nodes[i].use.kept = true
 			}
 			for _, i := range rels {
 				v.use.parts = append(v.use.parts, m.rels[i].use)
@@ -664,7 +667,7 @@ func (mt *matcher) run(row []any, emit func() error) error {
 // the nodes.
 func (mt *matcher) scanAhead(s *matchStep) (handled bool, err error) {
 	v, q := mt.x.view, &mt.m.nodes[s.node]
-	if v.writes || s.how != "label" && s.how != "all" || !q.load || q.use == nil {
+	if v.writes || v.db.plainReads || s.how != "label" && s.how != "all" || !q.load || q.use == nil {
 		return false, nil
 	}
 	all := q.use.all
@@ -676,34 +679,40 @@ func (mt *matcher) scanAhead(s *matchStep) (handled bool, err error) {
 	} else if len(props) == 0 && !labels {
 		return false, nil
 	}
+	// Without rows that keep a node, the next block uses the same objects.
+	reuse := !all && !q.use.kept
 	var ids []NodeID
+	var nodes []Node
+	var found []bool
 	size := 256
 	flush := func() error {
-		nodes := make([]*Node, len(ids))
+		if n := len(ids); !reuse || cap(nodes) < n {
+			nodes, found = make([]Node, n), make([]bool, n)
+		} else {
+			nodes, found = nodes[:n], found[:n]
+		}
 		err := inParallel(len(ids), func(from, to int) error {
 			readers := make([]*txReader, len(v.db.shards))
+			ordered := make([]*orderedNodeLookup, len(v.db.shards)) // the IDs of a shard ascend
 			for i := from; i < to; i++ {
 				sh := slices.Index(v.db.shards, v.db.shardFor(ids[i]))
 				if readers[sh] == nil {
 					readers[sh] = newTxReader(v.txs[sh])
+					ordered[sh] = newOrderedNodeLookup(v.txs[sh].Bucket(bucketNodes))
 				}
-				r := readers[sh]
-				if r.nodeData(ids[i]) == nil {
-					continue
-				}
-				n, err := r.node(ids[i], all || len(props) > 0, labels, props)
-				if err != nil {
+				var err error
+				if found[i], err = readers[sh].fill(ordered[sh].get(ids[i]), &nodes[i], ids[i], all || len(props) > 0, labels, props); err != nil {
 					return err
 				}
-				nodes[i] = n
 			}
 			return nil
 		})
 		if err != nil {
 			return err
 		}
-		for i, n := range nodes {
-			if n == nil || labels && !q.labels.match(n.hasLabel) {
+		for i := range nodes {
+			n := &nodes[i]
+			if !found[i] || labels && !q.labels.match(n.hasLabel) {
 				continue
 			}
 			mt.ids[s.node], mt.row[q.slot] = ids[i], n
@@ -716,7 +725,7 @@ func (mt *matcher) scanAhead(s *matchStep) (handled bool, err error) {
 				return err
 			}
 		}
-		ids, size = ids[:0], min(2*size, 8192)
+		ids, size = ids[:0], min(2*size, 4096)
 		return mt.x.ctx.Err()
 	}
 	for i := range v.db.shards { // open the transactions
@@ -802,11 +811,13 @@ func (mt *matcher) step(k int) error {
 			if ok, err := mt.bindIf(!end, to, at); !ok {
 				return err
 			}
-			hops = slices.Clone(hops)
-			if s.reverse {
-				slices.Reverse(hops)
+			if !r.unread {
+				hops = slices.Clone(hops)
+				if s.reverse {
+					slices.Reverse(hops)
+				}
+				mt.setHops(s.rel, hops)
 			}
-			mt.setHops(s.rel, hops)
 			if ok, err := mt.check(s.conds); !ok {
 				return err
 			}
@@ -932,8 +943,14 @@ func (mt *matcher) follow(p *PathValue, hops []*Edge, use *cyUse) {
 
 const maxHops = 100_000
 
+// someEdge stands for the relationships that nobody reads.
+var someEdge = &Edge{}
+
 // allowed loads a relationship of a variable length and checks its properties.
 func (mt *matcher) allowed(r *qRel, a adjEntry) (*Edge, error) {
+	if r.unread {
+		return someEdge, nil
+	}
 	if !r.load {
 		return &Edge{ID: a.edge, From: a.from, To: a.to, Label: a.label}, nil
 	}

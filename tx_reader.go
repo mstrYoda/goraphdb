@@ -152,10 +152,40 @@ func (r *txReader) nodeInto(id NodeID, needProps, needLabels bool, projectProps 
 	if needLabels {
 		if ldata := r.labelData(id); ldata != nil {
 			_ = msgpack.Unmarshal(ldata, &labels)
+		} else {
+			labels = nil // not those of the node before
 		}
 		dst.Labels = labels
 	}
 	return dst, props, nil
+}
+
+// fill decodes a node's data into n and reuses the map of its properties. It
+// reports false if there is no such node.
+func (r *txReader) fill(data []byte, n *Node, id NodeID, needProps, needLabels bool, wanted map[string]bool) (bool, error) {
+	if data == nil {
+		return false, nil
+	}
+	props := n.Props
+	*n = Node{ID: id}
+	if needProps {
+		var err error
+		if wanted != nil {
+			props, err = decodePropsSelectiveInto(data, wanted, props)
+		} else {
+			props, err = decodeProps(data)
+		}
+		if err != nil {
+			return false, err
+		}
+		n.Props = props
+	}
+	if needLabels {
+		if data := r.labelData(id); data != nil {
+			_ = msgpack.Unmarshal(data, &n.Labels)
+		}
+	}
+	return true, nil
 }
 
 // forEachAdj iterates a node's adjacency entries using cached bucket cursors.

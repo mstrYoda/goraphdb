@@ -119,9 +119,30 @@ func compileStatement(q *cyQuery) (*cyStatement, error) {
 		} else if !slices.Equal(cols, c.st.columns) {
 			return nil, fmt.Errorf("cypher: all parts of a UNION must return the same columns: %v and %v", c.st.columns, cols)
 		}
+		streamGroups(ops)
 		c.st.parts = append(c.st.parts, cyPart{ops: ops, frame: frame})
 	}
 	return c.st, nil
+}
+
+// streamGroups finds the first grouping of a chain. Its groups can end early if the
+// MATCH at the start scans the nodes that it groups by.
+func streamGroups(ops []cyOp) {
+	first, ok := ops[0].(*cyMatch)
+	if !ok {
+		return
+	}
+	for _, op := range ops[1:] {
+		switch op := op.(type) {
+		case *cyMatch, *cyUnwind: // keep the order of the rows
+			continue
+		case *cyProject:
+			if op.grouped && op.rank == nil {
+				op.first = first
+			}
+		}
+		return
+	}
 }
 
 // clauses compiles a chain of clauses. The columns are nil without RETURN.
@@ -255,6 +276,8 @@ type cyProject struct {
 	keys    []evalFn
 	aggs    []cyAgg
 	group   *cyFrame
+	nodes   []int    // slots of the keys that are nodes
+	first   *cyMatch // see streamGroups
 
 	distinct    bool // of the result rows, after grouping
 	skip, limit evalFn
@@ -324,6 +347,7 @@ func (c *cyCompiler) projection(cl *cyClause, scope *cyScope) (cyOp, *cyScope, e
 		if from, ok := scope.vars[it.expr.name]; ok && it.expr.kind == exVar {
 			v := next.define(it.name, from.kind)
 			v.use, v.score = from.use, from.score
+			v.use.kept = true
 			next.vars[it.name] = v
 		} else {
 			v := next.define(it.name, 0)
@@ -356,7 +380,10 @@ func (c *cyCompiler) projection(cl *cyClause, scope *cyScope) (cyOp, *cyScope, e
 			}
 		}
 		if len(r.calls) > 0 {
-			p.rank = r
+			p.rank = r // collects the rows
+			for _, v := range scope.vars {
+				v.use.kept = true
+			}
 		}
 	}
 	p.distinct = cl.distinct && p.grouped
@@ -380,6 +407,9 @@ func (c *cyCompiler) projection(cl *cyClause, scope *cyScope) (cyOp, *cyScope, e
 			f, err := column(it.expr, scope)
 			if err != nil {
 				return nil, nil, err
+			}
+			if v := scope.vars[it.expr.name]; it.expr.kind == exVar && v.kind == 'n' {
+				p.nodes = append(p.nodes, v.slot)
 			}
 			g.keys[it.expr.text] = len(p.keys)
 			p.keys = append(p.keys, f)
@@ -622,28 +652,37 @@ func (p *cyProject) project(x *cyExec, next cySink) cySink {
 	}
 
 	var rows []cyOut
-	sorted := func() {
-		slices.SortStableFunc(rows, func(a, b cyOut) int {
-			for i := range a.keys {
-				c := orderValues(a.keys[i], b.keys[i])
-				if p.score[i] {
-					c = orderScores(a.keys[i], b.keys[i])
-				}
-				if c != 0 {
-					if p.desc[i] {
-						return -c
-					}
-					return c
-				}
+	compare := func(a, b []any) int {
+		for i := range a {
+			c := orderValues(a[i], b[i])
+			if p.score[i] {
+				c = orderScores(a[i], b[i])
 			}
-			return 0
-		})
+			if c != 0 {
+				if p.desc[i] {
+					return -c
+				}
+				return c
+			}
+		}
+		return 0
 	}
+	sorted := func() {
+		slices.SortStableFunc(rows, func(a, b cyOut) int { return compare(a.keys, b.keys) })
+	}
+	// With ORDER BY and LIMIT most rows cannot be in the result. They are computed
+	// in spare and compared with the keys of the last row that still can.
+	top := limit > 0 && len(p.order) > 0 && !p.distinct && !x.db.plainReads
+	var spare cyOut
+	var last []any
 	project := func(from []any) error {
 		if err := x.tick(); err != nil {
 			return err
 		}
-		out := cyOut{row: make([]any, max(p.out.size, len(p.items)))}
+		out := spare
+		if out.row == nil {
+			out.row = make([]any, max(p.out.size, len(p.items)))
+		}
 		var err error
 		for i, f := range p.items {
 			if out.row[i], err = f(x, from); err != nil {
@@ -658,19 +697,27 @@ func (p *cyProject) project(x *cyExec, next cySink) cySink {
 		if len(p.order) == 0 && !p.distinct {
 			return deliver(out.row)
 		}
-		out.keys = make([]any, len(p.order))
+		if out.keys == nil {
+			out.keys = make([]any, len(p.order))
+		}
 		for i, f := range p.order {
 			if out.keys[i], err = f(x, from); err != nil {
 				return err
 			}
 		}
+		if spare = (cyOut{}); last != nil && compare(out.keys, last) >= 0 {
+			clear(out.row)
+			spare = out
+			return nil
+		}
 		rows = append(rows, out)
-		if limit >= 0 && !p.distinct {
+		if top {
 			// Only the first skip+limit rows can be in the result.
 			if keep := skip + limit; int64(len(rows)) > 2*keep+1000 {
 				sorted()
 				clear(rows[keep:])
 				rows = rows[:keep]
+				last = rows[keep-1].keys
 			}
 		}
 		return x.checkRows(len(rows))
@@ -729,10 +776,48 @@ func (p *cyProject) project(x *cyExec, next cySink) cySink {
 		return g
 	}
 	keyBuf, keys := []byte(nil), make([]any, len(p.keys))
+	// emit projects the groups so far.
+	ended := false
+	emit := func() error {
+		if ended {
+			return errStop
+		}
+		row := make([]any, p.group.size)
+		for _, g := range order {
+			copy(row, g.keys)
+			for i := range p.aggs {
+				v, err := g.aggs[i].result(&p.aggs[i])
+				if err != nil {
+					return err
+				}
+				row[len(g.keys)+i] = v
+			}
+			if err := project(row); err != nil {
+				ended = err == errStop
+				return err
+			}
+		}
+		return nil
+	}
+	by, at := p.scanned(x), NodeID(0)
 	return cySink{
 		row: func(row []any) error {
 			if err := x.tick(); err != nil {
 				return err
+			}
+			if by >= 0 {
+				// The scan went on to another node: no group gets more rows.
+				if n, ok := row[by].(*Node); ok && n.ID != at {
+					if setup != nil {
+						return setup
+					}
+					if err := emit(); err != nil {
+						return err
+					}
+					clear(groups)
+					clear(order)
+					order, at = order[:0], n.ID
+				}
 			}
 			keyBuf = keyBuf[:0]
 			for i, f := range p.keys {
@@ -764,25 +849,26 @@ func (p *cyProject) project(x *cyExec, next cySink) cySink {
 			if len(order) == 0 && len(p.keys) == 0 {
 				open(nil) // count(*) of nothing is 0
 			}
-			row := make([]any, p.group.size)
-			for _, g := range order {
-				copy(row, g.keys)
-				for i := range p.aggs {
-					v, err := g.aggs[i].result(&p.aggs[i])
-					if err != nil {
-						return err
-					}
-					row[len(g.keys)+i] = v
-				}
-				if err := project(row); err == errStop {
-					break
-				} else if err != nil {
-					return err
-				}
+			if err := emit(); err != nil && err != errStop {
+				return err
 			}
 			return finish()
 		},
 	}
+}
+
+// scanned returns the slot of the node that a grouping can end its groups with, or
+// -1. The rows of one node of the first scan follow each other.
+func (p *cyProject) scanned(x *cyExec) int {
+	if p.first == nil || x.st.writes || x.db.plainReads || len(p.nodes) == 0 {
+		return -1
+	}
+	if s := x.plan(p.first).steps; len(s) > 0 && s[0].rel < 0 {
+		if slot := p.first.nodes[s[0].node].slot; slices.Contains(p.nodes, slot) {
+			return slot
+		}
+	}
+	return -1
 }
 
 // ---------------- running -------------------------------------------------

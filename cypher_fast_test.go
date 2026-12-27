@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"math"
 	"math/rand"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -299,6 +300,88 @@ func TestScanAheadKeepsRowsAndOrder(t *testing.T) {
 				if !slices.Equal(got, ids) {
 					t.Fatalf("%d shards, %s: wrong rows or order", shards, text)
 				}
+			}
+		}
+	}
+}
+
+// Reused nodes, groups that end early and top-k must not change a result.
+func TestShortcutsKeepResults(t *testing.T) {
+	for _, shards := range []int{1, 3} {
+		opts := DefaultOptions()
+		opts.ShardCount = shards
+		db, err := Open(t.TempDir(), opts)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer db.Close()
+		db.noFastReads = true
+		// Blocks grow to 4,096 nodes; only later ones reuse the objects of another.
+		mustCypher(t, db, `UNWIND range(0, 9999) AS i CREATE (n:A {i: i, g: i % 7, t: "text " + toString(i % 11), tags: [i, i + 1]}) FOREACH (x IN CASE WHEN i % 3 = 0 THEN [1] ELSE [] END | SET n:B) FOREACH (x IN CASE WHEN i % 5 = 0 THEN [1] ELSE [] END | SET n.rare = i)`)
+		if err := db.CreateIndex("i"); err != nil {
+			t.Fatal(err)
+		}
+		mustCypher(t, db, `MATCH (a:A) WHERE a.i < 1500 UNWIND [1, 2, 7] AS d MATCH (b:A {i: a.i + d}) CREATE (a)-[:R {d: d}]->(b)`)
+		mustCypher(t, db, `MATCH (a:A {i: 5}) CREATE (a)-[:R {d: 0}]->(a)`)
+		for _, q := range []string{
+			// rows that keep a node
+			`MATCH (n:A) WITH n ORDER BY n.g, n.i LIMIT 700 RETURN n.i, n.t, n.rare`,
+			`MATCH (n:A) WITH n AS m ORDER BY m.i DESC RETURN m.i, m.tags`,
+			`MATCH (n:A) WITH n, n.g AS g WHERE g = 3 RETURN n.i, g ORDER BY n.i`,
+			`MATCH (n:A) WITH * ORDER BY n.i SKIP 9500 RETURN n.i, labels(n)`,
+			`MATCH (n:A) WITH collect(n) AS l UNWIND l AS n RETURN n.i, n.t ORDER BY n.i`,
+			`MATCH p = (n:A) WITH p, n.g AS g ORDER BY g, id(n) RETURN [x IN nodes(p) | x.i] AS l`,
+			`MATCH p = (n:A)-[:R]->(m) WITH p ORDER BY length(p) RETURN [x IN nodes(p) | x.i] AS l`,
+			`MATCH (n:A) RETURN n.i, search.text(n.t, "10") AS s ORDER BY s DESC, n.i LIMIT 20`,
+			`MATCH (n:A) WITH n.g AS g, collect(n.i) AS l RETURN g, size(l), l[0], l[-1]`,
+			`MATCH (n:A) WITH n.g AS g, collect(n.tags) AS l RETURN g, l[3], l[200]`,
+			`MATCH (n:A) WHERE EXISTS { MATCH (n)-[:R]->(m) WHERE m.g = 2 } RETURN n.i, n.rare`,
+			`MATCH (n:A) RETURN DISTINCT labels(n) AS l, n.rare IS NULL AS r`,
+			`MATCH (a:A), (b:B) WHERE a.i = b.i + 1 AND b.i < 40 RETURN a.i, b.i`,
+			// groups of a scanned node
+			`MATCH (n:A)-[:R]->(m) WITH n, count(m) AS c WHERE c >= 3 RETURN n.i, c`,
+			`MATCH (n:A)-[:R]->(m) WITH n, count(m) AS c WHERE c >= 3 RETURN n.i, c LIMIT 13`,
+			`MATCH (n:A)-[r:R]->(m) WITH n, r.d % 2 AS odd, collect(m.i) AS l RETURN n.i, odd, l SKIP 9 LIMIT 40`,
+			`MATCH (n:A) OPTIONAL MATCH (n)-[:R]->(m) WITH n, count(m) AS c RETURN n.i, c SKIP 1490 LIMIT 30`,
+			`MATCH (n:A)-[:R]->(m) WITH m, count(n) AS c RETURN m.i, c ORDER BY c DESC, m.i LIMIT 30`,
+			`MATCH (n:A)-[:R]->(m) WITH DISTINCT n RETURN n.i LIMIT 17`,
+			`MATCH (n:A)-[:R]->(m)-[:R]->(o) WITH n, count(DISTINCT o) AS c, max(o.i) AS x RETURN n.i, c, x`,
+			`MATCH (n:A)-[:R]->(m) WITH n, count(*) AS c WITH c, count(*) AS k RETURN c, k`,
+			`MATCH (n:A) UNWIND n.tags AS t WITH n, sum(t) AS s RETURN n.i, s LIMIT 11`,
+			`OPTIONAL MATCH (n:Nothing) WITH n, count(*) AS c RETURN n, c`,
+			`MATCH (n:Nothing) WITH n, count(*) AS c RETURN n, c`,
+			`MATCH (n:A) WITH n, count(*) AS c RETURN sum(c) AS s`,
+			// top-k: many ties, and rows that WHERE drops afterwards
+			`MATCH (n:A) RETURN n.i, n.g ORDER BY n.g LIMIT 10`,
+			`MATCH (n:A) RETURN n.i, n.g ORDER BY n.g DESC, n.t SKIP 30 LIMIT 25`,
+			`MATCH (n:A) RETURN n.i, n.rare ORDER BY n.rare DESC, n.i LIMIT 2500`,
+			`MATCH (n:A) RETURN n.rare AS r ORDER BY r LIMIT 5`,
+			`MATCH (n:A) WITH n.i AS i ORDER BY i % 100, i LIMIT 50 WHERE i > 1000 RETURN i`,
+			`MATCH (n:A) WITH n.i AS i ORDER BY i DESC LIMIT 50 WHERE n.g = 2 RETURN i`,
+			`UNWIND range(3000, 1, -1) AS x RETURN x ORDER BY x LIMIT 3`,
+			// relationships that nobody reads
+			`MATCH (n:A {i: 3})-[:R*1..3]->(m) RETURN m.i`,
+			`MATCH (n:A {i: 5})-[:R*2..2]->(m) RETURN m.i`,
+			`MATCH (n:A {i: 5})-[:R*0..2]-(m)-[:R]->(o) RETURN m.i, o.i`,
+			`MATCH (m)<-[:R*1..2]-(n:A {i: 9}) RETURN count(*) AS c`,
+			`MATCH (n:A {i: 3})-[r:R*1..2]->(m) RETURN m.i, [x IN r | x.d] AS d`,
+			`MATCH p = (n:A {i: 3})-[:R*1..2]->(m) RETURN length(p), [x IN relationships(p) | x.d] AS d`,
+		} {
+			run := func(plain bool) *CypherResult {
+				db.plainReads = plain
+				res, err := db.Cypher(context.Background(), q)
+				if err != nil {
+					t.Fatal(q, err)
+				}
+				return res
+			}
+			got, want := run(false), run(true)
+			if !reflect.DeepEqual(got.Rows, want.Rows) {
+				t.Errorf("%d shards, %s:\n%d rows, plain %d rows; first %v, plain %v", shards, q, len(got.Rows), len(want.Rows),
+					got.Rows[:min(3, len(got.Rows))], want.Rows[:min(3, len(want.Rows))])
+			}
+			if len(want.Rows) == 0 && !strings.Contains(q, "Nothing") {
+				t.Errorf("%s: no rows, the test compares nothing", q)
 			}
 		}
 	}

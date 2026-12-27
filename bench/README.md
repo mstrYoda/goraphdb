@@ -23,9 +23,9 @@ canonical offline import path, builds equivalent indexes, and then measures:
 
 ## Results
 
-The current numbers are in `bench/results/2026-12-24-page-log/` (median of 3 rounds,
+The current numbers are in `bench/results/2026-12-27-new-engine/` (median of 3 rounds,
 `ROUNDS=3 WARMUP=1s DURATION=2s CONCURRENCY=16`), analysed in
-[`docs/benchmarks/2026-12-24-page-log-benchmark.md`](../docs/benchmarks/2026-12-24-page-log-benchmark.md).
+[`docs/benchmarks/2026-12-27-new-engine.md`](../docs/benchmarks/2026-12-27-new-engine.md).
 The files below are from the last run of the old harness, whose writes are not comparable; previous rounds are preserved in dated `bench/results/2026-*/`
 archive directories (see `results/README.md`):
 

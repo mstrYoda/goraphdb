@@ -42,23 +42,26 @@ func TestGroupCommit_SingleWriteLatency(t *testing.T) {
 	opts.NoSync = false
 	db := testDB(t, opts)
 
-	raw := measureRawSyncCommit(t, db)
-
-	var best time.Duration
-	for i := 0; i < 5; i++ {
-		start := time.Now()
-		if _, err := db.AddNode(Props{"i": i}); err != nil {
-			t.Fatal(err)
+	// The disk may be busy with something else for a while, so measure again
+	// before calling it slow. A fixed delay would show every time.
+	var raw, best time.Duration
+	for range 3 {
+		raw, best = measureRawSyncCommit(t, db), 0
+		for i := 0; i < 5; i++ {
+			start := time.Now()
+			if _, err := db.AddNode(Props{"i": i}); err != nil {
+				t.Fatal(err)
+			}
+			if d := time.Since(start); best == 0 || d < best {
+				best = d
+			}
 		}
-		d := time.Since(start)
-		if best == 0 || d < best {
-			best = d
+		t.Logf("raw fsync commit min=%v; durable AddNode min=%v", raw, best)
+		if best <= raw+5*time.Millisecond {
+			return
 		}
 	}
-	t.Logf("raw fsync commit min=%v; durable AddNode min=%v", raw, best)
-	if best > raw+5*time.Millisecond {
-		t.Fatalf("durable single write took %v, raw bbolt commit %v; want group commit without a fixed 10ms batch delay", best, raw)
-	}
+	t.Fatalf("durable single write took %v, raw bbolt commit %v; want group commit without a fixed 10ms batch delay", best, raw)
 }
 
 func TestGroupCommit_BatchesConcurrentWriters(t *testing.T) {

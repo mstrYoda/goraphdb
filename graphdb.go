@@ -53,6 +53,7 @@ type DB struct {
 	lookupCache atomic.Pointer[lookupCache]
 
 	noFastReads bool // tests: always use the statement compiler
+	plainReads  bool // tests: no reused nodes, early groups or top-k
 	mergeLocks  mergeLocks
 
 	// writeOrder serializes "commit to bbolt + append to WAL" for every

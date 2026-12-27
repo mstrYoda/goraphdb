@@ -16,6 +16,7 @@ import (
 type cyUse struct {
 	all    bool
 	labels bool
+	kept   bool // rows that outlive the match hold it: a scan must not reuse it
 	props  map[string]bool
 	parts  []*cyUse // of a path: its nodes and relationships
 }

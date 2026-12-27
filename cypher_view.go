@@ -215,7 +215,7 @@ func (v *cyView) adjacent(id NodeID, dir Direction, types *labelExpr, fn func(ad
 	}
 	for i := 0; i < len(list); i++ {
 		a := list[i]
-		if types != nil && !types.match(func(t string) bool { return t == a.label }) {
+		if types != nil && !types.isOnly(a.label) && (types.op == 0 || !types.match(func(t string) bool { return t == a.label })) {
 			continue
 		}
 		if v.writes && v.goneEdges[a.edge] != nil {
