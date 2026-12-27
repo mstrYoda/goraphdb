@@ -110,6 +110,40 @@ and were not measured here.
 4 CPUs / 4 GiB each, 100k nodes / 550k edges, random keys, parameters everywhere,
 strict durability, median of 3 rounds on fresh volumes.
 
+### Queries
+
+Every engine gets the same query text and parameters. AGE runs it through its
+`cypher()` function.
+
+**Reads**
+
+| Name | Query |
+| --- | --- |
+| `point_name` | `MATCH (p:Person {name: $name}) RETURN p.name` |
+| `point_id` | `MATCH (p:Person {id: $id}) RETURN p.name` |
+| `where_name` | `MATCH (p:Person) WHERE p.name = $name RETURN p.name` |
+| `one_hop` | `MATCH (p:Person {name: $name})-[:FOLLOWS]->(f) RETURN f.name LIMIT 20` |
+| `two_hop` | `MATCH (p:Person {name: $name})-[:FOLLOWS*2..2]->(x) RETURN x.name LIMIT 50` |
+| `three_hop` | `MATCH (a:Person {name: $name})-[:FOLLOWS*3..3]->(x) RETURN x.name LIMIT 50` |
+| `var_len_1_2` | `MATCH (p:Person {name: $name})-[:FOLLOWS*1..2]->(x) RETURN x.name LIMIT 50` |
+| `neighborhood` | `MATCH (p:Person {name: $name})-[r]->(n) RETURN type(r), n.name LIMIT 50` |
+| `acted_in` | `MATCH (p:Person {name: $name})-[:ACTED_IN]->(m:Movie) RETURN m.title LIMIT 20` |
+| `optional_match` | `MATCH (p:Person {name: $name}) OPTIONAL MATCH (p)-[:ACTED_IN]->(m:Movie) RETURN m.title` |
+| `label_scan` | `MATCH (p:Person) RETURN p.name LIMIT 20` |
+| `filter_scan` | `MATCH (p:Person) WHERE p.age > 50 RETURN p.name LIMIT 20` |
+| `order_limit` | `MATCH (p:Person) RETURN p.name, p.age ORDER BY p.age DESC LIMIT 10` |
+
+**Writes**
+
+| Name | Query |
+| --- | --- |
+| `create_node` | `CREATE (e:Event {k: $k, v: $v}) RETURN e.k` |
+| `set_prop` | `MATCH (p:Person {name: $name}) SET p.age = $age RETURN p.name` |
+| `merge_upsert` | `MERGE (p:Person {name: $name}) ON MATCH SET p.age = $age RETURN p.name` |
+| `create_edge` | `MATCH (a:Person {name: $a}) MATCH (b:Person {name: $b}) CREATE (a)-[:FOLLOWS {since: 2026}]->(b) RETURN 1` |
+
+**Mixed 80/20:** 80% reads (`point_name` and `one_hop`, half each) and 20% `set_prop`.
+
 ### Reads (p50 ms, 1 client / ops/s, 16 clients / p99 ms, 16 clients)
 
 | Query | GoraphDB | Neo4j 5.26 | AGE 1.7 |
