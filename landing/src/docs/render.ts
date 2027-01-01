@@ -80,7 +80,8 @@ export function renderMarkdown(source: string): { html: string; toc: TocItem[] }
         return `<div class="code"><div class="code-head"><span>${esc(label)}</span><button type="button" data-copy>Copy</button></div><pre><code>${body}</code></pre></div>\n`
       },
       image({ href, title, text }: Tokens.Image) {
-        const src = /^(https?:|\/)/.test(href) ? href : RAW + href.replace(/^\.\//, '')
+        const local = href.replace(/^landing\/public\//, '/')
+        const src = /^(https?:|\/)/.test(local) ? local : RAW + local.replace(/^\.\//, '')
         return `<img src="${src}" alt="${esc(text)}"${title ? ` title="${esc(title)}"` : ''} loading="lazy" />`
       },
       link(this: any, { href, title, tokens }: Tokens.Link) {

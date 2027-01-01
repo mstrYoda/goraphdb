@@ -215,7 +215,7 @@ export default function Features() {
             delay={60}
             icon={Timer}
             title="Batched writes & explicit durability"
-            body="Send many statements in one request via CypherBatch or POST /api/cypher/batch. Pick strict per-commit fsync (default) or bounded background flush, with timer-free group commit and diff-only index maintenance on updates."
+            body="Send many statements in one request via CypherBatch or POST /api/cypher/batch. Choose a disk sync for every commit, the server’s default, or a faster background flush. Writers that arrive together share one sync."
           >
             <pre className="rounded-xl border border-white/[0.07] bg-ink-950/70 px-4 py-3 font-mono text-[11.5px] leading-[1.75] overflow-x-auto">
               {highlight(batch, 'go')}
@@ -226,7 +226,7 @@ export default function Features() {
             delay={120}
             icon={Waves}
             title="Bulk import & streaming"
-            body="Stream nodes and edges in atomic batches, maintain indexes as you load and rebuild indexes from externally sorted runs. 110k nodes + 550k edges load in 3.46 s with 285 MB on disk."
+            body="Stream nodes and edges in atomic batches, maintain indexes as you load and rebuild indexes from externally sorted runs. 110k nodes and 550k edges load in 1.6 s and take 235 MB on disk."
           >
             <pre className="rounded-xl border border-white/[0.07] bg-ink-950/70 px-4 py-3 font-mono text-[11.5px] leading-[1.75] overflow-x-auto">
               {highlight(bulk, 'go')}

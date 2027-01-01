@@ -1,4 +1,4 @@
-# Vector Search Plan for GoraphDB
+# Vector search: design and next step
 
 Goal: let an application (typically an AI agent's memory) ask "what is most
 similar to this, **within this part of the graph**" in one query, on one small
@@ -21,7 +21,7 @@ server.
 - **The client computes embeddings.** The server never calls an AI provider.
 - **No new dependencies.**
 
-## Step 1: storage and exact search
+## Storage and exact search
 
 Usage:
 
@@ -52,7 +52,7 @@ Go: `SetVector`, `SetVectors`, `GetVector`, `DeleteVector`, `VectorSearch`
 Storage: bucket `vectors`, key `property \0 nodeID`, value an 8-byte header
 (format version, vector length) followed by little-endian float32 values. All
 vectors of a property are contiguous, so a search is a sequential scan split
-across cores. The version byte leaves room for the compressed format of step 2.
+across cores. The version byte leaves room for the compressed format of an approximate index.
 
 Rules:
 
@@ -65,15 +65,6 @@ Rules:
   version do not know it, so **upgrade every node before storing vectors**.
 
 Status: **done** (2026-12-24).
-
-- [x] Storage, log operation, Raft state machine, WAL applier, transactions
-- [x] Node deletion, `REMOVE`, migration to Raft, snapshots, compaction, restart
-- [x] Cypher: write, read back, similarity functions, whole-label fast path with
-      `WHERE` (the filter only runs for nodes whose score would make the result)
-- [x] Go API
-- [x] Tests against a naive reference in standalone, sharded and Raft mode;
-      three-node cluster with the leader killed
-- [x] Measured speed
 
 One query at a time through Cypher, top 10, Apple M4 Pro, up to 8 cores, data in
 memory (`go test -bench VectorSearch -run XXX .`):
@@ -89,27 +80,22 @@ With 8 clients: 5,500 searches/s over 1,000 nodes found by a traversal (384
 dimensions). Not measured: more than 100k vectors, vectors that do not
 fit in memory.
 
-## Step 2: approximate index (HNSW)
+## Next: approximate index (HNSW)
 
 Only for searching a whole graph above roughly 100k vectors, where the exact
 scan gets slow.
 
-- [ ] Benchmark first: latency and recall against the exact scan at 100k and 1M
-- [ ] One byte per dimension in the index, final ranking with the exact vectors.
-      1M x 1536 dimensions: about 6 GB as float32, 1.5 GB compressed, plus links
-- [ ] Decide: index in memory (rebuilt at startup) or stored in the database file
-- [ ] Deletes and updates must not lower recall over time
-- [ ] Filters: fall back to the exact scan when few nodes pass
-- [ ] Declared in Cypher (`CREATE VECTOR INDEX`), used automatically
+- Benchmark first: latency and recall against the exact scan at 100k and 1M
+- One byte per dimension in the index, final ranking with the exact vectors.
+  1M x 1536 dimensions: about 6 GB as float32, 1.5 GB compressed, plus links
+- Decide: index in memory (rebuilt at startup) or stored in the database file
+- Deletes and updates must not lower recall over time
+- Filters: fall back to the exact scan when few nodes pass
+- Declared in Cypher (`CREATE VECTOR INDEX`), used automatically
 
-## Step 3: text plus vector search
-
-Design: [docs/design/0005-text-and-hybrid-search.md](docs/design/0005-text-and-hybrid-search.md).
-Status: **done** (2026-12-25), before step 2.
-
-- [x] BM25 ranking of texts, without an index
-- [ ] Text index as an option, for whole graphs above roughly 100k texts
-- [x] Combine both rankings in one query
+Searching by words and meaning together is done: see
+[design 0005](docs/design/0005-text-and-hybrid-search.md). A text index is postponed:
+see [design 0007](docs/design/0007-text-index.md).
 
 ## Not planned
 

@@ -38,17 +38,8 @@ archive directories (see `results/README.md`):
 | `run-2026-12-20-opt2-all.log`, `run-2026-12-20-opt2-final.log` | Full three-engine orchestration log and previous goraphdb rerun log |
 | `run-2026-12-20-all.log` | Earlier 2026-12-20 full rerun orchestration log |
 
-The latest analysis, baseline, prioritized improvement plan, rerun guide, and raw-file inventory are in:
-- [`docs/benchmarks/2026-12-23-read-tail-optimizations-and-rerun.md`](../docs/benchmarks/2026-12-23-read-tail-optimizations-and-rerun.md)
-- [`docs/benchmarks/2026-12-20-strict-write-latency-group-commit.md`](../docs/benchmarks/2026-12-20-strict-write-latency-group-commit.md)
-- [`docs/benchmarks/2026-12-20-further-optimizations-and-rerun.md`](../docs/benchmarks/2026-12-20-further-optimizations-and-rerun.md)
-- [`docs/benchmarks/2026-12-20-competitor-recomparison-and-rerun.md`](../docs/benchmarks/2026-12-20-competitor-recomparison-and-rerun.md)
-- [`docs/benchmarks/2026-12-19-next-steps-and-rerun.md`](../docs/benchmarks/2026-12-19-next-steps-and-rerun.md)
-- [`docs/benchmarks/2026-12-17-benchmark-rerun-guide-and-handoff.md`](../docs/benchmarks/2026-12-17-benchmark-rerun-guide-and-handoff.md)
-- [`docs/benchmarks/2026-12-17-goraphdb-vs-neo4j-vs-age-after-optimizations.md`](../docs/benchmarks/2026-12-17-goraphdb-vs-neo4j-vs-age-after-optimizations.md)
-- [`docs/benchmarks/2026-12-16-graphdb-vs-neo4j-vs-age.md`](../docs/benchmarks/2026-12-16-graphdb-vs-neo4j-vs-age.md)
-- [`docs/benchmarks/2026-12-16-improvement-plan.md`](../docs/benchmarks/2026-12-16-improvement-plan.md)
-- [`results/README.md`](results/README.md)
+Older reports are in [`docs/benchmarks/`](../docs/benchmarks/), and the archived raw files are
+listed in [`results/README.md`](results/README.md).
 
 ## Dataset
 

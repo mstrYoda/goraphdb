@@ -2,6 +2,11 @@
 
 A Kubernetes operator for deploying and managing [GoraphDB](https://github.com/mstrYoda/goraphdb) graph database clusters on Kubernetes.
 
+> **Status:** out of date. The operator was written for the older WAL replication mode,
+> which can lose confirmed writes when the leader fails, and it has not been tested with
+> the current server image. Do not use it for data you need; run a
+> [Raft cluster](../../../README.md#replication) instead.
+
 ## Overview
 
 The GoraphDB operator automates the deployment, scaling, and lifecycle management of GoraphDB clusters as a Kubernetes-native experience. It watches `GoraphDBCluster` custom resources and reconciles them into the appropriate Kubernetes objects.
@@ -289,11 +294,13 @@ Each pod's persistent volume contains:
 
 ## Security
 
-GoraphDB does not currently have built-in authentication or TLS. For production deployments:
+GoraphDB has access tokens, HTTPS and mutual TLS between nodes
+([documentation](../../../README.md#security)), but this operator does not set them up
+yet. Until it does:
 
-1. **TLS termination:** Use a service mesh (Istio/Linkerd) for mTLS between pods, or terminate TLS at an Ingress controller
-2. **Network policies:** Restrict Raft (7000) and gRPC (7001) traffic to within the cluster namespace
-3. **RBAC:** The operator ServiceAccount has least-privilege permissions
+1. **TLS:** use a service mesh (Istio, Linkerd), or end TLS at an ingress controller
+2. **Network policies:** allow the HTTP, Raft (7000) and gRPC (7001) ports only for the programs that need them
+3. **RBAC:** the operator's ServiceAccount has only the permissions it needs
 
 ## Directory Structure
 
@@ -335,14 +342,10 @@ deployment/k8s/operator/
     └── labels.go                      # Label/selector helpers
 ```
 
-## Future Roadmap
+## Not done yet
 
-- [ ] **Phase 4:** Scaling operations with `raft.AddVoter()`/`RemoveServer()`
-- [ ] **Phase 4:** Rolling update strategy (followers first, leader last)
-- [ ] **Phase 5:** Backup/Restore CRDs (`GoraphDBBackup`, `GoraphDBRestore`)
-- [ ] **Phase 5:** WAL segment pruning based on follower LSN positions
-- [ ] **Phase 6:** TLS via cert-manager integration
-- [ ] **Phase 6:** NetworkPolicies for Raft/gRPC traffic isolation
-- [ ] **Phase 7:** `kubectl goraphdb` CLI plugin
-- [ ] **Phase 7:** E2E tests with kind
-- [ ] **Phase 7:** Helm chart and OLM bundle
+- The current Raft mode, tokens and certificates
+- Scaling through the cluster's join and remove API
+- Rolling updates, followers first and leader last
+- Scheduled backups, which the server already supports with `-backup-dir`
+- NetworkPolicies, end-to-end tests with kind, a Helm chart
