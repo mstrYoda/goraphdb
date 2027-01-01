@@ -1,11 +1,12 @@
+import { useEffect, useRef } from 'react'
 import { Marked, type Tokens } from 'marked'
-import readme from '../../../README.md?raw'
 import { highlightHTML, type Lang } from '../components/highlight'
 import { GITHUB } from '../site'
 
 export type TocItem = { id: string; text: string; depth: number }
 
 const RAW = 'https://raw.githubusercontent.com/mstrYoda/goraphdb/main/'
+const SITE = 'https://goraphdb.com'
 const BLOB = `${GITHUB}/blob/main/`
 
 const esc = (s: string) => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
@@ -31,19 +32,32 @@ function langOf(lang?: string): Lang | null {
   return null
 }
 
-/**
- * Renders the repository README as the docs page. Keeping the README as the
- * single source means the site never drifts from the code.
- */
-export function renderDocs(): { html: string; toc: TocItem[] } {
-  // Drop the title and the screenshot; the docs page has its own header.
-  const source = readme
-    .replace(/^# .*\n/, '')
-    .replace(/^!\[[^\]]*\]\(assets\/query\.png\)\s*\n/m, '')
-    // A text drawing marked `<!-- diagram: name ... -->` becomes an empty slot;
-    // Docs.tsx renders the interactive version into it. GitHub shows the text.
-    .replace(/^<!-- diagram: ([\w-]+).*-->\n```[^\n]*\n[\s\S]*?\n```$/gm, '<div data-diagram="$1"></div>')
+/** Copy buttons of the code blocks inside the returned ref. */
+export function useCopyButtons() {
+  const ref = useRef<HTMLElement>(null)
+  useEffect(() => {
+    const root = ref.current
+    if (!root) return
+    const onClick = async (e: MouseEvent) => {
+      const btn = (e.target as HTMLElement).closest('[data-copy]') as HTMLButtonElement | null
+      if (!btn) return
+      const code = btn.closest('.code')?.querySelector('code')?.textContent ?? ''
+      try {
+        await navigator.clipboard.writeText(code)
+        btn.textContent = 'Copied'
+        setTimeout(() => (btn.textContent = 'Copy'), 1500)
+      } catch {
+        /* clipboard unavailable */
+      }
+    }
+    root.addEventListener('click', onClick)
+    return () => root.removeEventListener('click', onClick)
+  }, [])
+  return ref
+}
 
+/** Renders repository Markdown. Relative links and images point to GitHub, and ones with a leading slash to this site. */
+export function renderMarkdown(source: string): { html: string; toc: TocItem[] } {
   const toc: TocItem[] = []
   const seen = new Map<string, number>()
 
@@ -66,14 +80,14 @@ export function renderDocs(): { html: string; toc: TocItem[] } {
         return `<div class="code"><div class="code-head"><span>${esc(label)}</span><button type="button" data-copy>Copy</button></div><pre><code>${body}</code></pre></div>\n`
       },
       image({ href, title, text }: Tokens.Image) {
-        const src = /^https?:/.test(href) ? href : RAW + href.replace(/^\.\//, '')
+        const src = /^(https?:|\/)/.test(href) ? href : RAW + href.replace(/^\.\//, '')
         return `<img src="${src}" alt="${esc(text)}"${title ? ` title="${esc(title)}"` : ''} loading="lazy" />`
       },
       link(this: any, { href, title, tokens }: Tokens.Link) {
         const inner = this.parser.parseInline(tokens)
         let url = href
-        let external = /^https?:/.test(href)
-        if (!external && !href.startsWith('#')) {
+        let external = /^https?:/.test(href) && !href.startsWith(SITE)
+        if (!external && !/^(#|\/|https?:)/.test(href)) {
           url = BLOB + href.replace(/^\.\//, '')
           external = true
         }

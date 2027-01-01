@@ -16,7 +16,7 @@ export function FinalCTA() {
               Start building with one line.
             </h2>
             <p className="mx-auto mt-5 max-w-xl text-[17px] text-ink-300">
-              Open source under MIT. Embed it today, cluster it tomorrow.
+              Open source under Apache 2.0. Embed it today, cluster it tomorrow.
             </p>
             <div className="mt-9 flex flex-col sm:flex-row items-center justify-center gap-3">
               <div className="flex items-center max-w-full min-w-0 h-11 pl-4 pr-1.5 rounded-full border border-white/15 bg-ink-950/70 font-mono text-[12.5px] sm:text-[13.5px] text-ink-200">
@@ -51,6 +51,7 @@ const cols = [
     title: 'Developers',
     links: [
       ['Documentation', '/docs'],
+      ['Blog', '/blog'],
       ['Quick start', '/docs#quick-start'],
       ['Examples', `${GITHUB}/tree/main/examples`],
       ['Raft design doc', `${GITHUB}/blob/main/docs/design/0001-raft-replicated-writes.md`],
@@ -62,7 +63,7 @@ const cols = [
       ['GitHub', GITHUB],
       ['Issues', `${GITHUB}/issues`],
       ['Roadmap', `${GITHUB}#roadmap`],
-      ['License (MIT)', `${GITHUB}#license`],
+      ['License (Apache 2.0)', `${GITHUB}/blob/main/LICENSE`],
     ],
   },
 ]
@@ -99,7 +100,7 @@ export default function Footer() {
         ))}
       </div>
       <div className="container-page py-6 border-t border-white/[0.06] flex flex-col sm:flex-row gap-2 justify-between text-[12.5px] text-ink-600">
-        <span>© {new Date().getFullYear()} GoraphDB contributors. MIT License.</span>
+        <span>© {new Date().getFullYear()} GoraphDB contributors. Apache License 2.0.</span>
         <span className="font-mono">built with Go · bbolt · hashicorp/raft</span>
       </div>
     </footer>

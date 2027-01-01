@@ -12,6 +12,8 @@ export default defineConfig({
       input: {
         main: resolve(__dirname, 'index.html'),
         docs: resolve(__dirname, 'docs/index.html'),
+        blog: resolve(__dirname, 'blog/index.html'),
+        'blog-introducing': resolve(__dirname, 'blog/introducing-goraphdb/index.html'),
       },
     },
   },

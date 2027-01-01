@@ -1,0 +1,111 @@
+<!doctype html>
+<!-- The agent memory demo. record.mjs calls render(t) for every frame.
+     Prompts, tool calls and answers come from two real Claude Code sessions
+     (January 1, 2027); long ones are shortened. -->
+<meta charset="utf-8">
+<style>
+@font-face { font-family: Geist; src: url(../../landing/node_modules/@fontsource-variable/geist/files/geist-latin-wght-normal.woff2); font-weight: 100 900; }
+@font-face { font-family: Mono; src: url(../../landing/node_modules/@fontsource-variable/geist-mono/files/geist-mono-latin-wght-normal.woff2); font-weight: 100 900; }
+* { box-sizing: border-box; margin: 0; }
+body { width: 1280px; height: 720px; overflow: hidden; background: #08090b; color: #d5d8df; font: 400 21px/1.5 Geist; }
+.layer { position: absolute; inset: 0; }
+#main { padding: 36px 44px; }
+.top { display: flex; align-items: center; height: 40px; margin-bottom: 20px; }
+.brand { font-weight: 600; color: #fff; font-size: 22px; letter-spacing: -.02em; }
+.step { margin-left: auto; font: 500 18px Mono; color: #67e3f9; }
+.cols { display: grid; grid-template-columns: 730px 1fr; gap: 24px; height: 588px; }
+.panel { position: relative; border: 1px solid #23262d; border-radius: 18px; background: #0e1013; overflow: hidden; }
+.head { height: 46px; border-bottom: 1px solid #1a1d22; padding: 0 20px; display: flex; align-items: center; font: 500 16px Mono; color: #9097a4; }
+.body { padding: 22px 24px; }
+.user { color: #fff; font-size: 22px; line-height: 1.45; display: flex; gap: 12px; min-height: 64px; }
+.user b { color: #2dd4f0; font-family: Mono; font-weight: 500; }
+.tool { margin-top: 18px; border-left: 2px solid #2dd4f0; padding: 2px 0 2px 16px; font: 400 17.5px/1.6 Mono; color: #b3b8c3; }
+.tool i { font-style: normal; color: #67e3f9; } .tool s { text-decoration: none; color: #86efac; }
+.say { margin-top: 20px; font-size: 22px; line-height: 1.5; color: #eceef2; }
+.say b { color: #fff; font-weight: 600; }
+.center { display: flex; flex-direction: column; align-items: center; justify-content: center; text-align: center; }
+h1 { color: #fff; font-weight: 600; font-size: 58px; line-height: 1.1; letter-spacing: -.04em; }
+h1 em { font-style: normal; color: #2dd4f0; }
+.sub { margin-top: 20px; font-size: 25px; color: #9097a4; }
+.cmd { margin-top: 36px; text-align: left; border: 1px solid #23262d; border-radius: 16px; background: #0e1013; padding: 22px 30px; font: 400 21px/1.75 Mono; color: #eceef2; white-space: pre; }
+.cmd b { color: #2dd4f0; font-weight: 400; }
+text { font: 500 17px Mono; fill: #d5d8df; text-anchor: middle; }
+.note { position: absolute; left: 24px; right: 24px; bottom: 18px; font-size: 17px; color: #9097a4; text-align: center; }
+</style>
+<div class="layer" id="main">
+  <div class="top"><span class="brand">GoraphDB</span><span class="step" id="step"></span></div>
+  <div class="cols">
+    <div class="panel"><div class="head">claude code</div>
+      <div class="body" id="s1">
+        <div class="user"><b>&gt;</b><span id="u1"></span></div>
+        <div class="tool" id="t1"><i>memory · remember</i><br><s>"A failed payment is retried only once, because the bank blocks a card after 3 failed attempts."</s><br>about: <s>"payments"</s>, <s>"payment retry policy"</s></div>
+        <div class="tool" id="r1" style="border-color:#363a43;margin-top:10px">{"status": "stored"}</div>
+        <div class="say" id="a1">Saved: a failed payment is now retried only once, which stays below the bank’s block at 3 failed attempts.</div>
+      </div>
+      <div class="body" id="s2" style="position:absolute;top:46px;left:0;right:0">
+        <div class="user"><b>&gt;</b><span id="u2"></span></div>
+        <div class="tool" id="t2"><i>memory · recall</i><br><s>"payment retry fail attempts"</s></div>
+        <div class="tool" id="r2" style="border-color:#363a43;margin-top:10px"><s>"A failed payment is retried only once, because the bank blocks a card after 3 failed attempts."</s></div>
+        <div class="say" id="a2"><b>No, keep it at one retry:</b> your earlier decision notes that the bank blocks a card after 3 failed attempts, so 5 retries would get customers’ cards blocked.</div>
+      </div>
+    </div>
+    <div class="panel"><div class="head">the memory, as a graph</div>
+      <svg viewBox="0 0 436 470" width="436" height="470" id="g"></svg>
+      <div class="note" id="note"></div>
+    </div>
+  </div>
+</div>
+<div class="layer center" id="intro"><h1>Your coding agent forgets<br>everything <em>between sessions</em>.</h1><p class="sub">Two real Claude Code sessions, answers shortened</p></div>
+<div class="layer center" id="cut"><h1>A new session.<br><em>Empty context.</em></h1></div>
+<div class="layer center" id="end"><h1>Long-term <em>memory</em> for AI agents</h1><p class="sub">One Go binary. No API key, no extra server.</p><div class="cmd"><b>$</b> go install github.com/mstrYoda/goraphdb/cmd/graphdb-ui@latest
+<b>$</b> claude mcp add memory -- \
+    graphdb-ui -mcp-stdio -db "$HOME/agent-memory"</div><p class="sub" style="color:#67e3f9">goraphdb.com</p></div>
+<script>
+const $ = (id) => document.getElementById(id)
+const clamp = (x) => Math.min(1, Math.max(0, x))
+const ease = (x) => 1 - (1 - clamp(x)) ** 3
+// 1 between a and b, with short fades.
+const show = (t, a, b = 1e9, f = .35) => ease((t - a) / f) * (1 - ease((t - b) / f))
+const type = (t, a, text, cps = 42) => {
+  const n = Math.floor(Math.max(0, t - a) * cps)
+  return text.slice(0, n) + (n > 0 && n < text.length ? '▍' : '')
+}
+const U1 = 'From now on we retry a failed payment only once. The bank blocks a card after 3 failed attempts.'
+const U2 = 'Some payments fail. Should I retry them 5 times?'
+const N = [
+  { x: 218, y: 62, r: 24, c: '#a78bfa', l: 'scope', at: 6.2 },
+  { x: 218, y: 218, r: 32, c: '#2dd4f0', l: 'retry only once', at: 6.5 },
+  { x: 100, y: 376, r: 26, c: '#fbbf24', l: 'payments', at: 6.9 },
+  { x: 322, y: 376, r: 26, c: '#fbbf24', l: 'retry policy', at: 7.1 },
+]
+const L = [[0, 1, 'HAS'], [1, 2, 'ABOUT'], [1, 3, 'ABOUT']]
+const DURATION = 24
+function render(t) {
+  const fade = (id, v, dy = 0) => { const e = $(id); e.style.opacity = v; e.style.transform = `translateY(${(1 - v) * dy}px)` }
+  fade('intro', show(t, -1, 2.4))
+  fade('cut', show(t, 10.9, 12.5))
+  fade('end', show(t, 20.6))
+  $('main').style.opacity = Math.max(show(t, 2.7, 10.6), show(t, 12.8, 20.3))
+  const second = t > 11.5
+  $('step').textContent = second ? 'Session 2' : 'Session 1'
+  $('s1').style.display = second ? 'none' : ''; $('s2').style.display = second ? '' : 'none'
+  $('u1').textContent = type(t, 3.0, U1); fade('t1', show(t, 5.6), 10); fade('r1', show(t, 6.3), 10); fade('a1', show(t, 7.4), 10)
+  $('u2').textContent = type(t, 13.1, U2); fade('t2', show(t, 14.5), 10); fade('r2', show(t, 15.3), 10); fade('a2', show(t, 16.1), 10)
+  const hit = second ? show(t, 14.8, 16.6, .5) : 0
+  let s = ''
+  for (const [a, b, l] of L) {
+    const v = ease((t - N[b].at) / .5), p = N[a], q = N[b], x = p.x + (q.x - p.x) * v, y = p.y + (q.y - p.y) * v
+    s += `<line x1="${p.x}" y1="${p.y}" x2="${x}" y2="${y}" stroke="${hit > .05 ? '#2dd4f0' : '#363a43'}" stroke-width="${2 + hit * 1.5}" opacity="${v > 0 ? 1 : 0}"/>`
+    s += `<text x="${(p.x + q.x) / 2 + (b === 2 ? -44 : 44)}" y="${(p.y + q.y) / 2 - 4}" opacity="${v * .9}" style="font-size:14px;fill:#7a808d">${l}</text>`
+  }
+  N.forEach((n, i) => {
+    const v = ease((t - n.at) / .45), r = n.r * (.6 + .4 * v)
+    if (i === 1 && hit) s += `<circle cx="${n.x}" cy="${n.y}" r="${n.r + 2 + 9 * hit}" fill="${n.c}" opacity="${.16 * hit}"/>`
+    s += `<g opacity="${v}"><circle cx="${n.x}" cy="${n.y}" r="${r}" fill="#0e1013"/><circle cx="${n.x}" cy="${n.y}" r="${r}" fill="${n.c}" fill-opacity="${.16 + .3 * hit}" stroke="${n.c}" stroke-width="2"/><circle cx="${n.x}" cy="${n.y}" r="6" fill="${n.c}"/>`
+    s += `<text x="${i === 1 ? n.x + 44 : n.x}" y="${i === 1 ? n.y + 6 : n.y + (i ? n.r + 28 : -n.r - 10)}" ${i === 1 ? 'style="text-anchor:start"' : ''}>${n.l}</text></g>`
+  })
+  $('g').innerHTML = s
+  $('note').textContent = second ? (t > 15 ? 'Found by words, in the same database file' : '') : (t > 6.8 ? 'Ordinary nodes and relationships' : '')
+}
+render(0)
+</script>

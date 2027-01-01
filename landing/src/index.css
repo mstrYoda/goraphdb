@@ -96,3 +96,9 @@
 .doc th { text-align: left; font-weight: 500; color: theme('colors.ink.100'); background: rgb(255 255 255 / 0.025); }
 .doc th, .doc td { padding: 9px 14px; border-bottom: 1px solid rgb(255 255 255 / 0.06); vertical-align: top; }
 .doc tr:last-child td { border-bottom: 0; }
+
+/* ── Blog posts ────────────────────────────────────────────────────────── */
+.post { font-size: 17px; }
+.post h2 { margin-top: 2.2em; }
+.doc video { width: 100%; aspect-ratio: 16 / 9; border-radius: 14px; border: 1px solid rgb(255 255 255 / 0.08); background: theme('colors.ink.925'); }
+.post td { font-variant-numeric: tabular-nums; }

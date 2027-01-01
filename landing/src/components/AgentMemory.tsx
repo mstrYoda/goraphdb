@@ -177,6 +177,9 @@ export default function AgentMemory() {
           <a href="/docs#ai-agents-mcp" className="mt-7 inline-flex items-center gap-1.5 text-[14.5px] font-medium text-brand-300 hover:text-brand-200 transition-colors">
             Tools and setup in the docs <ArrowRight className="w-3.5 h-3.5" />
           </a>
+          <a href="/blog/introducing-goraphdb" className="mt-3 flex w-fit items-center gap-1.5 text-[14.5px] font-medium text-brand-300 hover:text-brand-200 transition-colors">
+            Watch an agent use it, and read how it works <ArrowRight className="w-3.5 h-3.5" />
+          </a>
         </Reveal>
         <Reveal delay={100} className="min-w-0"><Demo /></Reveal>
       </div>

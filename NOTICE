@@ -1,0 +1,8 @@
+GoraphDB
+Copyright 2026-2027 The GoraphDB Authors
+
+Licensed under the Apache License, Version 2.0 (see LICENSE).
+
+This product includes a modified copy of bbolt (https://github.com/etcd-io/bbolt)
+in internal/bbolt, which is licensed under the MIT License
+(see internal/bbolt/LICENSE).

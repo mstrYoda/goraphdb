@@ -1,11 +1,63 @@
-# GraphDB
+# GoraphDB
 
-A high-performance, embeddable graph database written in Go. Built on top of [bbolt](https://github.com/etcd-io/bbolt) (B+tree key-value store), it supports concurrent queries, secondary indexes, optional hash-based sharding, and a subset of the Cypher query language — all in a single dependency-free binary.
+**A graph database that gives AI agents a long-term memory.** One Go program stores
+what your agent learns as a graph, finds it again by words, meaning and connections,
+and runs on your laptop or as a replicated cluster.
 
-![Query Editor Screenshot](assets/query.png)
+[Website](https://goraphdb.com) · [Docs](https://goraphdb.com/docs) · [How it works](https://goraphdb.com/blog/introducing-goraphdb) · [Benchmarks](docs/benchmarks/2026-12-27-group-commit.md)
+
+![Two Claude Code sessions: the first stores a decision, the second finds it and avoids a mistake](assets/agent-memory.gif)
+
+*Two real Claude Code sessions, with the answers shortened. The second one starts with
+an empty context.*
+
+## Give your agent a memory
+
+```bash
+go install github.com/mstrYoda/goraphdb/cmd/graphdb-ui@latest
+
+claude mcp add memory -- graphdb-ui -mcp-stdio -db "$HOME/agent-memory"
+```
+
+Claude Code can now use `remember`, `recall` and `forget`. No API key, embedding model
+or separate server is needed. Any other application that speaks the
+[Model Context Protocol](https://modelcontextprotocol.io) works too; see
+[AI Agents (MCP)](#ai-agents-mcp) for its configuration and for sharing one memory in a
+team.
+
+To make an agent use its memory without being asked, tell it when, for example in
+`CLAUDE.md`:
+
+```markdown
+- Before you plan a change, call `recall` with the feature, file and service names.
+- After a decision or a fixed bug, call `remember` with one fact and its reason.
+- If a memory is wrong, `forget` it and store the right one. Never store secrets.
+```
+
+**Why a graph?**
+
+- **Memories have connections.** Each one is linked to the people, projects and things
+  it is about, so an agent can ask for everything about `payments`, not only for
+  similar sentences.
+- **They are your data.** Memories are ordinary nodes: read them with Cypher, correct
+  them in the console, link them to your own graph and back them up.
+- **One query does it all.** Follow relationships, filter, and rank by words and
+  meaning in a single Cypher statement.
+- **It is quick.** A search in 10,000 memories takes about 4 ms on a laptop.
+
+Not building agents? GoraphDB is also a general graph database, as a
+[Go library](#quick-start) or a [server](#management-ui). In our
+[benchmark](docs/benchmarks/2026-12-27-group-commit.md) it answered all 13 read queries
+faster than Neo4j and used 18 MiB of memory when idle. Neo4j was faster at creating
+relationships with 16 clients and in mixed traffic. All of it was measured on one laptop.
+
+![Query editor of the management console](assets/query.png)
 
 ## Features
 
+- **MCP server for AI agents** — long-term memory (`remember`, `recall`, `forget`) and Cypher as tools, over HTTP or as a local process
+- **Text and hybrid search** — rank nodes by words (`search.text`, BM25) or by words and meaning together (`search.hybrid`), in the same query as a traversal; no index to maintain
+- **Vector search** — one embedding per node and property, exact similarity ranking in Cypher (`vector.similarity.cosine`), combined with traversals and filters
 - **Directed labeled graph** — nodes and edges with arbitrary JSON-like properties  
   `alice ---follows---> bob`, `server ---consumes---> queue`
 - **Node labels** — first-class `:Person`, `:Movie` labels with dedicated index and Cypher support (`MATCH (n:Person)`)
@@ -18,9 +70,6 @@ A high-performance, embeddable graph database written in Go. Built on top of [bb
 - **Unique constraints** — `CreateUniqueConstraint(label, property)` enforces value uniqueness across nodes with the same label; O(1) lookup via dedicated `idx_unique` bucket; replicated to every node
 - **Bloom filter for HasEdge()** — in-memory probabilistic filter (~1.5 % false positive rate, zero false negatives) avoids disk I/O when edges definitely don't exist; filled from `adj_out` after startup, in the background for large graphs; `graphdb_bloom_negatives_total` Prometheus counter tracks savings
 - **Cypher query language** — reads and writes with the clauses, expressions and functions most applications use, compared with Neo4j on 1,580 statements; index-aware plans, streaming, query plan caching, `EXPLAIN`/`PROFILE` and parameters. See [Cypher Query Language](#cypher-query-language)
-- **Vector search** — one embedding per node and property, exact similarity ranking in Cypher (`vector.similarity.cosine`), combined with traversals and filters
-- **Text and hybrid search** — rank nodes by words (`search.text`, BM25) or by words and meaning together (`search.hybrid`), in the same query as a traversal; no index to maintain
-- **MCP server for AI agents** — long-term memory (`remember`, `recall`, `forget`) and Cypher as tools, over HTTP or as a local process
 - **Query timeout** — `CypherContext`/`CypherWithParamsContext` accept `context.Context` for deadline-based cancellation at scan loop boundaries
 - **Transactions** — `Begin`/`Commit`/`Rollback` API for multi-statement atomic operations with read-your-writes semantics
 - **Authentication and TLS** — tokens with read, write and admin roles, HTTPS with certificate reload, mutual TLS between cluster nodes; refuses to listen publicly without them
@@ -1860,4 +1909,5 @@ go test -bench=. -benchmem # benchmarks
 
 ## License
 
-MIT
+[Apache License 2.0](LICENSE). `internal/bbolt` is a modified copy of
+[bbolt](https://github.com/etcd-io/bbolt) and keeps its [MIT license](internal/bbolt/LICENSE).

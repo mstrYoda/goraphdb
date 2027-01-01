@@ -1,9 +1,10 @@
-import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ComponentType } from 'react'
+import { useEffect, useLayoutEffect, useMemo, useState, type ComponentType } from 'react'
 import { createPortal } from 'react-dom'
 import { Github, Pencil } from 'lucide-react'
 import Nav from '../components/Nav'
 import Footer from '../components/Footer'
-import { renderDocs, type TocItem } from './render'
+import { useCopyButtons, type TocItem } from './render'
+import { renderDocs } from './readme'
 import { GITHUB } from '../site'
 import RaftFlow from './diagrams/RaftFlow'
 import LayerMap from './diagrams/LayerMap'
@@ -24,7 +25,7 @@ export default function Docs() {
   const { html, toc } = useMemo(renderDocs, [])
   const groups = useMemo(() => groupToc(toc), [toc])
   const [active, setActive] = useState<string>(toc[0]?.id ?? '')
-  const ref = useRef<HTMLElement>(null)
+  const ref = useCopyButtons()
   const content = useMemo(() => ({ __html: html }), [html])
   const [slots, setSlots] = useState<HTMLElement[]>([])
 
@@ -54,26 +55,6 @@ export default function Docs() {
     const go = () => document.getElementById(decodeURIComponent(location.hash.slice(1)))?.scrollIntoView()
     go()
     document.fonts?.ready.then(go)
-  }, [])
-
-  // Copy buttons on code blocks.
-  useEffect(() => {
-    const root = ref.current
-    if (!root) return
-    const onClick = async (e: MouseEvent) => {
-      const btn = (e.target as HTMLElement).closest('[data-copy]') as HTMLButtonElement | null
-      if (!btn) return
-      const code = btn.closest('.code')?.querySelector('code')?.textContent ?? ''
-      try {
-        await navigator.clipboard.writeText(code)
-        btn.textContent = 'Copied'
-        setTimeout(() => (btn.textContent = 'Copy'), 1500)
-      } catch {
-        /* clipboard unavailable */
-      }
-    }
-    root.addEventListener('click', onClick)
-    return () => root.removeEventListener('click', onClick)
   }, [])
 
   const activeGroup = groups.find((g) => g.item.id === active || g.children.some((c) => c.id === active))?.item.id

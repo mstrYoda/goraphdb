@@ -53,7 +53,7 @@ export default function Hero() {
             Star on GitHub
           </a>
         </div>
-        <p className="mt-4 text-[13px] text-ink-500">MIT licensed · Go 1.24+ · Pure Go, built on bbolt</p>
+        <p className="mt-4 text-[13px] text-ink-500">Apache 2.0 licensed · Go 1.24+ · Pure Go, built on bbolt</p>
       </div>
 
       {/* Product shot */}
